@@ -478,13 +478,23 @@ pub fn parse_blame(output: &[u8], format: ObjectFormat) -> Result<Vec<BlameLine>
     Ok(lines)
 }
 
-pub(crate) fn parse_raw_diff_metadata(output: &[u8]) -> Result<Vec<DiffFileIdentity>, GitError> {
+pub(crate) fn parse_raw_diff_metadata(
+    output: &[u8],
+    with_numstat: bool,
+) -> Result<Vec<DiffFileIdentity>, GitError> {
     if !output.is_empty() && !output.ends_with(b"\0") {
         return parse_error("diff-metadata", output.len(), "missing final NUL delimiter");
     }
-    let mut records = output.split(|byte| *byte == 0);
+    let mut records = output
+        .strip_suffix(b"\0")
+        .unwrap_or(output)
+        .split(|byte| *byte == 0)
+        .peekable();
     let mut files = Vec::new();
     loop {
+        if with_numstat && records.peek().is_some_and(|field| !field.starts_with(b":")) {
+            break;
+        }
         let Some(header) = records.next() else {
             break;
         };
@@ -572,7 +582,51 @@ pub(crate) fn parse_raw_diff_metadata(output: &[u8]) -> Result<Vec<DiffFileIdent
         };
         files.push(identity);
     }
+    if with_numstat && !output.is_empty() {
+        return select_numstat_files(files, records);
+    }
     Ok(files)
+}
+
+// Older Git includes whitespace-only modifications in --raw even when
+// --patch suppresses them. --numstat -z follows patch order and filtering.
+fn select_numstat_files<'a>(
+    files: Vec<DiffFileIdentity>,
+    mut records: impl Iterator<Item = &'a [u8]>,
+) -> Result<Vec<DiffFileIdentity>, GitError> {
+    let mut raw = files.into_iter();
+    let mut selected = Vec::new();
+    while let Some(record) = records.next() {
+        let invalid = || {
+            parse_failure(
+                "diff-metadata",
+                selected.len(),
+                "invalid or unmatched numstat path",
+            )
+        };
+        let path = record
+            .splitn(3, |byte| *byte == b'\t')
+            .nth(2)
+            .ok_or_else(invalid)?;
+        let (old, new) = if path.is_empty() {
+            (
+                records.next().ok_or_else(invalid)?,
+                records.next().ok_or_else(invalid)?,
+            )
+        } else {
+            (path, path)
+        };
+        let file = raw
+            .find(|file| {
+                let source = file.old_path.as_ref().or(file.new_path.as_ref());
+                let destination = file.new_path.as_ref().or(file.old_path.as_ref());
+                source.is_some_and(|path| path.bytes() == old)
+                    && destination.is_some_and(|path| path.bytes() == new)
+            })
+            .ok_or_else(invalid)?;
+        selected.push(file);
+    }
+    Ok(selected)
 }
 
 pub(crate) fn parse_diff(
@@ -904,22 +958,36 @@ mod tests {
     #[test]
     fn parses_authoritative_raw_diff_paths_including_rename() {
         let ordinary = format!(":100644 100755 {SHA} {SHA} M\0dir b/file\0");
-        let files = parse_raw_diff_metadata(ordinary.as_bytes()).unwrap();
+        let files = parse_raw_diff_metadata(ordinary.as_bytes(), false).unwrap();
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].old_path.as_ref().unwrap().bytes(), b"dir b/file");
         assert_eq!(files[0].new_path.as_ref().unwrap().bytes(), b"dir b/file");
 
         let rename = format!(":100644 100644 {SHA} {SHA} R087\0old b/name\0new b/name\0");
-        let files = parse_raw_diff_metadata(rename.as_bytes()).unwrap();
+        let files = parse_raw_diff_metadata(rename.as_bytes(), false).unwrap();
         assert_eq!(files[0].old_path.as_ref().unwrap().bytes(), b"old b/name");
         assert_eq!(files[0].new_path.as_ref().unwrap().bytes(), b"new b/name");
 
         let added = format!(":000000 100644 {} {SHA} A\0added\0", "0".repeat(40));
-        let files = parse_raw_diff_metadata(added.as_bytes()).unwrap();
+        let files = parse_raw_diff_metadata(added.as_bytes(), false).unwrap();
         assert!(files[0].old_path.is_none());
         assert_eq!(files[0].new_path.as_ref().unwrap().bytes(), b"added");
-        assert!(parse_raw_diff_metadata(b":bad M\0path\0").is_err());
-        assert!(parse_raw_diff_metadata(b":100644 100644 a b R100\0old\0").is_err());
+        assert!(parse_raw_diff_metadata(b":bad M\0path\0", false).is_err());
+        assert!(parse_raw_diff_metadata(b":100644 100644 a b R100\0old\0", false).is_err());
+    }
+
+    #[test]
+    fn legacy_raw_records_are_filtered_by_exact_numstat_paths() {
+        let records = b":100644 100644 a b M\0ignored\0:100644 100644 a b M\0x\t\xff\0\
+                        :100644 100644 a a R100\0old\n\0new b/name\0\
+                        1\t1\tx\t\xff\0\
+                        0\t0\t\0old\n\0new b/name\0";
+        let files = parse_raw_diff_metadata(records, true).unwrap();
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0].new_path.as_ref().unwrap().bytes(), b"x\t\xff");
+        assert_eq!(files[1].old_path.as_ref().unwrap().bytes(), b"old\n");
+        assert_eq!(files[1].new_path.as_ref().unwrap().bytes(), b"new b/name");
+        assert!(parse_raw_diff_metadata(b":100644 100644 a b M\0x\x001\t1\ty\0", true).is_err());
     }
 
     #[test]
@@ -927,7 +995,7 @@ mod tests {
         let metadata = format!(
             ":100644 100644 {SHA} {SHA} M\0first b/path\0:100644 100644 {SHA} {SHA} M\0second\0"
         );
-        let identities = parse_raw_diff_metadata(metadata.as_bytes()).unwrap();
+        let identities = parse_raw_diff_metadata(metadata.as_bytes(), false).unwrap();
         let patch = b"diff --git a/ambiguous b/path b/first b/path\nold mode 100644\nnew mode 100755\ndiff --git a/second b/second\nold mode 100644\nnew mode 100755\n";
         let diff = parse_diff(patch, &identities, false).unwrap();
         assert_eq!(diff.files.len(), 2);

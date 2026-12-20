@@ -5,8 +5,8 @@ expression: output
 
 === Log ===
 TEXT
- LOG  phig-demo · main · HEAD
-› ◌ aaaaaaaa 1700000000 Pat Example HEAD→main make history pleasant
+ LOG  phig-demo · main · HEAD ──────────────────────────────────────────────────────────────────────
+› ◌ aaaaaaaa 1700000000 Pat Example │ [HEAD→main] make history pleasant
 
 
 
@@ -28,25 +28,30 @@ Explain the change safely.
 Second body paragraph.
 
 M src/main.rs ─────────────────────────────────────────────────────────────────────────────── +1 -1
-        │ @@ -1 +1 @@
+───────── @@ -1 +1 @@
         │ -old
         │ +new
 
- j/k move · Enter inspect · / search · v mark · : commands · ? help                             1/1
+ j/k move  Enter inspect  / search  : commands  Tab diff  p preview  v mark  y copy ID  ? help  1/1
 STYLES
 0:0-4 fg=Cyan bg=Reset mod=BOLD | REVERSED text=" LOG "
 0:6-14 fg=Reset bg=Reset mod=BOLD text="phig-demo"
 0:15-17 fg=DarkGray bg=Reset mod=NONE text=" · "
-0:18-21 fg=Green bg=Reset mod=NONE text="main"
-0:22-28 fg=DarkGray bg=Reset mod=NONE text=" · HEAD"
+0:18-21 fg=Green bg=Reset mod=BOLD text="main"
+0:22-24 fg=DarkGray bg=Reset mod=NONE text=" · "
+0:25-28 fg=Cyan bg=Reset mod=NONE text="HEAD"
+0:29-99 fg=DarkGray bg=Reset mod=NONE text=" ──────────────────────────────────────────────────────────────────────"
 1:0-3 fg=Cyan bg=Reset mod=BOLD text="› ◌ "
 1:4-11 fg=Yellow bg=Reset mod=BOLD text="aaaaaaaa"
 1:12-12 fg=Reset bg=Reset mod=BOLD text=" "
-1:13-35 fg=DarkGray bg=Reset mod=BOLD text="1700000000 Pat Example "
-1:36-39 fg=Cyan bg=Reset mod=BOLD text="HEAD"
-1:40-40 fg=DarkGray bg=Reset mod=BOLD text="→"
-1:41-44 fg=Cyan bg=Reset mod=BOLD text="main"
-1:45-99 fg=Reset bg=Reset mod=BOLD text=" make history pleasant                                 "
+1:13-23 fg=DarkGray bg=Reset mod=BOLD text="1700000000 "
+1:24-35 fg=Reset bg=Reset mod=BOLD text="Pat Example "
+1:36-38 fg=DarkGray bg=Reset mod=BOLD text="│ ["
+1:39-42 fg=Cyan bg=Reset mod=BOLD text="HEAD"
+1:43-43 fg=DarkGray bg=Reset mod=BOLD text="→"
+1:44-47 fg=Cyan bg=Reset mod=BOLD text="main"
+1:48-49 fg=DarkGray bg=Reset mod=BOLD text="] "
+1:50-99 fg=Reset bg=Reset mod=BOLD text="make history pleasant                             "
 12:0-99 fg=DarkGray bg=Reset mod=NONE text="────────────────────────────────────────────────────────────────────────────────────────────────────"
 13:0-11 fg=Yellow bg=Reset mod=BOLD text="aaaaaaaaaaaa"
 13:14-17 fg=Cyan bg=Reset mod=BOLD text="HEAD"
@@ -62,36 +67,28 @@ STYLES
 22:13-92 fg=DarkGray bg=Reset mod=NONE text=" ───────────────────────────────────────────────────────────────────────────────"
 22:93-95 fg=Green bg=Reset mod=NONE text=" +1"
 22:96-98 fg=Red bg=Reset mod=NONE text=" -1"
-22:99-99 fg=DarkGray bg=Reset mod=NONE text=" "
-23:0-9 fg=DarkGray bg=Reset mod=NONE text="        │ "
-23:10-20 fg=Cyan bg=Reset mod=NONE text="@@ -1 +1 @@"
-23:21-99 fg=DarkGray bg=Reset mod=NONE text="                                                                               "
-24:0-9 fg=Red bg=Reset mod=DIM text="        │ "
-24:10-10 fg=Red bg=Reset mod=NONE text="-"
+23:0-9 fg=Cyan bg=Reset mod=NONE text="───────── "
+23:10-20 fg=DarkGray bg=Reset mod=NONE text="@@ -1 +1 @@"
+24:8-8 fg=Red bg=Reset mod=BOLD text="│"
+24:10-10 fg=Red bg=Reset mod=BOLD | REVERSED text="-"
 24:11-13 fg=Red bg=Reset mod=BOLD | UNDERLINED text="old"
-24:14-99 fg=DarkGray bg=Reset mod=NONE text="                                                                                      "
-25:0-9 fg=Green bg=Reset mod=DIM text="        │ "
-25:10-10 fg=Green bg=Reset mod=NONE text="+"
+25:8-8 fg=Green bg=Reset mod=BOLD text="│"
+25:10-10 fg=Green bg=Reset mod=BOLD | REVERSED text="+"
 25:11-13 fg=Green bg=Reset mod=BOLD | UNDERLINED text="new"
-25:14-99 fg=DarkGray bg=Reset mod=NONE text="                                                                                      "
-26:0-99 fg=DarkGray bg=Reset mod=NONE text="                                                                                                    "
-27:1-4 fg=Reset bg=Reset mod=BOLD text="j/k "
-27:5-11 fg=DarkGray bg=Reset mod=NONE text="move · "
-27:12-17 fg=Reset bg=Reset mod=BOLD text="Enter "
-27:18-27 fg=DarkGray bg=Reset mod=NONE text="inspect · "
-27:28-29 fg=Reset bg=Reset mod=BOLD text="/ "
-27:30-38 fg=DarkGray bg=Reset mod=NONE text="search · "
-27:39-40 fg=Reset bg=Reset mod=BOLD text="v "
-27:41-47 fg=DarkGray bg=Reset mod=NONE text="mark · "
-27:48-49 fg=Reset bg=Reset mod=BOLD text=": "
-27:50-60 fg=DarkGray bg=Reset mod=NONE text="commands · "
-27:61-62 fg=Reset bg=Reset mod=BOLD text="? "
-27:63-66 fg=DarkGray bg=Reset mod=NONE text="help"
-27:96-99 fg=DarkGray bg=Reset mod=NONE text="1/1 "
+27:1-4 fg=Cyan bg=Reset mod=BOLD text="j/k "
+27:11-16 fg=Cyan bg=Reset mod=BOLD text="Enter "
+27:26-27 fg=Cyan bg=Reset mod=BOLD text="/ "
+27:36-37 fg=Cyan bg=Reset mod=BOLD text=": "
+27:48-51 fg=Cyan bg=Reset mod=BOLD text="Tab "
+27:58-59 fg=Cyan bg=Reset mod=BOLD text="p "
+27:69-70 fg=Cyan bg=Reset mod=BOLD text="v "
+27:77-78 fg=Cyan bg=Reset mod=BOLD text="y "
+27:88-89 fg=Cyan bg=Reset mod=BOLD text="? "
+27:96-99 fg=Reset bg=Reset mod=BOLD text="1/1 "
 
 === Detail ===
 TEXT
- SHOW  phig-demo · main · HEAD
+ SHOW  phig-demo · main · HEAD ─────────────────────────────────────────────────────────────────────
 aaaaaaaaaaaa  HEAD→main
 make history pleasant
 Pat Example · 2y ago · 2023-11-14 18:13 -04:00 · pat@example.invalid
@@ -102,7 +99,7 @@ Explain the change safely.
 Second body paragraph.
 
 M src/main.rs ─────────────────────────────────────────────────────────────────────────────── +1 -1
-        │ @@ -1 +1 @@
+───────── @@ -1 +1 @@
         │ -old
         │ +new
 
@@ -118,13 +115,15 @@ M src/main.rs ──────────────────────
 
 
 
- f files · [/] hunk · w changes · F expand · T tree · : commands · ? help                  line 1/4
+ f files  [/] hunk  w changes  F expand  T tree  : commands  ? help                        line 1/4
 STYLES
 0:0-5 fg=Cyan bg=Reset mod=BOLD | REVERSED text=" SHOW "
 0:7-15 fg=Reset bg=Reset mod=BOLD text="phig-demo"
 0:16-18 fg=DarkGray bg=Reset mod=NONE text=" · "
-0:19-22 fg=Green bg=Reset mod=NONE text="main"
-0:23-29 fg=DarkGray bg=Reset mod=NONE text=" · HEAD"
+0:19-22 fg=Green bg=Reset mod=BOLD text="main"
+0:23-25 fg=DarkGray bg=Reset mod=NONE text=" · "
+0:26-29 fg=Cyan bg=Reset mod=NONE text="HEAD"
+0:30-99 fg=DarkGray bg=Reset mod=NONE text=" ─────────────────────────────────────────────────────────────────────"
 1:0-11 fg=Yellow bg=Reset mod=BOLD text="aaaaaaaaaaaa"
 1:14-17 fg=Cyan bg=Reset mod=BOLD text="HEAD"
 1:18-18 fg=DarkGray bg=Reset mod=NONE text="→"
@@ -139,33 +138,26 @@ STYLES
 10:13-92 fg=DarkGray bg=Reset mod=NONE text=" ───────────────────────────────────────────────────────────────────────────────"
 10:93-95 fg=Green bg=Reset mod=NONE text=" +1"
 10:96-98 fg=Red bg=Reset mod=NONE text=" -1"
-11:0-9 fg=DarkGray bg=Reset mod=NONE text="        │ "
-11:10-20 fg=Cyan bg=Reset mod=NONE text="@@ -1 +1 @@"
-12:0-9 fg=Red bg=Reset mod=DIM text="        │ "
-12:10-10 fg=Red bg=Reset mod=NONE text="-"
+11:0-9 fg=Cyan bg=Reset mod=NONE text="───────── "
+11:10-20 fg=DarkGray bg=Reset mod=NONE text="@@ -1 +1 @@"
+12:8-8 fg=Red bg=Reset mod=BOLD text="│"
+12:10-10 fg=Red bg=Reset mod=BOLD | REVERSED text="-"
 12:11-13 fg=Red bg=Reset mod=BOLD | UNDERLINED text="old"
-13:0-9 fg=Green bg=Reset mod=DIM text="        │ "
-13:10-10 fg=Green bg=Reset mod=NONE text="+"
+13:8-8 fg=Green bg=Reset mod=BOLD text="│"
+13:10-10 fg=Green bg=Reset mod=BOLD | REVERSED text="+"
 13:11-13 fg=Green bg=Reset mod=BOLD | UNDERLINED text="new"
-27:1-2 fg=Reset bg=Reset mod=BOLD text="f "
-27:3-10 fg=DarkGray bg=Reset mod=NONE text="files · "
-27:11-14 fg=Reset bg=Reset mod=BOLD text="[/] "
-27:15-21 fg=DarkGray bg=Reset mod=NONE text="hunk · "
-27:22-23 fg=Reset bg=Reset mod=BOLD text="w "
-27:24-33 fg=DarkGray bg=Reset mod=NONE text="changes · "
-27:34-35 fg=Reset bg=Reset mod=BOLD text="F "
-27:36-44 fg=DarkGray bg=Reset mod=NONE text="expand · "
-27:45-46 fg=Reset bg=Reset mod=BOLD text="T "
-27:47-53 fg=DarkGray bg=Reset mod=NONE text="tree · "
-27:54-55 fg=Reset bg=Reset mod=BOLD text=": "
-27:56-66 fg=DarkGray bg=Reset mod=NONE text="commands · "
-27:67-68 fg=Reset bg=Reset mod=BOLD text="? "
-27:69-72 fg=DarkGray bg=Reset mod=NONE text="help"
-27:91-99 fg=DarkGray bg=Reset mod=NONE text="line 1/4 "
+27:1-2 fg=Cyan bg=Reset mod=BOLD text="f "
+27:10-13 fg=Cyan bg=Reset mod=BOLD text="[/] "
+27:20-21 fg=Cyan bg=Reset mod=BOLD text="w "
+27:31-32 fg=Cyan bg=Reset mod=BOLD text="F "
+27:41-42 fg=Cyan bg=Reset mod=BOLD text="T "
+27:49-50 fg=Cyan bg=Reset mod=BOLD text=": "
+27:61-62 fg=Cyan bg=Reset mod=BOLD text="? "
+27:91-99 fg=Reset bg=Reset mod=BOLD text="line 1/4 "
 
 === Compare ===
 TEXT
- COMPARE  phig-demo · main · HEAD
+ COMPARE  phig-demo · main · HEAD ──────────────────────────────────────────────────────────────────
 
 
 
@@ -192,33 +184,28 @@ TEXT
 
 
 
- f files · w changes · x swap · M mode · [/] hunk · : commands · ? help                      line 1
+ f files  w changes  x swap  M mode  [/] hunk  : commands  ? help                            line 1
 STYLES
 0:0-8 fg=Cyan bg=Reset mod=BOLD | REVERSED text=" COMPARE "
 0:10-18 fg=Reset bg=Reset mod=BOLD text="phig-demo"
 0:19-21 fg=DarkGray bg=Reset mod=NONE text=" · "
-0:22-25 fg=Green bg=Reset mod=NONE text="main"
-0:26-32 fg=DarkGray bg=Reset mod=NONE text=" · HEAD"
+0:22-25 fg=Green bg=Reset mod=BOLD text="main"
+0:26-28 fg=DarkGray bg=Reset mod=NONE text=" · "
+0:29-32 fg=Cyan bg=Reset mod=NONE text="HEAD"
+0:33-99 fg=DarkGray bg=Reset mod=NONE text=" ──────────────────────────────────────────────────────────────────"
 13:0-99 fg=DarkGray bg=Reset mod=NONE text="                                       Comparison unavailable                                       "
-27:1-2 fg=Reset bg=Reset mod=BOLD text="f "
-27:3-10 fg=DarkGray bg=Reset mod=NONE text="files · "
-27:11-12 fg=Reset bg=Reset mod=BOLD text="w "
-27:13-22 fg=DarkGray bg=Reset mod=NONE text="changes · "
-27:23-24 fg=Reset bg=Reset mod=BOLD text="x "
-27:25-31 fg=DarkGray bg=Reset mod=NONE text="swap · "
-27:32-33 fg=Reset bg=Reset mod=BOLD text="M "
-27:34-40 fg=DarkGray bg=Reset mod=NONE text="mode · "
-27:41-44 fg=Reset bg=Reset mod=BOLD text="[/] "
-27:45-51 fg=DarkGray bg=Reset mod=NONE text="hunk · "
-27:52-53 fg=Reset bg=Reset mod=BOLD text=": "
-27:54-64 fg=DarkGray bg=Reset mod=NONE text="commands · "
-27:65-66 fg=Reset bg=Reset mod=BOLD text="? "
-27:67-70 fg=DarkGray bg=Reset mod=NONE text="help"
-27:93-99 fg=DarkGray bg=Reset mod=NONE text="line 1 "
+27:1-2 fg=Cyan bg=Reset mod=BOLD text="f "
+27:10-11 fg=Cyan bg=Reset mod=BOLD text="w "
+27:21-22 fg=Cyan bg=Reset mod=BOLD text="x "
+27:29-30 fg=Cyan bg=Reset mod=BOLD text="M "
+27:37-40 fg=Cyan bg=Reset mod=BOLD text="[/] "
+27:47-48 fg=Cyan bg=Reset mod=BOLD text=": "
+27:59-60 fg=Cyan bg=Reset mod=BOLD text="? "
+27:93-99 fg=Reset bg=Reset mod=BOLD text="line 1 "
 
 === Refs ===
 TEXT
- REFS  phig-demo · main · HEAD
+ REFS  phig-demo · main · HEAD ─────────────────────────────────────────────────────────────────────
 
 
 
@@ -245,29 +232,26 @@ TEXT
 
 
 
- j/k move · Enter open · / search · : commands · ? help                                         0/0
+ j/k move  Enter open  / search  : commands  ? help                                             0/0
 STYLES
 0:0-5 fg=Cyan bg=Reset mod=BOLD | REVERSED text=" REFS "
 0:7-15 fg=Reset bg=Reset mod=BOLD text="phig-demo"
 0:16-18 fg=DarkGray bg=Reset mod=NONE text=" · "
-0:19-22 fg=Green bg=Reset mod=NONE text="main"
-0:23-29 fg=DarkGray bg=Reset mod=NONE text=" · HEAD"
+0:19-22 fg=Green bg=Reset mod=BOLD text="main"
+0:23-25 fg=DarkGray bg=Reset mod=NONE text=" · "
+0:26-29 fg=Cyan bg=Reset mod=NONE text="HEAD"
+0:30-99 fg=DarkGray bg=Reset mod=NONE text=" ─────────────────────────────────────────────────────────────────────"
 13:0-99 fg=DarkGray bg=Reset mod=NONE text="                                               No refs                                              "
-27:1-4 fg=Reset bg=Reset mod=BOLD text="j/k "
-27:5-11 fg=DarkGray bg=Reset mod=NONE text="move · "
-27:12-17 fg=Reset bg=Reset mod=BOLD text="Enter "
-27:18-24 fg=DarkGray bg=Reset mod=NONE text="open · "
-27:25-26 fg=Reset bg=Reset mod=BOLD text="/ "
-27:27-35 fg=DarkGray bg=Reset mod=NONE text="search · "
-27:36-37 fg=Reset bg=Reset mod=BOLD text=": "
-27:38-48 fg=DarkGray bg=Reset mod=NONE text="commands · "
-27:49-50 fg=Reset bg=Reset mod=BOLD text="? "
-27:51-54 fg=DarkGray bg=Reset mod=NONE text="help"
-27:96-99 fg=DarkGray bg=Reset mod=NONE text="0/0 "
+27:1-4 fg=Cyan bg=Reset mod=BOLD text="j/k "
+27:11-16 fg=Cyan bg=Reset mod=BOLD text="Enter "
+27:23-24 fg=Cyan bg=Reset mod=BOLD text="/ "
+27:33-34 fg=Cyan bg=Reset mod=BOLD text=": "
+27:45-46 fg=Cyan bg=Reset mod=BOLD text="? "
+27:96-99 fg=Reset bg=Reset mod=BOLD text="0/0 "
 
 === Status ===
 TEXT
- STATUS  phig-demo · main · HEAD
+ STATUS  phig-demo · main · HEAD ───────────────────────────────────────────────────────────────────
 
 
 
@@ -294,27 +278,25 @@ TEXT
 
 
 
- j/k move · no changes · d staged/unstaged · : commands · ? help                                0/0
+ j/k move  no changes  d staged/unstaged  : commands  ? help                                    0/0
 STYLES
 0:0-7 fg=Cyan bg=Reset mod=BOLD | REVERSED text=" STATUS "
 0:9-17 fg=Reset bg=Reset mod=BOLD text="phig-demo"
 0:18-20 fg=DarkGray bg=Reset mod=NONE text=" · "
-0:21-24 fg=Green bg=Reset mod=NONE text="main"
-0:25-31 fg=DarkGray bg=Reset mod=NONE text=" · HEAD"
+0:21-24 fg=Green bg=Reset mod=BOLD text="main"
+0:25-27 fg=DarkGray bg=Reset mod=NONE text=" · "
+0:28-31 fg=Cyan bg=Reset mod=NONE text="HEAD"
+0:32-99 fg=DarkGray bg=Reset mod=NONE text=" ───────────────────────────────────────────────────────────────────"
 13:0-99 fg=DarkGray bg=Reset mod=NONE text="                                         Working tree clean                                         "
-27:1-4 fg=Reset bg=Reset mod=BOLD text="j/k "
-27:5-24 fg=DarkGray bg=Reset mod=NONE text="move · no changes · "
-27:25-26 fg=Reset bg=Reset mod=BOLD text="d "
-27:27-44 fg=DarkGray bg=Reset mod=NONE text="staged/unstaged · "
-27:45-46 fg=Reset bg=Reset mod=BOLD text=": "
-27:47-57 fg=DarkGray bg=Reset mod=NONE text="commands · "
-27:58-59 fg=Reset bg=Reset mod=BOLD text="? "
-27:60-63 fg=DarkGray bg=Reset mod=NONE text="help"
-27:96-99 fg=DarkGray bg=Reset mod=NONE text="0/0 "
+27:1-4 fg=Cyan bg=Reset mod=BOLD text="j/k "
+27:23-24 fg=Cyan bg=Reset mod=BOLD text="d "
+27:42-43 fg=Cyan bg=Reset mod=BOLD text=": "
+27:54-55 fg=Cyan bg=Reset mod=BOLD text="? "
+27:96-99 fg=Reset bg=Reset mod=BOLD text="0/0 "
 
 === StatusDiff ===
 TEXT
- STATUS DIFF  phig-demo · main · HEAD
+ STATUS DIFF  phig-demo · main · HEAD ──────────────────────────────────────────────────────────────
 
 
 
@@ -341,33 +323,28 @@ TEXT
 
 
 
- f files · [/] hunk · w changes · F expand · T tree · : commands · ? help                    line 1
+ f files  [/] hunk  w changes  F expand  T tree  : commands  ? help                          line 1
 STYLES
 0:0-12 fg=Cyan bg=Reset mod=BOLD | REVERSED text=" STATUS DIFF "
 0:14-22 fg=Reset bg=Reset mod=BOLD text="phig-demo"
 0:23-25 fg=DarkGray bg=Reset mod=NONE text=" · "
-0:26-29 fg=Green bg=Reset mod=NONE text="main"
-0:30-36 fg=DarkGray bg=Reset mod=NONE text=" · HEAD"
+0:26-29 fg=Green bg=Reset mod=BOLD text="main"
+0:30-32 fg=DarkGray bg=Reset mod=NONE text=" · "
+0:33-36 fg=Cyan bg=Reset mod=NONE text="HEAD"
+0:37-99 fg=DarkGray bg=Reset mod=NONE text=" ──────────────────────────────────────────────────────────────"
 13:0-99 fg=DarkGray bg=Reset mod=NONE text="                                      Working diff unavailable                                      "
-27:1-2 fg=Reset bg=Reset mod=BOLD text="f "
-27:3-10 fg=DarkGray bg=Reset mod=NONE text="files · "
-27:11-14 fg=Reset bg=Reset mod=BOLD text="[/] "
-27:15-21 fg=DarkGray bg=Reset mod=NONE text="hunk · "
-27:22-23 fg=Reset bg=Reset mod=BOLD text="w "
-27:24-33 fg=DarkGray bg=Reset mod=NONE text="changes · "
-27:34-35 fg=Reset bg=Reset mod=BOLD text="F "
-27:36-44 fg=DarkGray bg=Reset mod=NONE text="expand · "
-27:45-46 fg=Reset bg=Reset mod=BOLD text="T "
-27:47-53 fg=DarkGray bg=Reset mod=NONE text="tree · "
-27:54-55 fg=Reset bg=Reset mod=BOLD text=": "
-27:56-66 fg=DarkGray bg=Reset mod=NONE text="commands · "
-27:67-68 fg=Reset bg=Reset mod=BOLD text="? "
-27:69-72 fg=DarkGray bg=Reset mod=NONE text="help"
-27:93-99 fg=DarkGray bg=Reset mod=NONE text="line 1 "
+27:1-2 fg=Cyan bg=Reset mod=BOLD text="f "
+27:10-13 fg=Cyan bg=Reset mod=BOLD text="[/] "
+27:20-21 fg=Cyan bg=Reset mod=BOLD text="w "
+27:31-32 fg=Cyan bg=Reset mod=BOLD text="F "
+27:41-42 fg=Cyan bg=Reset mod=BOLD text="T "
+27:49-50 fg=Cyan bg=Reset mod=BOLD text=": "
+27:61-62 fg=Cyan bg=Reset mod=BOLD text="? "
+27:93-99 fg=Reset bg=Reset mod=BOLD text="line 1 "
 
 === Tree ===
 TEXT
- TREE  phig-demo · main · HEAD  /
+ TREE  phig-demo · main · HEAD · / ─────────────────────────────────────────────────────────────────
 
 
 
@@ -394,29 +371,26 @@ TEXT
 
 
 
- j/k move · Enter open · Backspace up · : commands · ? help                                     0/0
+ j/k move  Enter open  Backspace up  : commands  ? help                                         0/0
 STYLES
 0:0-5 fg=Cyan bg=Reset mod=BOLD | REVERSED text=" TREE "
 0:7-15 fg=Reset bg=Reset mod=BOLD text="phig-demo"
 0:16-18 fg=DarkGray bg=Reset mod=NONE text=" · "
-0:19-22 fg=Green bg=Reset mod=NONE text="main"
-0:23-32 fg=DarkGray bg=Reset mod=NONE text=" · HEAD  /"
+0:19-22 fg=Green bg=Reset mod=BOLD text="main"
+0:23-25 fg=DarkGray bg=Reset mod=NONE text=" · "
+0:26-29 fg=Cyan bg=Reset mod=NONE text="HEAD"
+0:30-99 fg=DarkGray bg=Reset mod=NONE text=" · / ─────────────────────────────────────────────────────────────────"
 13:0-99 fg=DarkGray bg=Reset mod=NONE text="                                             Empty tree                                             "
-27:1-4 fg=Reset bg=Reset mod=BOLD text="j/k "
-27:5-11 fg=DarkGray bg=Reset mod=NONE text="move · "
-27:12-17 fg=Reset bg=Reset mod=BOLD text="Enter "
-27:18-24 fg=DarkGray bg=Reset mod=NONE text="open · "
-27:25-34 fg=Reset bg=Reset mod=BOLD text="Backspace "
-27:35-39 fg=DarkGray bg=Reset mod=NONE text="up · "
-27:40-41 fg=Reset bg=Reset mod=BOLD text=": "
-27:42-52 fg=DarkGray bg=Reset mod=NONE text="commands · "
-27:53-54 fg=Reset bg=Reset mod=BOLD text="? "
-27:55-58 fg=DarkGray bg=Reset mod=NONE text="help"
-27:96-99 fg=DarkGray bg=Reset mod=NONE text="0/0 "
+27:1-4 fg=Cyan bg=Reset mod=BOLD text="j/k "
+27:11-16 fg=Cyan bg=Reset mod=BOLD text="Enter "
+27:23-32 fg=Cyan bg=Reset mod=BOLD text="Backspace "
+27:37-38 fg=Cyan bg=Reset mod=BOLD text=": "
+27:49-50 fg=Cyan bg=Reset mod=BOLD text="? "
+27:96-99 fg=Reset bg=Reset mod=BOLD text="0/0 "
 
 === Blob ===
 TEXT
- BLOB  phig-demo · main · HEAD
+ BLOB  phig-demo · main · HEAD ─────────────────────────────────────────────────────────────────────
 
 
 
@@ -443,29 +417,26 @@ TEXT
 
 
 
- j/k scroll · / search · b blame · : commands · ? help                                       line 1
+ j/k scroll  / search  b blame  : commands  ? help                                           line 1
 STYLES
 0:0-5 fg=Cyan bg=Reset mod=BOLD | REVERSED text=" BLOB "
 0:7-15 fg=Reset bg=Reset mod=BOLD text="phig-demo"
 0:16-18 fg=DarkGray bg=Reset mod=NONE text=" · "
-0:19-22 fg=Green bg=Reset mod=NONE text="main"
-0:23-29 fg=DarkGray bg=Reset mod=NONE text=" · HEAD"
+0:19-22 fg=Green bg=Reset mod=BOLD text="main"
+0:23-25 fg=DarkGray bg=Reset mod=NONE text=" · "
+0:26-29 fg=Cyan bg=Reset mod=NONE text="HEAD"
+0:30-99 fg=DarkGray bg=Reset mod=NONE text=" ─────────────────────────────────────────────────────────────────────"
 13:0-99 fg=DarkGray bg=Reset mod=NONE text="                                            Loading blob…                                           "
-27:1-4 fg=Reset bg=Reset mod=BOLD text="j/k "
-27:5-13 fg=DarkGray bg=Reset mod=NONE text="scroll · "
-27:14-15 fg=Reset bg=Reset mod=BOLD text="/ "
-27:16-24 fg=DarkGray bg=Reset mod=NONE text="search · "
-27:25-26 fg=Reset bg=Reset mod=BOLD text="b "
-27:27-34 fg=DarkGray bg=Reset mod=NONE text="blame · "
-27:35-36 fg=Reset bg=Reset mod=BOLD text=": "
-27:37-47 fg=DarkGray bg=Reset mod=NONE text="commands · "
-27:48-49 fg=Reset bg=Reset mod=BOLD text="? "
-27:50-53 fg=DarkGray bg=Reset mod=NONE text="help"
-27:93-99 fg=DarkGray bg=Reset mod=NONE text="line 1 "
+27:1-4 fg=Cyan bg=Reset mod=BOLD text="j/k "
+27:13-14 fg=Cyan bg=Reset mod=BOLD text="/ "
+27:23-24 fg=Cyan bg=Reset mod=BOLD text="b "
+27:32-33 fg=Cyan bg=Reset mod=BOLD text=": "
+27:44-45 fg=Cyan bg=Reset mod=BOLD text="? "
+27:93-99 fg=Reset bg=Reset mod=BOLD text="line 1 "
 
 === Blame ===
 TEXT
- BLAME  phig-demo · main · HEAD
+ BLAME  phig-demo · main · HEAD ────────────────────────────────────────────────────────────────────
 
 
 
@@ -492,29 +463,26 @@ TEXT
 
 
 
- j/k move · Enter open · / search · : commands · ? help                                         0/0
+ j/k move  Enter open  / search  : commands  ? help                                             0/0
 STYLES
 0:0-6 fg=Cyan bg=Reset mod=BOLD | REVERSED text=" BLAME "
 0:8-16 fg=Reset bg=Reset mod=BOLD text="phig-demo"
 0:17-19 fg=DarkGray bg=Reset mod=NONE text=" · "
-0:20-23 fg=Green bg=Reset mod=NONE text="main"
-0:24-30 fg=DarkGray bg=Reset mod=NONE text=" · HEAD"
+0:20-23 fg=Green bg=Reset mod=BOLD text="main"
+0:24-26 fg=DarkGray bg=Reset mod=NONE text=" · "
+0:27-30 fg=Cyan bg=Reset mod=NONE text="HEAD"
+0:31-99 fg=DarkGray bg=Reset mod=NONE text=" ────────────────────────────────────────────────────────────────────"
 13:0-99 fg=DarkGray bg=Reset mod=NONE text="                                           No blame lines                                           "
-27:1-4 fg=Reset bg=Reset mod=BOLD text="j/k "
-27:5-11 fg=DarkGray bg=Reset mod=NONE text="move · "
-27:12-17 fg=Reset bg=Reset mod=BOLD text="Enter "
-27:18-24 fg=DarkGray bg=Reset mod=NONE text="open · "
-27:25-26 fg=Reset bg=Reset mod=BOLD text="/ "
-27:27-35 fg=DarkGray bg=Reset mod=NONE text="search · "
-27:36-37 fg=Reset bg=Reset mod=BOLD text=": "
-27:38-48 fg=DarkGray bg=Reset mod=NONE text="commands · "
-27:49-50 fg=Reset bg=Reset mod=BOLD text="? "
-27:51-54 fg=DarkGray bg=Reset mod=NONE text="help"
-27:96-99 fg=DarkGray bg=Reset mod=NONE text="0/0 "
+27:1-4 fg=Cyan bg=Reset mod=BOLD text="j/k "
+27:11-16 fg=Cyan bg=Reset mod=BOLD text="Enter "
+27:23-24 fg=Cyan bg=Reset mod=BOLD text="/ "
+27:33-34 fg=Cyan bg=Reset mod=BOLD text=": "
+27:45-46 fg=Cyan bg=Reset mod=BOLD text="? "
+27:96-99 fg=Reset bg=Reset mod=BOLD text="0/0 "
 
 === Stash ===
 TEXT
- STASH  phig-demo · main · HEAD
+ STASH  phig-demo · main · HEAD ────────────────────────────────────────────────────────────────────
 
 
 
@@ -541,22 +509,19 @@ TEXT
 
 
 
- j/k move · Enter open · / search · : commands · ? help                                         0/0
+ j/k move  Enter open  / search  : commands  ? help                                             0/0
 STYLES
 0:0-6 fg=Cyan bg=Reset mod=BOLD | REVERSED text=" STASH "
 0:8-16 fg=Reset bg=Reset mod=BOLD text="phig-demo"
 0:17-19 fg=DarkGray bg=Reset mod=NONE text=" · "
-0:20-23 fg=Green bg=Reset mod=NONE text="main"
-0:24-30 fg=DarkGray bg=Reset mod=NONE text=" · HEAD"
+0:20-23 fg=Green bg=Reset mod=BOLD text="main"
+0:24-26 fg=DarkGray bg=Reset mod=NONE text=" · "
+0:27-30 fg=Cyan bg=Reset mod=NONE text="HEAD"
+0:31-99 fg=DarkGray bg=Reset mod=NONE text=" ────────────────────────────────────────────────────────────────────"
 13:0-99 fg=DarkGray bg=Reset mod=NONE text="                                             No stashes                                             "
-27:1-4 fg=Reset bg=Reset mod=BOLD text="j/k "
-27:5-11 fg=DarkGray bg=Reset mod=NONE text="move · "
-27:12-17 fg=Reset bg=Reset mod=BOLD text="Enter "
-27:18-24 fg=DarkGray bg=Reset mod=NONE text="open · "
-27:25-26 fg=Reset bg=Reset mod=BOLD text="/ "
-27:27-35 fg=DarkGray bg=Reset mod=NONE text="search · "
-27:36-37 fg=Reset bg=Reset mod=BOLD text=": "
-27:38-48 fg=DarkGray bg=Reset mod=NONE text="commands · "
-27:49-50 fg=Reset bg=Reset mod=BOLD text="? "
-27:51-54 fg=DarkGray bg=Reset mod=NONE text="help"
-27:96-99 fg=DarkGray bg=Reset mod=NONE text="0/0 "
+27:1-4 fg=Cyan bg=Reset mod=BOLD text="j/k "
+27:11-16 fg=Cyan bg=Reset mod=BOLD text="Enter "
+27:23-24 fg=Cyan bg=Reset mod=BOLD text="/ "
+27:33-34 fg=Cyan bg=Reset mod=BOLD text=": "
+27:45-46 fg=Cyan bg=Reset mod=BOLD text="? "
+27:96-99 fg=Reset bg=Reset mod=BOLD text="0/0 "

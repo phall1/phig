@@ -1,5 +1,6 @@
 //! Shared patch rendering for detail and inspection views.
 
+mod source;
 mod split;
 
 use std::ops::Range;
@@ -19,7 +20,7 @@ use crate::{
 };
 
 use super::{
-    format::{display_width, highlight_matches},
+    format::display_width,
     history::render_preview,
     layout::{can_split_patch, diff_content_rows},
     theme::RenderContext,
@@ -63,11 +64,14 @@ pub(super) fn render_diff_value(
         area.width,
         diff_content_rows(area.height, diff.truncated),
     );
-    if app.diff_split && can_split_patch(area.width) {
-        split::render(frame, app, content, context);
-    } else {
-        render_unified(frame, app, content, active, context);
-    }
+    let index = app.patch_index();
+    let painter = Patch {
+        diff,
+        index: &index,
+        search: &app.search_query,
+        context,
+    };
+    painter.viewport(frame, app, content, active);
     if diff.truncated && area.height > 1 {
         let warning_area = Rect::new(area.x, area.bottom().saturating_sub(1), area.width, 1);
         frame.render_widget(
@@ -78,72 +82,52 @@ pub(super) fn render_diff_value(
     }
 }
 
-fn render_unified(
-    frame: &mut Canvas<'_>,
-    app: &App,
-    area: Rect,
-    active: bool,
-    context: &RenderContext,
-) {
-    let Some(diff) = app.active_diff() else {
-        return;
-    };
-    let index = app.patch_index();
-    let map = index.rows(false, app.diff_changes_only);
-    let lines: Vec<Line<'_>> = map
-        .rows
-        .iter()
-        .skip(map.first_row(app.diff_scroll, usize::from(area.height)))
-        .take(usize::from(area.height))
-        .map(|&raw| {
-            let line = &diff.lines[raw];
-            if let Some(line) = anchor_line(diff, &index, raw, area.width, context) {
-                return line;
+struct Patch<'a> {
+    diff: &'a Diff,
+    index: &'a PatchIndex,
+    search: &'a str,
+    context: &'a RenderContext,
+}
+
+impl Patch<'_> {
+    fn viewport(&self, frame: &mut Canvas<'_>, app: &App, area: Rect, active: bool) {
+        let split = app.diff_split && can_split_patch(area.width);
+        let map = self.index.rows(split, app.diff_changes_only);
+        let start = map.first_row(app.diff_scroll, usize::from(area.height));
+        let target = active.then(|| map.position(app.diff_scroll));
+        for (row, &raw) in area.rows().zip(&map.rows[start..]) {
+            let selected = target == Some(start + usize::from(row.y - area.y));
+            if let Some(anchor) = anchor_line(self.diff, self.index, raw, row.width, self.context) {
+                frame.render_widget(anchor, row);
+            } else if split {
+                self.split(frame, raw, row, selected);
+            } else {
+                self.unified(frame, raw, row, selected);
             }
-            let source = &index.lines[raw];
-            let changes = index.word_changes(diff, raw);
-            let mut spans = vec![Span::styled(
-                format!(
-                    "{:>width$} {:>width$} {} ",
-                    number(source.old),
-                    number(source.new),
-                    context.glyphs().vertical,
-                    width = index.number_width,
-                ),
-                gutter_style(line.kind, context),
-            )];
-            spans.extend(highlight_matches(
-                content_spans(
-                    line,
-                    changes.as_ref().map_or(&[], |changes| match line.kind {
-                        DiffLineKind::Removed => changes.old.as_slice(),
-                        _ => changes.new.as_slice(),
-                    }),
-                    line_style(line, context),
-                ),
-                &app.search_query,
-                context.search_hit(),
-            ));
-            Line::from(spans)
-        })
-        .collect();
-    let style = if active || context.is_monochrome() {
-        Style::reset()
-    } else {
-        context.style(context.muted())
-    };
-    frame.render_widget(Paragraph::new(lines).style(style), area);
+        }
+    }
+
+    fn unified(&self, frame: &mut Canvas<'_>, raw: usize, row: Rect, selected: bool) {
+        let line = &self.diff.lines[raw];
+        let source = &self.index.lines[raw];
+        let changes = self.index.word_changes(self.diff, raw);
+        let words = changes.as_ref().map_or(&[][..], |changes| match line.kind {
+            DiffLineKind::Removed => changes.old.as_slice(),
+            _ => changes.new.as_slice(),
+        });
+        self.source(frame, row, line, words, [source.old, source.new], selected);
+    }
 }
 
 /// Rows that are not source lines: file banners, hunk headers, and Git's
 /// notes such as mode changes or a missing final newline.
-fn anchor_line(
-    diff: &Diff,
+fn anchor_line<'a>(
+    diff: &'a Diff,
     index: &PatchIndex,
     raw: usize,
     width: u16,
     context: &RenderContext,
-) -> Option<Line<'static>> {
+) -> Option<Line<'a>> {
     let line = &diff.lines[raw];
     match line.kind {
         DiffLineKind::FileHeader => Some(file_banner(diff, index, raw, width, context)),
@@ -151,9 +135,10 @@ fn anchor_line(
         DiffLineKind::Metadata => Some(Line::from(vec![
             Span::raw(gutter_blank(index)),
             Span::styled(
-                format!("{} {}", context.glyphs().vertical, line.text),
+                format!("{} ", context.glyphs().vertical),
                 context.style(context.muted()),
             ),
+            Span::styled(line.text.as_str(), context.style(context.muted())),
         ])),
         _ => None,
     }
@@ -256,24 +241,33 @@ pub(super) fn status_style(status: TreeStatus, context: &RenderContext) -> Style
 
 /// `@@ -21,6 +21,7 @@ fn name` with the range quiet and the enclosing
 /// function name, when Git found one, kept readable.
-fn hunk_header(line: &DiffLine, index: &PatchIndex, context: &RenderContext) -> Line<'static> {
+pub(super) fn hunk_parts(line: &DiffLine) -> (&str, &str) {
     let text = line.text.as_str();
-    let (range, scope) = text
-        .strip_prefix("@@")
+    text.strip_prefix("@@")
         .and_then(|rest| rest.find("@@").map(|end| end + 4))
         .and_then(|end| text.get(..end).zip(text.get(end..)))
-        .unwrap_or((text, ""));
+        .unwrap_or((text, ""))
+}
+
+fn hunk_header<'a>(line: &'a DiffLine, index: &PatchIndex, context: &RenderContext) -> Line<'a> {
+    let (range, scope) = hunk_parts(line);
     Line::from(vec![
         Span::styled(
-            format!("{}{} ", gutter_blank(index), context.glyphs().vertical),
-            context.style(context.muted()),
+            format!(
+                "{} ",
+                context
+                    .glyphs()
+                    .horizontal
+                    .repeat(index.number_width * 2 + 3)
+            ),
+            context.style(context.accent()),
         ),
-        Span::styled(range.to_owned(), context.style(context.accent())),
-        Span::styled(scope.to_owned(), context.strong(Color::Reset)),
+        Span::styled(range, context.style(context.muted())),
+        Span::styled(scope, context.strong(context.accent())),
     ])
 }
 
-fn truncate_start(value: &str, width: usize, ellipsis: &str) -> String {
+pub(super) fn truncate_start(value: &str, width: usize, ellipsis: &str) -> String {
     if display_width(value) <= width {
         return value.to_owned();
     }
@@ -295,10 +289,6 @@ fn truncate_start(value: &str, width: usize, ellipsis: &str) -> String {
     clipped
 }
 
-fn number(value: Option<usize>) -> String {
-    value.map_or_else(String::new, |n| n.to_string())
-}
-
 fn gutter_style(kind: DiffLineKind, context: &RenderContext) -> Style {
     match kind {
         DiffLineKind::Added => context.emphasize(context.style(context.added()), Modifier::DIM),
@@ -318,55 +308,45 @@ fn line_style(line: &DiffLine, context: &RenderContext) -> Style {
     }
 }
 
-fn content_spans<'a>(line: &'a DiffLine, ranges: &[Range<usize>], style: Style) -> Vec<Span<'a>> {
-    let mut spans = Vec::new();
-    let mut cursor = 0;
-    for range in ranges {
-        let Some(text) = line.text.get(range.clone()) else {
-            continue;
-        };
-        spans.push(Span::styled(&line.text[cursor..range.start], style));
-        spans.push(Span::styled(text, style.bold().underlined()));
-        cursor = range.end;
-    }
-    spans.push(Span::styled(&line.text[cursor..], style));
-    spans
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selected_replacement_clips_each_side_without_crossing_the_divider() {
+        use ratatui::buffer::Buffer;
+        let mut diff = crate::app::patch::fixture();
+        diff.lines[5].text = format!("-old {}", "界".repeat(60));
+        diff.lines[6].text = format!("+new {}", "x".repeat(120));
+        let context = RenderContext::new(Default::default());
+        let patch = Patch {
+            diff: &diff,
+            index: &PatchIndex::new(&diff),
+            search: "",
+            context: &context,
+        };
+        let area = Rect::new(4, 3, 100, 1);
+        let mut buf = Buffer::empty(area);
+        let cursor = Default::default();
+        let mut frame = Canvas::new(&mut buf, &cursor);
+        patch.split(&mut frame, 5, area, true);
+        let text = buf
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        let glyphs = context.glyphs();
+        assert_eq!(text.matches(glyphs.selected).count(), 2);
+        assert!(text.contains("-old "));
+        assert!(text.contains("+new "));
+        assert!(text.contains(&format!("{}{}", glyphs.ellipsis, glyphs.vertical)));
+        assert!(text.ends_with(glyphs.ellipsis));
+    }
 
     #[test]
     fn file_label_suffix_keeps_graphemes_intact_and_fits() {
         assert_eq!(truncate_start("src/long/👩‍💻.rs", 6, "…"), "…👩‍💻.rs");
         assert_eq!(truncate_start("src/cafe\u{301}", 2, "…"), "…e\u{301}");
         assert_eq!(truncate_start("src/path", 2, "..."), "");
-    }
-
-    #[test]
-    fn library_refinement_separates_changed_words_and_preserves_unicode() {
-        let old = DiffLine {
-            kind: DiffLineKind::Removed,
-            text: "-let café = 100; // old value".into(),
-        };
-        let start = old.text.find("100").unwrap();
-        let spans = content_spans(
-            &old,
-            &[start..start + 3, start + 8..start + 11],
-            Style::reset(),
-        );
-        assert_eq!(
-            spans
-                .iter()
-                .map(|span| span.content.as_ref())
-                .collect::<String>(),
-            old.text
-        );
-        assert!(spans.iter().any(|span| {
-            span.style
-                .add_modifier
-                .contains(ratatui::style::Modifier::UNDERLINED)
-        }));
     }
 }

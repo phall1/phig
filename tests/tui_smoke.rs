@@ -394,6 +394,14 @@ fn narrow_log_cannot_focus_an_invisible_preview() {
     // Crossterm may position each styled span separately, so wait on the
     // selected commit's unique first word rather than a contiguous row.
     wait_for_marker(&output, "first", Duration::from_secs(5));
+    output.lock().unwrap().clear();
+    writer.write_all(b"K").unwrap();
+    writer.flush().unwrap();
+    wait_for_marker(&output, "+two", Duration::from_secs(5));
+    output.lock().unwrap().clear();
+    writer.write_all(b"J").unwrap();
+    writer.flush().unwrap();
+    wait_for_marker(&output, "first", Duration::from_secs(5));
     let status = retry_key_until_exit(&mut child, &mut writer, b"q", Duration::from_secs(8));
     drop(writer);
     drop(pair.master);

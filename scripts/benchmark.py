@@ -96,6 +96,16 @@ def rss_mib(value: float) -> float:
     return value / (1024 * 1024) if sys.platform == "darwin" else value / 1024
 
 
+def read_frame(master: int) -> bytes:
+    ready, _, _ = select.select([master], [], [], 0.05)
+    if not ready:
+        return b""
+    try:
+        return os.read(master, 65536)
+    except OSError:
+        return b""
+
+
 def first_useful_frame(
     binary: Path, repository: Path, marker: bytes, timeout: float
 ) -> tuple[float, float]:
@@ -131,22 +141,17 @@ def first_useful_frame(
                 return usage
             return None
 
-        deadline = time.monotonic() + timeout
-        observed_ms: float | None = None
-        while time.monotonic() < deadline:
-            ready, _, _ = select.select([master], [], [], 0.05)
-            if ready:
-                try:
-                    chunk = os.read(master, 65536)
-                except OSError:
-                    chunk = b""
-                if chunk:
-                    output.extend(chunk)
-                    if marker in output:
-                        observed_ms = (time.perf_counter_ns() - started) / 1_000_000
-                        break
-            if reap(os.WNOHANG) is not None:
-                break
+        def measure_frame() -> float | None:
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                output.extend(read_frame(master))
+                if marker in output:
+                    return (time.perf_counter_ns() - started) / 1_000_000
+                if reap(os.WNOHANG) is not None:
+                    break
+            return None
+
+        observed_ms = measure_frame()
         if observed_ms is None:
             if child_usage is None:
                 os.killpg(process.pid, signal.SIGKILL)
@@ -160,7 +165,9 @@ def first_useful_frame(
                 os.write(master, b"q")
             except OSError:
                 pass
-            select.select([], [], [], 0.04)
+            # A busy history screen can fill the PTY after the first marker.
+            # Continue draining so the child can finish painting and read q.
+            read_frame(master)
             reap(os.WNOHANG)
         if child_usage is None:
             os.killpg(process.pid, signal.SIGKILL)

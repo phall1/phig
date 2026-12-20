@@ -30,7 +30,8 @@ and a persistent action footer, leaving the surrounding view visible.
 | --- | --- |
 | `j`, `Down` | next item/line |
 | `k`, `Up` | previous item/line |
-| `Ctrl-d`, `PageDown` | page down |
+| `J`, `K` | next/previous commit in history, its preview, or an open history diff |
+| `Space`, `Ctrl-d`, `PageDown` | page down |
 | `Ctrl-u`, `PageUp` | page up |
 | `g`, `Home` | first item/top |
 | `G`, `End` | last loaded item/bottom |
@@ -110,6 +111,13 @@ bold across the visible graph.
 Selection is marker-led: the selected log row keeps graph and decoration colors
 and adds emphasis, rather than repainting the row as a single accent.
 Previously computed graph rows are reused during navigation.
+
+Brackets identify a commit's own refs; parentheses identify an inherited
+lane name. Moving the cursor immediately updates the heading from history.
+`J` and `K` keep the current layout and move the history selection even in
+detail and fullscreen. Returning to the log leaves that commit selected.
+With `ui.mouse = true`, the wheel scrolls the pane under the pointer and
+leaves keyboard focus in place.
 
 A ref scope (`--all`, `--branches`, `--remotes`, `--tags`) widens the walk from
 one revision to whole ref families, which is what makes remote branches visible

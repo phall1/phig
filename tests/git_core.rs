@@ -837,6 +837,28 @@ fn cancellation_and_descendant_pipe_cleanup_are_bounded() {
 
 #[cfg(unix)]
 #[test]
+fn closed_pipes_do_not_imply_process_exit() {
+    use std::{os::unix::fs::PermissionsExt, time::Duration};
+
+    let directory = tempfile::tempdir().unwrap();
+    let helper = directory.path().join("fake-git");
+    fs::write(&helper, "#!/bin/sh\nexec 1>&- 2>&-\nexec sleep 30\n").unwrap();
+    fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).unwrap();
+    let runner = GitRunner::new(
+        helper,
+        GitLimits {
+            timeout: Duration::from_millis(100),
+            ..GitLimits::default()
+        },
+    );
+    assert!(matches!(
+        runner.run_simple(None, "closed-pipes", &["ignored"]),
+        Err(GitError::Timeout("closed-pipes"))
+    ));
+}
+
+#[cfg(unix)]
+#[test]
 fn successful_parent_cleans_descendant_that_retains_pipes() {
     use std::os::unix::fs::PermissionsExt;
 
@@ -914,6 +936,141 @@ fn safe_directory_failure_is_preserved() {
     let error = client.discover(directory.path()).unwrap_err();
     assert!(matches!(error, GitError::Failed { .. }));
     assert!(error.to_string().contains("dubious ownership"));
+}
+
+#[cfg(unix)]
+fn counting_client(root: &Path) -> GitClient {
+    use std::os::unix::fs::PermissionsExt;
+
+    let helper = root.join("fake-git");
+    fs::write(
+        &helper,
+        "#!/bin/sh\necho x >> \"$0.calls\"\nexec git \"$@\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).unwrap();
+    GitClient::new(GitRunner::new(helper, GitLimits::default()))
+}
+
+#[cfg(unix)]
+#[test]
+fn full_oid_previews_use_two_commands_and_peel_tags() {
+    let repo = TestRepo::new();
+    repo.write("file", "before\n");
+    repo.commit_all("base");
+    repo.write("file", "after\n");
+    repo.commit_all("change");
+    git(repo.path(), ["tag", "-a", "tagged", "-m", "annotation"]);
+    let repository = GitClient::default().discover(repo.path()).unwrap();
+    let client = counting_client(repo.path());
+    let preview = |revision: &str| {
+        client.commit_detail(&repository, revision, 0, &[], &CancellationToken::new())
+    };
+    let head = repository.head.clone().unwrap();
+    let detail = preview(&head.hex).unwrap();
+    assert_eq!(detail.commit.id, head);
+    assert_eq!(detail.diff.files.len(), 1);
+    assert_eq!(
+        fs::read(repo.path().join("fake-git.calls")).unwrap(),
+        b"x\nx\n"
+    );
+    let tag = String::from_utf8(git(repo.path(), ["rev-parse", "tagged"])).unwrap();
+    assert_eq!(preview(tag.trim()).unwrap().commit.id, head);
+    let blob = String::from_utf8(git(repo.path(), ["rev-parse", "HEAD:file"])).unwrap();
+    assert!(preview(blob.trim()).is_err());
+}
+
+#[test]
+fn ignored_whitespace_does_not_shift_preview_file_identities() {
+    let repo = TestRepo::new();
+    repo.write("a", "a b\n");
+    repo.write("b", "before\n");
+    repo.commit_all("base");
+    repo.write("a", "a  b\n");
+    repo.write("b", &"after\n".repeat(1000));
+    repo.commit_all("mixed");
+    let client = GitClient::default().with_diff_options(3, "histogram", "ignore-all");
+    let repository = client.discover(repo.path()).unwrap();
+    let token = CancellationToken::new();
+    let detail = client
+        .commit_detail(&repository, "HEAD", 0, &[], &token)
+        .unwrap();
+    assert_eq!(detail.diff.files.len(), 1);
+    assert_eq!(
+        detail.diff.files[0].new_path.as_ref().unwrap().bytes(),
+        b"b"
+    );
+    let bounded = GitClient::new(GitRunner::new(
+        "git".into(),
+        GitLimits {
+            stdout_bytes: 1024,
+            ..GitLimits::default()
+        },
+    ))
+    .with_diff_options(3, "histogram", "ignore-all");
+    let fallback = bounded
+        .commit_detail(&repository, "HEAD", 0, &[], &token)
+        .unwrap();
+    assert!(fallback.diff.truncated);
+    assert_eq!(
+        fallback.diff.files[0].new_path.as_ref().unwrap().bytes(),
+        b"b"
+    );
+    let ignored = client
+        .commit_detail(
+            &repository,
+            "HEAD",
+            0,
+            &[GitPath::new(b"a".to_vec())],
+            &token,
+        )
+        .unwrap();
+    assert!(ignored.diff.files.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn worktree_discovery_uses_two_commands_and_tracks_detachment() {
+    let repo = TestRepo::new();
+    repo.write("sub/file", "contents");
+    repo.commit_all("base");
+    let client = counting_client(repo.path());
+    let root = repo.path().canonicalize().unwrap();
+    let normal = client.discover(&root.join("sub")).unwrap();
+    assert_eq!(normal.root, root);
+    assert_eq!(normal.git_dir, root.join(".git"));
+    assert_eq!(normal.branch.as_deref(), Some("main"));
+    assert!(normal.head.is_some());
+    git(&root, ["checkout", "--detach"]);
+    let detached = client.discover(&root).unwrap();
+    assert_eq!(detached.branch, None);
+    assert_eq!(detached.head, normal.head);
+    assert_eq!(
+        fs::read(root.join("fake-git.calls")).unwrap(),
+        b"x\nx\nx\nx\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn discovery_preserves_newlines_in_linked_worktree_paths() {
+    let repo = TestRepo::new();
+    repo.write("file", "contents");
+    repo.commit_all("base");
+    let directory = tempfile::tempdir().unwrap();
+    let linked = directory
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("linked\nname");
+    git(
+        repo.path(),
+        ["worktree", "add", "--detach", linked.to_str().unwrap()],
+    );
+    let result = GitClient::default().discover(&linked).unwrap();
+    assert_eq!(result.root, linked);
+    assert_eq!(result.branch, None);
+    assert!(result.git_dir.join("HEAD").exists());
 }
 
 #[test]

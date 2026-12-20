@@ -476,9 +476,7 @@ mod tests {
     }
 
     fn render(commits: &[Commit], lane_limit: usize) -> Vec<String> {
-        let glyphs = super::super::theme::RenderContext::new(Default::default())
-            .glyphs()
-            .graph;
+        let glyphs = graph_glyphs();
         graph_rows(commits, commits.len(), lane_limit, glyphs)
             .iter()
             .map(|row| row.to_text(glyphs))
@@ -549,7 +547,12 @@ mod tests {
     }
 
     fn graph_glyphs() -> GraphGlyphs {
-        RenderContext::new(Default::default()).glyphs().graph
+        RenderContext::new(super::super::theme::RenderConfig {
+            glyph_mode: super::super::theme::GlyphMode::Unicode,
+            ..Default::default()
+        })
+        .glyphs()
+        .graph
     }
 
     #[test]

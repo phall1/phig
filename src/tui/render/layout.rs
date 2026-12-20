@@ -65,8 +65,12 @@ impl PaneLayout {
 }
 
 pub(crate) fn preview_focus_available(app: &App, width: u16, height: u16) -> bool {
-    let body_height = Screen::new(Rect::new(0, 0, width, height)).body.height;
-    app.show_preview && width >= 72 && body_height >= 16
+    let body = Screen::new(Rect::new(0, 0, width, height)).body;
+    log_layout(app, body).secondary.is_some()
+}
+
+pub(super) fn preview_fits(area: Rect) -> bool {
+    area.height >= 16 && area.width >= 72
 }
 
 pub(super) fn pane_layout(app: &App, area: Rect, stacked_percent: u16) -> PaneLayout {
@@ -80,7 +84,7 @@ pub(super) fn pane_layout_with(
     stacked_percent: u16,
     side_percent: u16,
 ) -> PaneLayout {
-    if !app.show_preview || area.height < 16 || area.width < 72 {
+    if !app.show_preview || !preview_fits(area) {
         return PaneLayout::single(area);
     }
     if area.width >= SIDE_BY_SIDE_WIDTH {
@@ -121,6 +125,9 @@ pub(super) fn pane_layout_with(
 /// History is the dominant surface; its preview is a glance, so the list
 /// keeps a little more than half the width.
 pub(super) fn log_layout(app: &App, area: Rect) -> PaneLayout {
+    if app.commits.is_empty() {
+        return PaneLayout::single(area);
+    }
     pane_layout_with(app, area, 45, 55)
 }
 

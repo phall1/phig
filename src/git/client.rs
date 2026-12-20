@@ -86,7 +86,45 @@ impl GitClient {
         }
         let cancellation = CancellationToken::new();
         let git_version = self.git_version(&cancellation)?;
-        let (git_dir, bare, object_format) = self.repository_fields(path, &cancellation)?;
+        // Resolve HEAD as a commit, even when the caller only needs history.
+        // `--` keeps files named HEAD from changing revision interpretation.
+        let probe = self.runner.run_complete(
+            Some(path),
+            "discover",
+            [
+                "rev-parse",
+                "--show-object-format",
+                "HEAD^{commit}",
+                "--symbolic-full-name",
+                "HEAD",
+                "--path-format=absolute",
+                "--git-dir",
+                "--show-toplevel",
+                "--",
+            ],
+            &cancellation,
+        );
+        match probe {
+            Ok(output) if output.stderr.is_empty() => {
+                if let Some(repository) = worktree_probe(&output.stdout, &git_version) {
+                    return Ok(repository);
+                }
+            }
+            // Bare repositories have no top level; unborn branches cannot
+            // resolve HEAD. Let the individual queries distinguish failures.
+            Ok(_) | Err(GitError::Failed { .. } | GitError::OutputLimit { .. }) => {}
+            Err(error) => return Err(error),
+        }
+        self.discover_separately(path, git_version, &cancellation)
+    }
+
+    fn discover_separately(
+        &self,
+        path: &Path,
+        git_version: String,
+        cancellation: &CancellationToken,
+    ) -> Result<Repository, GitError> {
+        let (git_dir, bare, object_format) = self.repository_fields(path, cancellation)?;
         let root = if bare {
             git_dir.clone()
         } else {
@@ -97,20 +135,14 @@ impl GitClient {
                         Some(path),
                         "discover",
                         ["rev-parse", "--path-format=absolute", "--show-toplevel"],
-                        &cancellation,
+                        cancellation,
                     )?
                     .stdout,
             )?
         };
-        let symbolic_ref = self.symbolic_head(&root, &cancellation)?;
-        let branch = symbolic_ref.as_ref().map(|name| {
-            name.display
-                .strip_prefix("refs/heads/")
-                .unwrap_or(&name.display)
-                .to_owned()
-        });
-        let head =
-            self.discover_head(&root, object_format, symbolic_ref.as_ref(), &cancellation)?;
+        let symbolic_ref = self.symbolic_head(&root, cancellation)?;
+        let branch = symbolic_ref.as_ref().map(branch_name);
+        let head = self.discover_head(&root, object_format, symbolic_ref.as_ref(), cancellation)?;
         Ok(Repository {
             root: root.clone(),
             worktree: (!bare).then_some(root),
@@ -269,12 +301,50 @@ impl GitClient {
         paths: &[GitPath],
         cancellation: &CancellationToken,
     ) -> Result<CommitDetail, GitError> {
-        let resolved = self.resolve(
-            &repository.root,
-            revision,
-            repository.object_format,
+        let commit = self.commit_metadata(repository, revision, cancellation)?;
+        let selected_parent = match commit.parents.get(parent_index) {
+            Some(parent) => Some(parent.clone()),
+            None if commit.parents.is_empty() && parent_index == 0 => None,
+            None => {
+                return Err(GitError::InvalidParentIndex {
+                    requested: parent_index,
+                    available: commit.parents.len(),
+                });
+            }
+        };
+        let diff = self.commit_diff(
+            repository,
+            &commit.id,
+            selected_parent.as_ref(),
+            paths,
             cancellation,
         )?;
+        Ok(CommitDetail {
+            commit,
+            diff,
+            selected_parent,
+        })
+    }
+
+    fn commit_metadata(
+        &self,
+        repository: &Repository,
+        revision: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<crate::domain::Commit, GitError> {
+        // History gives us full IDs. Let show verify the object and peel
+        // annotated tags in one step. Other expressions still need --verify
+        // to reject ranges before they can trigger a revision walk.
+        let format = repository.object_format;
+        let target = if format != ObjectFormat::Unknown
+            && revision == revision.trim()
+            && Oid::parse_with_format(revision, format).is_ok()
+        {
+            format!("{revision}^{{commit}}")
+        } else {
+            self.resolve(&repository.root, revision, format, cancellation)?
+                .to_string()
+        };
         let metadata_args = [
             OsString::from("show"),
             OsString::from("-s"),
@@ -284,7 +354,8 @@ impl GitClient {
                 "--format={DETAIL_FORMAT}{DECORATIONS}%x00%s%x00%b%x00"
             )),
             OsString::from("--end-of-options"),
-            OsString::from(resolved.to_string()),
+            OsString::from(target),
+            OsString::from("--"),
         ];
         let metadata = self.runner.run_complete(
             Some(&repository.root),
@@ -292,55 +363,79 @@ impl GitClient {
             metadata_args,
             cancellation,
         )?;
-        let commit = parse_commit(&metadata.stdout, repository.object_format)?;
-        let selected_parent =
-            if commit.parents.is_empty() && parent_index == 0 {
-                None
+        parse_commit(&metadata.stdout, format)
+    }
+
+    fn commit_diff(
+        &self,
+        repository: &Repository,
+        id: &Oid,
+        parent: Option<&Oid>,
+        paths: &[GitPath],
+        cancellation: &CancellationToken,
+    ) -> Result<Diff, GitError> {
+        let args = |mode| {
+            let mut args = if let Some(parent) = parent {
+                let revisions = [
+                    OsString::from("--end-of-options"),
+                    OsString::from(parent.to_string()),
+                    OsString::from(id.to_string()),
+                    OsString::from("--"),
+                ];
+                self.diff_args("diff", mode, &revisions)
             } else {
-                Some(commit.parents.get(parent_index).cloned().ok_or(
-                    GitError::InvalidParentIndex {
-                        requested: parent_index,
-                        available: commit.parents.len(),
-                    },
-                )?)
+                let revision = [
+                    OsString::from("--end-of-options"),
+                    OsString::from(id.to_string()),
+                    OsString::from("--"),
+                ];
+                self.diff_tree_args(mode, &revision)
             };
-        let (mut patch_args, mut metadata_args) = if let Some(parent) = &selected_parent {
-            let revisions = [
-                OsString::from("--end-of-options"),
-                OsString::from(parent.to_string()),
-                OsString::from(commit.id.to_string()),
-                OsString::from("--"),
-            ];
-            (
-                self.diff_args("diff", "--patch", &revisions),
-                self.diff_args("diff", "--raw", &revisions),
-            )
-        } else {
-            let revision = [
-                OsString::from("--end-of-options"),
-                OsString::from(commit.id.to_string()),
-                OsString::from("--"),
-            ];
-            (
-                self.diff_tree_args("--patch", &revision),
-                self.diff_tree_args("--raw", &revision),
-            )
+            append_paths(&mut args, paths)?;
+            Ok::<_, GitError>(args)
         };
-        append_paths(&mut patch_args, paths)?;
-        append_paths(&mut metadata_args, paths)?;
-        let diff = self.load_diff(
-            repository,
+        let mut combined = args("--patch")?;
+        combined.splice(1..1, [OsString::from("--raw"), OsString::from("-z")]);
+        if self.whitespace_flag().is_some() {
+            combined.insert(1, "--numstat".into());
+        }
+        let output = self.runner.run(
+            Some(&repository.root),
             "commit-diff",
-            patch_args,
-            "commit-diff-metadata",
-            metadata_args,
+            combined,
             cancellation,
         )?;
-        Ok(CommitDetail {
-            commit,
-            diff,
-            selected_parent,
-        })
+        if !output.stdout_truncated && !output.stderr_truncated {
+            return self.parse_commit_diff(&output.stdout);
+        }
+        // Raw records must be complete and must not consume the patch's
+        // byte budget. Retry with separate stream limits on overflow.
+        drop(output);
+        self.load_diff(
+            repository,
+            "commit-diff",
+            args("--patch")?,
+            "commit-diff-metadata",
+            args("--raw")?,
+            cancellation,
+        )
+    }
+
+    fn parse_commit_diff(&self, output: &[u8]) -> Result<Diff, GitError> {
+        if output.is_empty() || output == b"\0" {
+            return parse_diff(&[], &[], false);
+        }
+        // Raw -z records have no empty fields. Git adds one extra NUL
+        // before the patch, whose contents can themselves contain NULs.
+        let split = memchr::memmem::find(output, b"\0\0").ok_or_else(|| GitError::Parse {
+            operation: "commit-diff",
+            offset: output.len(),
+            message: "missing raw/patch separator".into(),
+        })?;
+        let identities =
+            parse_raw_diff_metadata(&output[..=split], self.whitespace_flag().is_some())?;
+        let (patch, truncated) = truncate(&output[split + 2..], self.max_patch_bytes);
+        parse_diff(patch, &identities, truncated)
     }
 
     pub fn refs(
@@ -702,7 +797,8 @@ impl GitClient {
             metadata_args,
             cancellation,
         )?;
-        let identities = parse_raw_diff_metadata(&metadata.stdout)?;
+        let identities =
+            parse_raw_diff_metadata(&metadata.stdout, self.whitespace_flag().is_some())?;
         let patch = self.runner.run(
             Some(&repository.root),
             patch_operation,
@@ -767,6 +863,15 @@ impl GitClient {
         })
     }
 
+    fn whitespace_flag(&self) -> Option<&'static str> {
+        match self.diff_whitespace.as_str() {
+            "ignore-all" => Some("--ignore-all-space"),
+            "ignore-space-change" => Some("--ignore-space-change"),
+            "ignore-eol" => Some("--ignore-space-at-eol"),
+            _ => None,
+        }
+    }
+
     fn diff_args(&self, command: &str, output_mode: &str, revisions: &[OsString]) -> Vec<OsString> {
         let mut args = vec![
             OsString::from(command),
@@ -778,18 +883,22 @@ impl GitClient {
         ];
         if output_mode == "--raw" {
             args.push(OsString::from("-z"));
+            if self.whitespace_flag().is_some() {
+                args.push("--numstat".into());
+            }
         } else {
             args.push(OsString::from(format!("--unified={}", self.diff_context)));
+        }
+        if output_mode == "--patch" || self.whitespace_flag().is_some() {
             args.push(OsString::from(format!(
                 "--diff-algorithm={}",
                 self.diff_algorithm
             )));
-            match self.diff_whitespace.as_str() {
-                "ignore-all" => args.push(OsString::from("--ignore-all-space")),
-                "ignore-space-change" => args.push(OsString::from("--ignore-space-change")),
-                "ignore-eol" => args.push(OsString::from("--ignore-space-at-eol")),
-                _ => {}
-            }
+        }
+        // Whitespace filtering can remove entire files. Keep raw identities
+        // aligned with patch headers even on separate bounded reads.
+        if let Some(flag) = self.whitespace_flag() {
+            args.push(flag.into());
         }
         args.extend(revisions.iter().cloned());
         args
@@ -991,6 +1100,53 @@ fn path_from_output(output: &[u8]) -> Result<std::path::PathBuf, GitError> {
         })?;
         Ok(std::path::PathBuf::from(value))
     }
+}
+
+fn branch_name(name: &GitPath) -> String {
+    name.display
+        .strip_prefix("refs/heads/")
+        .unwrap_or(&name.display)
+        .to_owned()
+}
+
+fn worktree_probe(output: &[u8], version: &str) -> Option<Repository> {
+    // Git emits raw paths. Extra lines make the split ambiguous, so use
+    // separate path queries in that case. Never decode paths as UTF-8.
+    let mut fields = output.strip_suffix(b"\n--\n")?.split(|byte| *byte == b'\n');
+    let [
+        Some(format),
+        Some(oid),
+        Some(symbolic),
+        Some(dir),
+        Some(top),
+        None,
+    ] = std::array::from_fn(|_| fields.next())
+    else {
+        return None;
+    };
+    let object_format = ObjectFormat::from_git(std::str::from_utf8(format).ok()?);
+    let head = Oid::parse_with_format(std::str::from_utf8(oid).ok()?, object_format).ok()?;
+    let branch = match symbolic {
+        b"HEAD" => None,
+        name if name.starts_with(b"refs/") => Some(branch_name(&GitPath::new(name.to_vec()))),
+        _ => return None,
+    };
+    let git_dir = path_from_output(dir)
+        .ok()
+        .filter(|path| path.is_absolute())?;
+    let root = path_from_output(top)
+        .ok()
+        .filter(|path| path.is_absolute())?;
+    Some(Repository {
+        worktree: Some(root.clone()),
+        root,
+        git_dir,
+        bare: false,
+        object_format,
+        git_version: version.to_owned(),
+        head: Some(head),
+        branch,
+    })
 }
 
 fn discovery_fields(output: &[u8]) -> Result<(std::path::PathBuf, bool, ObjectFormat), GitError> {

@@ -33,6 +33,32 @@ pub(crate) struct RowMap {
 }
 
 impl RowMap {
+    // Unified scrolling depends only on which banner lines are suppressed.
+    // Check those ranges even for in-place public edits, without walking hunks.
+    fn matches_unified(&self, diff: &Diff) -> bool {
+        if self.positions.len() != diff.lines.len() {
+            return false;
+        }
+        let mut hidden = 0;
+        let mut previous_end = 0;
+        for range in banner_ranges(diff) {
+            if range.start < previous_end {
+                return false;
+            }
+            previous_end = range.end;
+            for raw in range {
+                if banner_replaces(&diff.lines[raw]) {
+                    if self.is_drawn(raw) {
+                        return false;
+                    }
+                    hidden += 1;
+                }
+            }
+        }
+        // Every hidden row is accounted for, including deleted header ranges.
+        self.rows.len() + hidden == self.positions.len()
+    }
+
     pub fn first_row(&self, anchor: usize, height: usize) -> usize {
         self.position(anchor)
             .min(self.rows.len().saturating_sub(height))
@@ -59,11 +85,13 @@ impl RowMap {
 pub(crate) struct PatchIndex {
     pub lines: Vec<PatchLine>,
     pub unified: RowMap,
-    pub split: RowMap,
+    split: OnceLock<RowMap>,
+    has_pairs: bool,
     changes: OnceLock<RowMap>,
     split_changes: OnceLock<RowMap>,
     has_context: bool,
     pub file_stats: Vec<FileStats>,
+    pub totals: FileStats,
     /// Widest old/new line number, so gutters fit the file instead of a guess.
     pub number_width: usize,
     kinds: Vec<DiffLineKind>,
@@ -77,14 +105,13 @@ impl PatchIndex {
         let mut index = Self {
             lines: vec![PatchLine::default(); diff.lines.len()],
             unified: RowMap::default(),
-            split: RowMap::default(),
+            split: OnceLock::new(),
+            has_pairs: false,
             changes: OnceLock::new(),
             split_changes: OnceLock::new(),
-            has_context: diff
-                .lines
-                .iter()
-                .any(|line| line.kind == DiffLineKind::Context),
+            has_context: false,
             file_stats: file_stats(diff),
+            totals: count_changes(&diff.lines),
             file_headers: diff.files.iter().map(|file| file.header_line).collect(),
             words: Arc::default(),
             number_width: 0,
@@ -96,40 +123,32 @@ impl PatchIndex {
                 .cloned()
                 .collect(),
         };
-        for file in &diff.files {
-            for hunk in &file.hunks {
-                index.number_hunk(diff, hunk);
-            }
+        let mut largest = 0;
+        for hunk in &index.hunks {
+            largest = largest.max(Self::number_hunk(&index.kinds, &mut index.lines, hunk));
         }
-        index.replacements(diff);
-        index.number_width = index
-            .lines
-            .iter()
-            .flat_map(|line| [line.old, line.new])
-            .flatten()
-            .max()
-            .map_or(1, |n| n.to_string().len())
-            .max(3);
+        index.replacements();
+        index.number_width = largest.to_string().len().max(3);
+        index.has_context = index.kinds.contains(&DiffLineKind::Context);
         let hidden = banner_replaced_lines(diff);
         index.unified = index.row_map(false, |raw, _| hidden[raw]);
-        index.split = index.row_map(true, |raw, _| hidden[raw]);
         index
     }
 
     fn row_map(&self, split: bool, hidden: impl Fn(usize, DiffLineKind) -> bool) -> RowMap {
         let mut map = RowMap {
-            rows: Vec::new(),
-            positions: vec![0; self.lines.len()],
+            rows: Vec::with_capacity(self.lines.len()),
+            positions: Vec::with_capacity(self.lines.len()),
         };
         for (i, &kind) in self.kinds.iter().enumerate() {
             if split
                 && kind == DiffLineKind::Added
                 && let Some(pair) = self.lines[i].pair
             {
-                map.positions[i] = map.positions[pair];
+                map.positions.push(map.positions[pair]);
                 continue;
             }
-            map.positions[i] = map.rows.len();
+            map.positions.push(map.rows.len());
             if !hidden(i, kind) {
                 map.rows.push(i);
             }
@@ -138,9 +157,11 @@ impl PatchIndex {
     }
 
     pub fn rows(&self, split: bool, changes: bool) -> &RowMap {
-        match (split, changes && self.has_context) {
+        match (split && self.has_pairs, changes && self.has_context) {
             (false, false) => &self.unified,
-            (true, false) => &self.split,
+            (true, false) => self
+                .split
+                .get_or_init(|| self.row_map(true, |raw, _| !self.unified.is_drawn(raw))),
             (false, true) => self.changes.get_or_init(|| self.compact_rows(false)),
             (true, true) => self.split_changes.get_or_init(|| self.compact_rows(true)),
         }
@@ -178,7 +199,7 @@ impl PatchIndex {
 
     fn matches_source(&self, diff: &Diff) -> bool {
         // App's public records may be edited by embedding callers. Validate only
-        // compact structural metadata; text edits do not invalidate coordinates.
+        // structural metadata and the header prefixes affecting visibility.
         self.kinds
             .iter()
             .copied()
@@ -192,17 +213,22 @@ impl PatchIndex {
                 .iter()
                 .copied()
                 .eq(diff.files.iter().map(|file| file.header_line))
+            && self.unified.matches_unified(diff)
     }
 
-    fn number_hunk(&mut self, diff: &Diff, hunk: &crate::domain::Hunk) {
+    fn number_hunk(
+        kinds: &[DiffLineKind],
+        lines: &mut [PatchLine],
+        hunk: &crate::domain::Hunk,
+    ) -> usize {
         let (mut old, mut new) = (hunk.old_start, hunk.new_start);
-        for (line, source) in diff
-            .lines
+        let mut largest = 0;
+        for (kind, source) in kinds
             .iter()
-            .zip(&mut self.lines)
-            .skip(hunk.header_line + 1)
+            .zip(lines)
+            .skip(hunk.header_line.saturating_add(1))
         {
-            match line.kind {
+            match kind {
                 DiffLineKind::Context => {
                     source.old = Some(old);
                     source.new = Some(new);
@@ -220,23 +246,28 @@ impl PatchIndex {
                 DiffLineKind::Metadata => {}
                 _ => break,
             }
+            largest = largest
+                .max(source.old.unwrap_or(0))
+                .max(source.new.unwrap_or(0));
         }
+        largest
     }
 
-    fn replacements(&mut self, diff: &Diff) {
+    fn replacements(&mut self) {
         let mut cursor = 0;
-        while cursor < diff.lines.len() {
-            if diff.lines[cursor].kind != DiffLineKind::Removed {
+        while cursor < self.kinds.len() {
+            if self.kinds[cursor] != DiffLineKind::Removed {
                 cursor += 1;
                 continue;
             }
             let start = cursor;
-            cursor = run_end(diff, cursor, DiffLineKind::Removed);
+            cursor = run_end(&self.kinds, cursor, DiffLineKind::Removed);
             let added = cursor;
-            cursor = run_end(diff, cursor, DiffLineKind::Added);
+            cursor = run_end(&self.kinds, cursor, DiffLineKind::Added);
             if added - start != cursor - added {
                 continue;
             }
+            self.has_pairs = true;
             for (old, new) in (start..added).zip(added..cursor) {
                 self.lines[old].pair = Some(new);
                 self.lines[new].pair = Some(old);
@@ -296,7 +327,16 @@ pub(crate) fn count_changes(lines: &[crate::domain::DiffLine]) -> FileStats {
 /// Only lines between a file header and its first hunk are candidates.
 fn banner_replaced_lines(diff: &Diff) -> Vec<bool> {
     let mut hidden = vec![false; diff.lines.len()];
-    for (ordinal, file) in diff.files.iter().enumerate() {
+    for range in banner_ranges(diff) {
+        for raw in range {
+            hidden[raw] = banner_replaces(&diff.lines[raw]);
+        }
+    }
+    hidden
+}
+
+fn banner_ranges(diff: &Diff) -> impl Iterator<Item = std::ops::Range<usize>> {
+    diff.files.iter().enumerate().map(|(ordinal, file)| {
         let end = file
             .hunks
             .first()
@@ -305,36 +345,58 @@ fn banner_replaced_lines(diff: &Diff) -> Vec<bool> {
             .unwrap_or(diff.lines.len())
             .min(diff.lines.len());
         let start = file.header_line.saturating_add(1).min(end);
-        for (line, hide) in diff.lines[start..end].iter().zip(&mut hidden[start..end]) {
-            *hide = (line.kind == DiffLineKind::FileHeader
-                && (line.text.starts_with("--- ") || line.text.starts_with("+++ ")))
-                || (line.kind == DiffLineKind::Metadata && line.text.starts_with("index "));
-        }
-    }
-    hidden
+        start..end
+    })
 }
 
-fn run_end(diff: &Diff, start: usize, kind: DiffLineKind) -> usize {
-    start
-        + diff.lines[start..]
-            .iter()
-            .take_while(|line| line.kind == kind)
-            .count()
+fn banner_replaces(line: &crate::domain::DiffLine) -> bool {
+    (line.kind == DiffLineKind::FileHeader
+        && (line.text.starts_with("--- ") || line.text.starts_with("+++ ")))
+        || (line.kind == DiffLineKind::Metadata && line.text.starts_with("index "))
+}
+
+fn run_end(kinds: &[DiffLineKind], start: usize, kind: DiffLineKind) -> usize {
+    start + kinds[start..].iter().take_while(|&&k| k == kind).count()
 }
 
 impl super::App {
-    pub(crate) fn patch_index(&self) -> std::borrow::Cow<'_, PatchIndex> {
+    /// The terminal takes exclusive ownership until exit. Rebuild any indexes
+    /// supplied by a library caller once; subsequent patches arrive exclusively
+    /// via apply_preview, apply_comparison and apply_working_diff.
+    pub(crate) fn into_terminal(mut self) -> Self {
+        self.preview_index = self.preview.as_ref().map(|p| PatchIndex::new(&p.diff));
+        self.comparison_index = self
+            .inspect
+            .comparison
+            .as_ref()
+            .map(|c| PatchIndex::new(&c.diff));
+        self.working_index = self.inspect.working_diff.as_ref().map(PatchIndex::new);
+        self.terminal_owned = true;
+        self
+    }
+
+    fn cached_patch(&self) -> Option<&PatchIndex> {
         use super::View;
-        let cached = match self.view {
+        match self.view {
             View::Compare => &self.comparison_index,
             View::Status | View::StatusDiff => &self.working_index,
             _ => &self.preview_index,
-        };
-        match cached {
+        }
+        .as_ref()
+    }
+
+    pub(super) fn cached_unified(&self, diff: &Diff) -> Option<&RowMap> {
+        let map = &self.cached_patch()?.unified;
+        (self.terminal_owned || map.matches_unified(diff)).then_some(map)
+    }
+
+    pub(crate) fn patch_index(&self) -> std::borrow::Cow<'_, PatchIndex> {
+        match self.cached_patch() {
             Some(index)
-                if self
-                    .active_diff()
-                    .is_some_and(|diff| index.matches_source(diff)) =>
+                if self.terminal_owned
+                    || self
+                        .active_diff()
+                        .is_some_and(|diff| index.matches_source(diff)) =>
             {
                 std::borrow::Cow::Borrowed(index)
             }
@@ -385,6 +447,89 @@ pub(crate) fn fixture() -> Diff {
 mod tests {
     use super::*;
 
+    #[test]
+    fn jumps_wrap_and_skip_files_without_hunks_in_both_directions() {
+        let mut diff = fixture();
+        let mut second = diff.files[0].hunks[0].clone();
+        second.header_line = 7;
+        diff.files[0].hunks.push(second);
+        diff.files.insert(
+            1,
+            crate::domain::DiffFile {
+                header_line: 8,
+                old_path: None,
+                new_path: None,
+                hunks: vec![],
+            },
+        );
+        diff.files[2].header_line = 9;
+        for raw in 0..=diff.lines.len() {
+            for (anchors, seek) in [
+                (
+                    &[0, 8, 9, 14][..],
+                    Diff::seek_file as fn(&Diff, usize, bool) -> Option<usize>,
+                ),
+                (&[3, 7, 11][..], Diff::seek_hunk),
+            ] {
+                let next = anchors.iter().find(|&&v| v > raw).or(anchors.first());
+                let prev = anchors.iter().rev().find(|&&v| v < raw).or(anchors.last());
+                assert_eq!(seek(&diff, raw, true), next.copied());
+                assert_eq!(seek(&diff, raw, false), prev.copied());
+            }
+        }
+        diff.files.retain(|file| file.hunks.is_empty());
+        assert_eq!(diff.seek_hunk(0, true), None);
+        assert_eq!(diff.seek_hunk(usize::MAX, false), None);
+        diff.files.clear();
+        assert_eq!(diff.seek_hunk(0, true), None);
+        assert_eq!(diff.seek_file(0, false), None);
+    }
+
+    #[test]
+    fn unified_scroll_validation_checks_only_suppressed_rows() {
+        let mut diff = fixture();
+        let index = PatchIndex::new(&diff);
+        diff.lines[6].kind = DiffLineKind::Metadata;
+        assert!(index.unified.matches_unified(&diff));
+        assert!(!index.matches_source(&diff));
+        diff.lines[6].kind = DiffLineKind::Added;
+        diff.lines[1].text = "mode changed".into();
+        assert!(!index.unified.matches_unified(&diff));
+        assert!(!index.matches_source(&diff));
+        diff.lines[15].text = "index abc..def".into();
+        assert!(!index.unified.matches_unified(&diff));
+    }
+
+    #[test]
+    fn split_maps_are_lazy_and_shared_without_pairs() {
+        let mut diff = fixture();
+        let index = PatchIndex::new(&diff);
+        assert!(index.split.get().is_none());
+        assert!(!std::ptr::eq(index.rows(true, false), &index.unified));
+        diff.lines[5].kind = DiffLineKind::Added;
+        let index = PatchIndex::new(&diff);
+        for compact in [false, true] {
+            assert!(std::ptr::eq(
+                index.rows(true, compact),
+                index.rows(false, compact)
+            ));
+        }
+        assert!(index.split.get().is_none());
+    }
+
+    #[test]
+    fn gutter_uses_largest_emitted_number_even_at_saturation() {
+        let mut diff = fixture();
+        diff.files[1].hunks[0].old_start = usize::MAX;
+        diff.files[1].hunks[0].new_start = 998;
+        assert_eq!(PatchIndex::new(&diff).number_width, 3);
+        diff.files[1].hunks[0].new_start = usize::MAX;
+        assert_eq!(
+            PatchIndex::new(&diff).number_width,
+            usize::MAX.to_string().len()
+        );
+    }
+
     /// The raw line `delta` drawn rows away from `scroll`.
     fn step(map: &RowMap, scroll: usize, delta: i64) -> usize {
         let row = (map.position(scroll) as i64 + delta).clamp(0, map.rows.len() as i64 - 1);
@@ -406,9 +551,10 @@ mod tests {
             (Some(12), Some(12))
         );
         assert_eq!((index.lines[12].old, index.lines[12].new), (None, Some(1)));
-        assert_eq!(step(&index.split, 5, 1), 7);
-        assert_eq!(step(&index.split, 6, -1), 4);
-        assert_eq!(index.split.positions[5], index.split.positions[6]);
+        let split = index.rows(true, false);
+        assert_eq!(step(split, 5, 1), 7);
+        assert_eq!(step(split, 6, -1), 4);
+        assert_eq!(split.positions[5], split.positions[6]);
         assert_eq!(index.number_width, 3);
         assert_eq!(
             index.file_stats[0],

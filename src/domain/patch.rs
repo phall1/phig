@@ -62,6 +62,42 @@ pub struct Diff {
 }
 
 impl Diff {
+    pub(crate) fn seek_file(&self, raw: usize, forward: bool) -> Option<usize> {
+        let file = if forward {
+            let next = self.files.partition_point(|file| file.header_line <= raw);
+            self.files.get(next).or_else(|| self.files.first())
+        } else {
+            let end = self.files.partition_point(|file| file.header_line < raw);
+            self.files[..end].last().or_else(|| self.files.last())
+        };
+        file.map(|file| file.header_line)
+    }
+
+    /// Search within the current file, then skip hunkless files and wrap once.
+    pub(crate) fn seek_hunk(&self, raw: usize, forward: bool) -> Option<usize> {
+        let current = self.file_at(raw).map_or(0, |(index, _)| index);
+        let hunks = &self.files.get(current)?.hunks;
+        let hunk = if forward {
+            let next = hunks.partition_point(|hunk| hunk.header_line <= raw);
+            hunks.get(next).or_else(|| {
+                self.files[current + 1..]
+                    .iter()
+                    .chain(&self.files[..=current])
+                    .find_map(|file| file.hunks.first())
+            })
+        } else {
+            let end = hunks.partition_point(|hunk| hunk.header_line < raw);
+            hunks[..end].last().or_else(|| {
+                self.files[current..]
+                    .iter()
+                    .chain(&self.files[..current])
+                    .rev()
+                    .find_map(|file| file.hunks.last())
+            })
+        };
+        hunk.map(|hunk| hunk.header_line)
+    }
+
     pub(crate) fn file_at(&self, raw: usize) -> Option<(usize, &DiffFile)> {
         let index = self
             .files

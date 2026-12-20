@@ -132,8 +132,16 @@ impl App {
         if len == 0 {
             return Vec::new();
         }
-        self.inspect.selected = (self.inspect.selected as i64 + i64::from(delta))
+        let next = (self.inspect.selected as i64 + i64::from(delta))
             .clamp(0, len.saturating_sub(1) as i64) as usize;
+        self.select_inspect(next)
+    }
+
+    fn select_inspect(&mut self, next: usize) -> Vec<Effect> {
+        if next == self.inspect.selected {
+            return Vec::new();
+        }
+        self.inspect.selected = next;
         self.inspect.scroll = 0;
         self.inspect_selection_effects()
     }
@@ -145,8 +153,7 @@ impl App {
         } else if self.view == View::Log {
             self.select_index(0)
         } else {
-            self.inspect.selected = 0;
-            self.inspect_selection_effects()
+            self.select_inspect(0)
         }
     }
 
@@ -157,8 +164,7 @@ impl App {
         } else if self.view == View::Log {
             self.select_index(self.commits.len().saturating_sub(1))
         } else {
-            self.inspect.selected = self.active_len().saturating_sub(1);
-            self.inspect_selection_effects()
+            self.select_inspect(self.active_len().saturating_sub(1))
         }
     }
 
@@ -445,11 +451,14 @@ impl App {
             return Vec::new();
         }
         let next = index.min(self.commits.len() - 1);
-        if next == self.selected && self.preview.is_some() {
+        if next == self.selected && (self.preview.is_some() || self.preview_loading) {
             return self.request_more_if_needed();
         }
         self.selected = next;
         self.selected_oid = self.selected_commit().map(|commit| commit.id.clone());
+        if self.view == View::Detail {
+            self.detail_target = self.selected_oid.as_ref().map(ToString::to_string);
+        }
         self.parent_index = 0;
         self.diff_scroll = 0;
         let mut effects = self.request_preview();
@@ -465,6 +474,11 @@ impl App {
                 return Vec::new();
             };
             commit.id.to_string()
+        } else if self.view == View::Detail && self.view_stack.last() == Some(&View::Log) {
+            let Some(target) = &self.detail_target else {
+                return Vec::new();
+            };
+            target.clone()
         } else if let Some(detail) = &self.preview {
             detail.commit.id.to_string()
         } else {
@@ -505,10 +519,18 @@ impl App {
         let step = |current: usize, last_page: usize| {
             (current.min(last_page) as i64 + i64::from(delta)).clamp(0, last_page as i64) as usize
         };
-        if self.active_diff().is_some() {
+        if let Some(diff) = self.active_diff() {
             let split = self.diff_split && self.diff_split_available;
-            let index = self.patch_index();
-            let map = index.rows(split, self.diff_changes_only);
+            let index;
+            let map = if !split
+                && !self.diff_changes_only
+                && let Some(map) = self.cached_unified(diff)
+            {
+                map
+            } else {
+                index = self.patch_index();
+                index.rows(split, self.diff_changes_only)
+            };
             let first = map.first_row(self.diff_scroll, self.diff_viewport.max(1));
             let next = step(first, self.last_page(map.rows.len()));
             // At a boundary, keep the more precise jump/search anchor rather
@@ -551,43 +573,13 @@ impl App {
             return;
         };
         let target = if hunks {
-            seek_anchor(
-                diff.files
-                    .iter()
-                    .flat_map(|file| file.hunks.iter().map(|hunk| hunk.header_line)),
-                self.diff_scroll,
-                direction,
-            )
+            diff.seek_hunk(self.diff_scroll, direction >= 0)
         } else {
-            seek_anchor(
-                diff.files.iter().map(|file| file.header_line),
-                self.diff_scroll,
-                direction,
-            )
+            diff.seek_file(self.diff_scroll, direction >= 0)
         };
         if let Some(target) = target {
             self.diff_scroll = target;
         }
-    }
-}
-
-fn seek_anchor(
-    mut anchors: impl DoubleEndedIterator<Item = usize>,
-    scroll: usize,
-    direction: i32,
-) -> Option<usize> {
-    if direction >= 0 {
-        let first = anchors.next()?;
-        if first > scroll {
-            return Some(first);
-        }
-        anchors.find(|anchor| *anchor > scroll).or(Some(first))
-    } else {
-        let last = anchors.next_back()?;
-        if last < scroll {
-            return Some(last);
-        }
-        anchors.rev().find(|anchor| *anchor < scroll).or(Some(last))
     }
 }
 

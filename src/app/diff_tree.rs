@@ -1,7 +1,10 @@
 //! A temporary changed-file navigator with a cached, collapsible directory index.
 
 use super::{Action, App, Overlay};
-use crate::domain::{Diff, DiffFile, GitPath};
+use crate::{
+    domain::{Diff, DiffFile},
+    sanitize::sanitize_bytes,
+};
 use std::collections::{BTreeMap, HashSet};
 
 /// Change kind of a file entry, derived from its diff header paths.
@@ -75,8 +78,8 @@ impl DiffTree {
                 let node = nodes
                     .entry(prefix.clone())
                     .or_insert_with(|| DiffTreeEntry {
-                        label: GitPath::new(component.to_vec()).display,
-                        full: GitPath::new(prefix.clone()).display,
+                        label: sanitize_bytes(component),
+                        full: sanitize_bytes(&prefix),
                         depth,
                         directory,
                         header_line: file.header_line,
@@ -203,10 +206,10 @@ impl DiffTree {
 /// root-level entry. Directory paths already end in `/`; file paths get their
 /// last component stripped and the trailing slash kept (`src/main.rs` →
 /// `src/`).
-fn parent_prefix(full: &str) -> Option<String> {
+fn parent_prefix(full: &str) -> Option<&str> {
     let trimmed = full.strip_suffix('/').unwrap_or(full);
     let index = trimmed.rfind('/')?;
-    Some(full[..index + 1].to_owned())
+    Some(&full[..index + 1])
 }
 
 /// Depth-first preorder that keeps every directory's subtree contiguous so
@@ -218,36 +221,29 @@ fn depth_first_order(entries: &[DiffTreeEntry]) -> Vec<usize> {
     use std::collections::HashMap;
 
     fn by_kind(entries: &[DiffTreeEntry], indices: &mut [usize]) {
-        indices.sort_by(|&a, &b| {
-            entries[b]
-                .directory
-                .cmp(&entries[a].directory)
-                .then_with(|| {
-                    entries[a]
-                        .label
-                        .to_lowercase()
-                        .cmp(&entries[b].label.to_lowercase())
-                })
+        indices.sort_by_cached_key(|&index| {
+            let entry = &entries[index];
+            (!entry.directory, entry.label.to_lowercase())
         });
     }
 
     fn flatten(
         entries: &[DiffTreeEntry],
-        children: &HashMap<String, Vec<usize>>,
+        children: &HashMap<&str, Vec<usize>>,
         indices: &[usize],
         out: &mut Vec<usize>,
     ) {
         for &index in indices {
             out.push(index);
             if entries[index].directory {
-                if let Some(bucket) = children.get(&entries[index].full) {
+                if let Some(bucket) = children.get(entries[index].full.as_str()) {
                     flatten(entries, children, bucket, out);
                 }
             }
         }
     }
 
-    let mut children: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut children: HashMap<&str, Vec<usize>> = HashMap::new();
     let mut roots = Vec::new();
     for (index, entry) in entries.iter().enumerate() {
         match parent_prefix(&entry.full) {
@@ -310,5 +306,28 @@ impl App {
         if let Some(entry) = tree.current() {
             self.diff_scroll = entry.header_line;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::GitPath;
+
+    #[test]
+    fn tree_sort_preserves_raw_order_for_case_ties_and_escapes_labels() {
+        let mut diff = super::super::patch::fixture();
+        for (file, name) in diff.files.iter_mut().zip(["a", "A", "dir/\x1b"]) {
+            file.new_path = Some(GitPath::new(name.as_bytes()));
+        }
+        let tree = DiffTree::new(&diff, 0);
+        let labels: Vec<_> = tree
+            .entries
+            .iter()
+            .map(|entry| entry.label.as_str())
+            .collect();
+        let escaped = GitPath::new(b"\x1b".to_vec()).display;
+        assert_eq!(labels, ["dir", &escaped, "A", "a"]);
+        assert_eq!(tree.current().unwrap().label, "a");
     }
 }

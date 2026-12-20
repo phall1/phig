@@ -522,6 +522,17 @@ fn fullscreen_comparison_picker_restores_list_navigation() {
     app.update(Action::Move(1), 10);
     assert_eq!(app.focus, Focus::List);
     assert_eq!(app.inspect.selected, 1);
+    assert!(app.update(Action::Move(1), 10).is_empty());
+    assert!(app.update(Action::Last, 10).is_empty());
+}
+
+#[test]
+fn holding_against_history_edge_keeps_the_pending_preview() {
+    let mut app = app();
+    assert!(app.preview_loading);
+    assert!(app.update(Action::Move(-1), 10).is_empty());
+    assert!(app.update(Action::First, 10).is_empty());
+    assert!(app.preview_loading);
 }
 
 #[test]
@@ -584,6 +595,57 @@ fn search_and_back_are_semantic_transitions() {
     assert!(!app.should_quit);
     let _ = app.update(Action::Back, 10);
     assert!(app.should_quit);
+}
+
+#[test]
+fn step_commit_keeps_detail_and_fullscreen_and_updates_the_return_position() {
+    let mut app = app();
+    app.update(Action::Open, 10);
+    app.update(Action::ToggleDiffFullscreen, 10);
+    app.diff_scroll = 42;
+    app.parent_index = 2;
+    let effects = app.update(Action::StepCommit(1), 10);
+    assert_eq!(
+        effects,
+        [Effect::LoadPreview {
+            revision: oid('b').to_string(),
+            parent_index: 0
+        }]
+    );
+    assert!(app.diff_fullscreen);
+    assert_eq!(app.view, View::Detail);
+    assert_eq!(app.diff_scroll, 0);
+    assert_eq!(app.detail_target, Some(oid('b').to_string()));
+    app.update(Action::StepCommit(-1), 10);
+    assert_eq!(app.selected_oid, Some(oid('a')));
+    app.update(Action::StepCommit(1), 10);
+    app.update(Action::Back, 10);
+    app.update(Action::Back, 10);
+    assert_eq!(app.view, View::Log);
+    assert_eq!(app.selected, 1);
+}
+
+#[test]
+fn editing_a_pending_search_cannot_move_selection_on_late_page_arrival() {
+    let mut app = app();
+    app.has_more = true;
+    app.update(Action::StartSearch, 10);
+    app.update(Action::SearchInput('z'), 10);
+    app.update(Action::SearchBackspace, 10);
+    app.update(Action::SearchInput('f'), 10);
+    app.apply_history(HistoryPage {
+        commits: vec![
+            commit('b', "duplicate"),
+            commit('c', "found"),
+            commit('c', "duplicate"),
+        ],
+        offset: 2,
+        limit: PAGE_SIZE,
+        has_more: false,
+    });
+    assert_eq!(app.commits.len(), 3);
+    assert_eq!(app.selected, 0);
+    assert_eq!(app.commits[2].subject, "found");
 }
 
 #[test]

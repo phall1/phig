@@ -18,16 +18,25 @@ use ratcn::runtime::{
     ScopeOptions, ScrollDirection,
 };
 
-use crate::app::{Action, App, Overlay};
+use crate::app::{Action, App, Focus, Overlay, View};
 
 use super::{
-    RenderContext, chrome, graph::GraphCache, layout::Screen, render_body, render_overlay,
+    RenderContext, chrome,
+    graph::GraphCache,
+    history::metadata_height,
+    layout::{STATUS_DIFF_HEADER_ROWS, Screen, diff_content_rows, list_preview_layout, log_layout},
+    render_body, render_overlay,
 };
 use crate::tui::input::resolve_ratcn_action;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(in crate::tui) enum Input {
     Action(Action),
+    Wheel {
+        target: Focus,
+        delta: i32,
+        rows: usize,
+    },
     Paste(String),
     Interrupt,
 }
@@ -98,7 +107,7 @@ impl Component<App, Input> for Surface {
         let sections = [
             ("header", Section::Header, screen.header),
             ("body", Section::Body, screen.body),
-            ("footer", Section::Footer, screen.footer),
+            ("footer", Section::Footer(screen.body), screen.footer),
             // This is painted last, but input still bubbles to the surface.
             ("overlay", Section::Overlay(screen.body), area),
         ];
@@ -113,7 +122,7 @@ impl Component<App, Input> for Surface {
         &mut self,
         event: &Event,
         app: &App,
-        _: &mut EventCtx<'_>,
+        ctx: &mut EventCtx<'_>,
     ) -> EventResult<Input> {
         let message = match event {
             Event::Key(key) if key.modifiers.ctrl && key.code == KeyCode::Char('c') => {
@@ -134,21 +143,70 @@ impl Component<App, Input> for Surface {
             {
                 Input::Paste(value.clone())
             }
-            Event::Mouse(mouse) => match mouse.kind {
-                MouseKind::Scroll(ScrollDirection::Down) => Input::Action(Action::Move(3)),
-                MouseKind::Scroll(ScrollDirection::Up) => Input::Action(Action::Move(-3)),
-                _ => return EventResult::Ignored,
-            },
+            Event::Mouse(mouse) => {
+                let delta = match mouse.kind {
+                    MouseKind::Scroll(ScrollDirection::Down) => 3,
+                    MouseKind::Scroll(ScrollDirection::Up) => -3,
+                    _ => return EventResult::Ignored,
+                };
+                let at = Position::new(mouse.column, mouse.row);
+                let Some(input) = wheel(app, ctx.area(), at, delta) else {
+                    return EventResult::Ignored;
+                };
+                input
+            }
             _ => return EventResult::Ignored,
         };
         EventResult::Emit(message)
     }
 }
 
+fn wheel(app: &App, area: Rect, at: Position, delta: i32) -> Option<Input> {
+    match app.overlay {
+        Overlay::Palette { .. } => return Some(Input::Action(Action::PaletteMove(delta))),
+        Overlay::FilePicker { .. } => return Some(Input::Action(Action::FilePickerMove(delta))),
+        Overlay::Help | Overlay::Search { .. } => return None,
+        Overlay::DiffTree(_) => return Some(Input::Action(Action::Move(delta))),
+        Overlay::None => {}
+    }
+    let body = Screen::new(area).body;
+    let movement = Input::Action(Action::Move(delta));
+    if app.diff_fullscreen {
+        return Some(movement);
+    }
+    let panes = match app.view {
+        View::Log => log_layout(app, body),
+        View::Refs | View::Status | View::Stash | View::Blame => list_preview_layout(app, body),
+        _ => return Some(movement),
+    };
+    if panes.primary.contains(at) && app.focus == Focus::Preview {
+        return Some(Input::Wheel {
+            target: Focus::List,
+            delta,
+            rows: usize::from(panes.primary.height),
+        });
+    }
+    if let Some(pane) = panes.secondary.filter(|pane| pane.contains(at)) {
+        let diff = app.active_diff()?;
+        let header = if app.view == View::Status {
+            STATUS_DIFF_HEADER_ROWS
+        } else {
+            metadata_height(app, pane.width, pane.height)
+        };
+        let height = diff_content_rows(pane.height.saturating_sub(header), diff.truncated);
+        return Some(Input::Wheel {
+            target: Focus::Preview,
+            delta,
+            rows: usize::from(height.max(1)),
+        });
+    }
+    Some(movement)
+}
+
 enum Section {
     Header,
     Body,
-    Footer,
+    Footer(Rect),
     Overlay(Rect),
 }
 
@@ -178,7 +236,9 @@ impl Component<App, Input> for PaintSection {
                     context,
                     &mut self.1.history.borrow_mut(),
                 ),
-                Section::Footer => chrome::render_footer(&mut canvas, app, area, context),
+                Section::Footer(body) => {
+                    chrome::render_footer(&mut canvas, app, area, body, context)
+                }
                 Section::Overlay(body) => render_overlay(&mut canvas, app, area, body, context),
             }
         });

@@ -175,6 +175,8 @@ fn default_binding(action: &Action) -> Option<(KeySpec, &'static str)> {
         Action::TreeExpandAll => (KeyCodeSpec::Char('='), 4, "+"),
         Action::Move(1) => (KeyCodeSpec::Char('j'), 0, "j"),
         Action::Move(-1) => (KeyCodeSpec::Char('k'), 0, "k"),
+        Action::StepCommit(1) => (KeyCodeSpec::Char('j'), 4, "J"),
+        Action::StepCommit(-1) => (KeyCodeSpec::Char('k'), 4, "K"),
         Action::Page(1) => (KeyCodeSpec::Char('d'), 1, "Ctrl+d"),
         Action::Page(-1) => (KeyCodeSpec::Char('u'), 1, "Ctrl+u"),
         Action::First => (KeyCodeSpec::Char('g'), 0, "g"),

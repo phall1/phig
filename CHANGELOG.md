@@ -4,6 +4,23 @@ All notable changes to phig are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and releases follow
 [Semantic Versioning](https://semver.org/).
 
+## [1.10.0](https://github.com/phall1/phig/compare/v1.9.0...v1.10.0) (2026-12-20)
+
+### Added
+
+* Press `J` or `K` to step between commits while reading a history diff. `Space` pages down. With mouse capture enabled, scroll the pane under the pointer without changing keyboard focus.
+* A compact history grid distinguishes refs from inherited lane names. The selected commit's heading appears while its patch loads.
+* Unified and split patches have clearer change markers, independent clipping and a sticky fullscreen location with the current function when available.
+
+### Performance
+
+* Reduced Git launches for worktree discovery and commit previews. Small history patches are cached for the session, and rapid navigation skips intermediate requests.
+* Reuse patch indexes and totals while scrolling, build split rows on demand and paint visible source columns directly. Paged history search checks only newly loaded commits.
+
+### Fixed
+
+* Keep paths aligned with patches when ignoring whitespace. Updated Serde and serde_json to clear dependency advisories and yanked versions.
+
 ## [1.9.0](https://github.com/phall1/phig/compare/v1.8.0...v1.9.0) (2026-11-26)
 
 

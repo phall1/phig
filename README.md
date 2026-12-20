@@ -2,11 +2,10 @@
 
 # phig
 
-**Git history at the speed of thought.**
+**Scroll Git history and read patches in your terminal.**
 
-A fast, focused terminal browser for commits, diffs, refs, files, blame, stashes,
-and clean human-to-agent handoff. The indispensable part of tig, rebuilt for
-modern terminals without becoming a Git dashboard.
+Run `phig`, pick a commit with `j` or `k`, then press `F` to fill the screen
+with its diff. Use `J` and `K` to read adjacent commits without going back.
 
 [![CI](https://github.com/phall1/phig/actions/workflows/ci.yml/badge.svg)](https://github.com/phall1/phig/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/phall1/phig)](https://github.com/phall1/phig/releases/latest)
@@ -101,6 +100,7 @@ Set `ui.glyphs = "ascii"` when a terminal cannot display Unicode line art.
 | Key | Action | Key | Action |
 | --- | --- | --- | --- |
 | `j` / `k`, arrows | move | `Enter` | open |
+| `J` / `K` | next/previous commit in history or its diff | `Space` | page down |
 | `q` / `Esc` | back or quit | `/`, `n` / `N` | search, next/previous |
 | `g` / `G` | first/last | `[` / `]` | previous/next hunk |
 | `Tab` | change focus | `P` | next parent |

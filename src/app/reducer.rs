@@ -33,6 +33,7 @@ impl App {
     fn reduce_action(&mut self, action: Action, page_rows: usize) -> Vec<Effect> {
         match action {
             Action::Move(delta) => self.move_active(delta),
+            Action::StepCommit(delta) => self.step_commit(delta),
             Action::Page(delta) => self.move_active(delta.saturating_mul(page_rows.max(1) as i32)),
             Action::First => self.first_active(),
             Action::Last => self.last_active(),
@@ -289,49 +290,73 @@ impl App {
         self.dirty = true;
     }
 
+    fn step_commit(&mut self, delta: i32) -> Vec<Effect> {
+        if !self.browsing_history() {
+            self.notice = Some("Open history to step between commits".into());
+            return Vec::new();
+        }
+        self.move_selection(delta, false)
+    }
+
+    fn append_unique(&mut self, mut commits: Vec<crate::domain::Commit>) {
+        // Keep the allocation proportional to the incoming page, even on deep walks.
+        let mut incoming: std::collections::HashSet<_> =
+            commits.iter().map(|commit| commit.id.clone()).collect();
+        for commit in &self.commits {
+            incoming.remove(&commit.id);
+        }
+        commits.retain(|commit| incoming.remove(&commit.id));
+        self.commits.append(&mut commits);
+    }
+
     pub fn apply_history(&mut self, page: HistoryPage) -> Vec<Effect> {
-        let previous = self.selected_oid.clone();
         if page.offset == 0 {
             self.commits.clear();
         }
-        let mut known: std::collections::HashSet<_> = self
-            .commits
-            .iter()
-            .map(|commit| commit.id.clone())
-            .collect();
-        for commit in page.commits {
-            if known.insert(commit.id.clone()) {
-                self.commits.push(commit);
-            }
-        }
+        let start = self.commits.len();
+        self.append_unique(page.commits);
         self.has_more = page.has_more;
         self.history_loading = false;
         self.history_error = None;
-        if let Some(previous) = previous {
-            if let Some(index) = self.commits.iter().position(|commit| commit.id == previous) {
-                self.selected = index;
-            }
+        self.restore_history_selection();
+        self.dirty = true;
+        let mut effects = self.ensure_history_preview();
+        if let Some(forward) = self.search_pending.take()
+            && self.view == View::Log
+            && !self.scrolls_document()
+        {
+            effects.extend(self.search_new_page(start, forward));
+        }
+        effects
+    }
+
+    fn restore_history_selection(&mut self) {
+        if let Some(previous) = &self.selected_oid
+            && self
+                .selected_commit()
+                .is_none_or(|commit| &commit.id != previous)
+            && let Some(index) = self
+                .commits
+                .iter()
+                .position(|commit| &commit.id == previous)
+        {
+            self.selected = index;
         }
         self.selected = self.selected.min(self.commits.len().saturating_sub(1));
         self.selected_oid = self.selected_commit().map(|commit| commit.id.clone());
-        self.dirty = true;
+    }
+
+    fn ensure_history_preview(&mut self) -> Vec<Effect> {
         let preview_matches_selection = self
             .preview
             .as_ref()
             .zip(self.selected_oid.as_ref())
             .is_some_and(|(detail, selected)| &detail.commit.id == selected);
-        let mut effects = if !preview_matches_selection
-            && !self.preview_loading
-            && self.preview_error.is_none()
-        {
+        if !preview_matches_selection && !self.preview_loading && self.preview_error.is_none() {
             self.request_preview()
         } else {
             Vec::new()
-        };
-        if let Some(forward) = self.search_pending.take() {
-            effects.extend(self.seek_match(forward, false));
         }
-        effects
     }
 
     pub fn apply_preview(&mut self, detail: CommitDetail) {

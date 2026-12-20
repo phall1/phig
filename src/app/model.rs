@@ -52,6 +52,7 @@ pub enum Overlay {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     Move(i32),
+    StepCommit(i32),
     Page(i32),
     First,
     Last,
@@ -241,6 +242,7 @@ pub struct App {
     pub(super) search_previous_changes_only: bool,
     pub(super) file_picker_cache: Option<super::files::FilePickerCache>,
     pub(super) preview_index: Option<super::patch::PatchIndex>,
+    pub(super) terminal_owned: bool,
     pub(super) working_index: Option<super::patch::PatchIndex>,
     pub(super) comparison_index: Option<super::patch::PatchIndex>,
     pub(super) blob_text: Option<super::inspect::BlobText>,
@@ -309,6 +311,7 @@ impl App {
             search_previous_changes_only: false,
             file_picker_cache: None,
             preview_index: None,
+            terminal_owned: false,
             working_index: None,
             comparison_index: None,
             blob_text: None,
@@ -415,6 +418,11 @@ impl App {
 
     pub fn selected_commit(&self) -> Option<&Commit> {
         self.commits.get(self.selected)
+    }
+
+    pub(crate) fn browsing_history(&self) -> bool {
+        self.view == View::Log
+            || (self.view == View::Detail && self.view_stack.last() == Some(&View::Log))
     }
 
     pub fn preview_paths(&self) -> Vec<GitPath> {

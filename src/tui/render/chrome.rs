@@ -9,7 +9,7 @@ use ratatui::{
 };
 
 use crate::{
-    app::{Action, App, Overlay, View},
+    app::{Action, App, Focus, Overlay, View},
     sanitize::sanitize_str,
 };
 
@@ -41,26 +41,45 @@ pub(super) fn render_header(
     area: Rect,
     context: &RenderContext,
 ) {
-    let left = header_context(app, context);
-    let Some((label, style)) = header_status(app, context) else {
-        frame.render_widget(Paragraph::new(left), area);
-        return;
-    };
-    let width = display_width(&label)
-        .saturating_add(1)
-        .min(usize::from(area.width / 2)) as u16;
-    let [left_area, right_area] =
-        Layout::horizontal([Constraint::Min(1), Constraint::Length(width)]).areas(area);
-    frame.render_widget(Paragraph::new(left), left_area);
-    frame.render_widget(
-        Paragraph::new(label)
-            .alignment(Alignment::Right)
-            .style(style),
-        right_area,
-    );
+    let width = usize::from(area.width);
+    let status = header_status(app, context).map(|(label, style)| {
+        Span::styled(
+            format!(
+                " {} ",
+                truncate_with(&label, width / 2, context.glyphs().ellipsis)
+            ),
+            style,
+        )
+    });
+    let room = width.saturating_sub(status.as_ref().map_or(0, Span::width));
+    let mut line = header_context(app, context, room);
+    let gap = room.saturating_sub(line.width());
+    if gap > 0 {
+        line.push_span(Span::styled(
+            format!(" {}", context.glyphs().horizontal.repeat(gap - 1)),
+            context.style(context.muted()),
+        ));
+    }
+    line.spans.extend(status);
+    frame.render_widget(Paragraph::new(line), area);
 }
 
-fn header_context(app: &App, context: &RenderContext) -> Line<'static> {
+fn header_revision(app: &App, context: &RenderContext) -> Option<String> {
+    // A ref scope names a family of refs and has no single target to pin to.
+    let revision = match (&app.revision_label, app.ref_scope.is_empty()) {
+        (Some(label), true) => format!(
+            "{}@{}",
+            sanitize_str(label),
+            truncate_with(&sanitize_str(&app.revision), 10, context.glyphs().ellipsis)
+        ),
+        (Some(label), false) => sanitize_str(label),
+        (None, _) => sanitize_str(&app.revision),
+    };
+    (revision != "HEAD" || app.revision_explicit || app.repository.branch.is_none())
+        .then_some(revision)
+}
+
+fn header_context(app: &App, context: &RenderContext, width: usize) -> Line<'static> {
     let repository = app
         .repository
         .root
@@ -69,17 +88,6 @@ fn header_context(app: &App, context: &RenderContext) -> Line<'static> {
         .filter(|name| !name.is_empty())
         .unwrap_or_else(|| sanitize_str(&app.repository.root.to_string_lossy()));
     let branch = sanitize_str(app.repository.branch.as_deref().unwrap_or("detached"));
-    // A ref label resolves to one object, so it is shown pinned to that object.
-    // A ref scope names a family of refs and has no single target to pin to.
-    let revision = match (&app.revision_label, app.ref_scope.is_empty()) {
-        (Some(label), true) => format!(
-            "{}@{}",
-            sanitize_str(label),
-            truncate_with(&app.revision, 10, context.glyphs().ellipsis)
-        ),
-        (Some(label), false) => sanitize_str(label),
-        (None, _) => sanitize_str(&app.revision),
-    };
     // The view badge is reverse video so it reads as a tab in any palette;
     // monochrome keeps plain text, where the uppercase name still stands out.
     let badge = context.emphasize(
@@ -88,23 +96,17 @@ fn header_context(app: &App, context: &RenderContext) -> Line<'static> {
     );
     let separator = format!(" {} ", context.glyphs().separator);
     let muted = context.style(context.muted());
-    let mut left = vec![
-        Span::styled(format!(" {} ", view_label(app.view)), badge),
-        Span::raw(" "),
+    let mut fields = vec![
         Span::styled(repository, context.strong(ratatui::style::Color::Reset)),
-        Span::styled(separator.clone(), muted),
-        Span::styled(branch, context.style(context.added())),
+        Span::styled(branch, context.strong(context.added())),
     ];
-    // The named branch already describes a default HEAD walk. Keep an
-    // explicit revision or ref family, which changes what is on screen.
-    if revision != "HEAD" || app.revision_explicit || app.repository.branch.is_none() {
-        left.push(Span::styled(separator, muted));
-        left.push(Span::styled(revision, muted));
+    if let Some(revision) = header_revision(app, context) {
+        fields.push(Span::styled(revision, context.style(context.accent())));
     }
     if app.view == View::Tree {
-        left.push(Span::styled(
+        fields.push(Span::styled(
             format!(
-                "  /{}",
+                "/{}",
                 app.inspect
                     .tree_path
                     .as_ref()
@@ -113,20 +115,43 @@ fn header_context(app: &App, context: &RenderContext) -> Line<'static> {
             context.style(context.muted()),
         ));
     } else if !app.paths.is_empty() {
-        left.push(Span::styled(
-            format!(
-                "  {}",
-                app.paths
-                    .iter()
-                    .map(|path| path.display.as_str())
-                    .collect::<Vec<_>>()
-                    .join(",")
-            ),
-            context.style(context.muted()),
+        fields.push(Span::raw(
+            app.paths
+                .iter()
+                .map(|path| path.display.as_str())
+                .collect::<Vec<_>>()
+                .join(","),
         ));
     }
 
-    Line::from(left)
+    let mut line = Line::from(Span::styled(format!(" {} ", view_label(app.view)), badge));
+    line.push_span(" ");
+    let gaps = (fields.len() - 1) * display_width(&separator);
+    let room = width.saturating_sub(line.width() + gaps);
+    fit_header_fields(&mut fields, room, context.glyphs().ellipsis);
+    for (i, field) in fields.into_iter().enumerate() {
+        if i > 0 {
+            line.push_span(Span::styled(separator.clone(), muted));
+        }
+        line.push_span(field);
+    }
+    line
+}
+
+fn fit_header_fields(fields: &mut [Span<'_>], mut room: usize, ellipsis: &str) {
+    if fields.iter().map(Span::width).sum::<usize>() <= room {
+        return;
+    }
+    // Share pressure between long names; short fields give their spare
+    // cells back, so even a long repository cannot bury the active scope.
+    let mut order = (0..fields.len()).collect::<Vec<_>>();
+    order.sort_unstable_by_key(|&i| fields[i].width());
+    for (index, i) in order.into_iter().enumerate() {
+        let share = room / (fields.len() - index);
+        let field = &mut fields[i];
+        field.content = truncate_with(&field.content, share, ellipsis).into();
+        room = room.saturating_sub(field.width());
+    }
 }
 
 fn header_status(app: &App, context: &RenderContext) -> Option<(String, Style)> {
@@ -212,10 +237,54 @@ fn key_pair(context: &RenderContext, first: &Action, second: &Action) -> String 
     format!("{}/{}", context.key(first), context.key(second))
 }
 
-/// A footer hint: the key in normal weight, then what it does.
+/// A footer hint: the effective shortcut, then what it does.
 type Hint = (String, &'static str);
 
-fn hints(app: &App, context: &RenderContext) -> Vec<Hint> {
+fn history_hints(app: &App, context: &RenderContext, body: Rect) -> Vec<Hint> {
+    let key = |action: &Action| context.key(action);
+    if app.commits.is_empty() {
+        return vec![
+            (key(&Action::ViewRefs), "refs"),
+            (key(&Action::ViewStatus), "status"),
+        ];
+    }
+    let movement = key_pair(context, &Action::Move(1), &Action::Move(-1));
+    if app.focus == Focus::Preview {
+        return vec![
+            (key(&Action::ToggleFocus), "history"),
+            (movement, "scroll"),
+            commit_hint(context),
+            (key(&Action::ToggleDiffFullscreen), "expand"),
+            (key(&Action::Open), "inspect"),
+        ];
+    }
+    let mut hints = vec![
+        (movement, "move"),
+        (key(&Action::Open), "inspect"),
+        (key(&Action::StartSearch), "search"),
+    ];
+    if !app.search_query.is_empty() {
+        hints.push((
+            key_pair(context, &Action::NextMatch, &Action::PreviousMatch),
+            "match",
+        ));
+    }
+    if app.marked_oid.is_some() {
+        hints.push((key(&Action::StartCompare), "compare"));
+    }
+    hints.push((key(&Action::StartPalette), "commands"));
+    if super::layout::preview_fits(body) {
+        if app.show_preview {
+            hints.push((key(&Action::ToggleFocus), "diff"));
+        }
+        hints.push((key(&Action::TogglePreview), "preview"));
+    }
+    hints.push((key(&Action::Mark), "mark"));
+    hints.push((key(&Action::CopySelection), "copy ID"));
+    hints
+}
+
+fn hints(app: &App, context: &RenderContext, body: Rect) -> Vec<Hint> {
     let key = |action: &Action| context.key(action);
     let pair = |first: &Action, second: &Action| key_pair(context, first, second);
     if matches!(app.overlay, Overlay::DiffTree(_)) {
@@ -234,12 +303,7 @@ fn hints(app: &App, context: &RenderContext) -> Vec<Hint> {
     }
     let move_keys = pair(&Action::Move(1), &Action::Move(-1));
     match app.view {
-        View::Log => vec![
-            (move_keys, "move"),
-            (key(&Action::Open), "inspect"),
-            (key(&Action::StartSearch), "search"),
-            (key(&Action::Mark), "mark"),
-        ],
+        View::Log => history_hints(app, context, body),
         View::Refs if app.inspect.compare_picker => vec![
             (move_keys, "choose base"),
             (key(&Action::Open), "compare"),
@@ -280,6 +344,13 @@ fn hints(app: &App, context: &RenderContext) -> Vec<Hint> {
     }
 }
 
+fn commit_hint(context: &RenderContext) -> Hint {
+    (
+        key_pair(context, &Action::StepCommit(1), &Action::StepCommit(-1)),
+        "commit",
+    )
+}
+
 fn patch_hints(app: &App, context: &RenderContext) -> Vec<Hint> {
     let key = |action: &Action| context.key(action);
     let hunk = (
@@ -294,7 +365,7 @@ fn patch_hints(app: &App, context: &RenderContext) -> Vec<Hint> {
             "changes"
         },
     );
-    if app.diff_fullscreen {
+    let mut hints = if app.diff_fullscreen {
         vec![
             (key(&Action::ToggleDiffFullscreen), "restore"),
             hunk,
@@ -317,33 +388,49 @@ fn patch_hints(app: &App, context: &RenderContext) -> Vec<Hint> {
             (key(&Action::ToggleDiffFullscreen), "expand"),
             (key(&Action::ToggleDiffTree), "tree"),
         ]
+    };
+    if app.browsing_history() {
+        // Keep the way back to full context visible while lines are hidden.
+        if app.diff_changes_only {
+            hints.swap(1, 2);
+        }
+        hints.insert(1, commit_hint(context));
     }
+    hints
 }
 
-/// Contextual hints first; `?` always closes the row so the full key
-/// reference is one keystroke away on every screen.
+/// Keep one discovery shortcut visible, including after a remap displaces `?`.
+fn footer_hints(app: &App, context: &RenderContext, body: Rect) -> (Vec<Hint>, Hint) {
+    let mut hints = hints(app, context, body);
+    let commands = (context.key(&Action::StartPalette), "commands");
+    let help: Hint = (context.key(&Action::ToggleHelp), "help");
+    if help.0 == "unbound" && commands.0 != "unbound" {
+        hints.retain(|hint| hint != &commands);
+        return (hints, commands);
+    }
+    if !hints.contains(&commands) {
+        hints.push(commands);
+    }
+    (hints, help)
+}
+
 fn hint_line(
     app: &App,
+    body: Rect,
     left_width: usize,
     key_style: Style,
     context: &RenderContext,
 ) -> Line<'static> {
-    let muted = context.style(context.muted());
-    let mut hints = hints(app, context);
-    let commands = context.key(&Action::StartPalette);
-    if commands != "unbound" {
-        hints.push((commands, "commands"));
-    }
-    let help: Hint = (context.key(&Action::ToggleHelp), "help");
-    let separator = format!(" {} ", context.glyphs().separator);
+    let (hints, help) = footer_hints(app, context, body);
+    let separator = "  ";
     let hint_width = |(key, label): &Hint| {
         display_width(key) + usize::from(!key.is_empty()) + display_width(label)
     };
-    let mut used = 1 + hint_width(&help);
+    let mut used = 2 + hint_width(&help);
     let mut chosen = Vec::new();
     for hint in hints {
-        let width = hint_width(&hint) + display_width(&separator);
-        if used + width > left_width {
+        let width = hint_width(&hint) + display_width(separator);
+        if hint.0.contains("unbound") || used + width > left_width {
             continue;
         }
         used += width;
@@ -353,12 +440,12 @@ fn hint_line(
     let mut spans = vec![Span::raw(" ")];
     for (index, (key, label)) in chosen.into_iter().enumerate() {
         if index > 0 {
-            spans.push(Span::styled(separator.clone(), muted));
+            spans.push(Span::raw(separator));
         }
         if !key.is_empty() {
             spans.push(Span::styled(format!("{key} "), key_style));
         }
-        spans.push(Span::styled(label, muted));
+        spans.push(Span::raw(label));
     }
     Line::from(spans)
 }
@@ -367,6 +454,7 @@ pub(super) fn render_footer(
     frame: &mut Canvas<'_>,
     app: &App,
     area: Rect,
+    body: Rect,
     context: &RenderContext,
 ) {
     let position = format!("{} ", position(app, context));
@@ -378,11 +466,7 @@ pub(super) fn render_footer(
     .split(area);
     let left_width = usize::from(parts[0].width);
     let muted = context.style(context.muted());
-    let key_style = if context.is_monochrome() {
-        Style::reset()
-    } else {
-        Style::default().bold()
-    };
+    let key_style = context.strong(context.accent());
 
     let left = if let Some(selection) = &app.selection_contract {
         Line::from(vec![
@@ -402,13 +486,13 @@ pub(super) fn render_footer(
     } else if let Some(notice) = &app.notice {
         Line::styled(format!(" {notice}"), context.style(context.accent()))
     } else {
-        hint_line(app, left_width, key_style, context)
+        hint_line(app, body, left_width, key_style, context)
     };
     frame.render_widget(Paragraph::new(left), parts[0]);
     frame.render_widget(
         Paragraph::new(position)
             .alignment(Alignment::Right)
-            .style(muted),
+            .style(context.strong(ratatui::style::Color::Reset)),
         parts[1],
     );
 }
@@ -469,6 +553,10 @@ const HELP_SECTIONS: &[(&str, &[HelpEntry])] = &[
         "Move",
         &[
             entry(&[Action::Move(1), Action::Move(-1)], "down/up"),
+            entry(
+                &[Action::StepCommit(1), Action::StepCommit(-1)],
+                "next/prev commit",
+            ),
             entry(&[Action::Page(1), Action::Page(-1)], "page down/up"),
             entry(&[Action::First, Action::Last], "top/bottom"),
             entry(&[Action::Open], "open"),

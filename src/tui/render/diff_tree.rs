@@ -2,7 +2,7 @@
 
 use super::{
     Canvas,
-    diff::status_style,
+    diff::{status_style, truncate_start},
     format::{display_width, truncate_with},
     fullscreen,
     theme::RenderContext,
@@ -63,19 +63,11 @@ struct RowMetrics {
 
 impl RowMetrics {
     fn new(width: usize, tree: &DiffTree) -> Self {
-        let digits = |count: usize| count.to_string().len();
-        let add_zone = 1 + tree
-            .entries
-            .iter()
-            .map(|entry| digits(entry.added))
-            .max()
-            .unwrap_or(1);
-        let rem_zone = 1 + tree
-            .entries
-            .iter()
-            .map(|entry| digits(entry.removed))
-            .max()
-            .unwrap_or(1);
+        let (added, removed) = tree.entries.iter().fold((0, 0), |(a, r), entry| {
+            (a.max(entry.added), r.max(entry.removed))
+        });
+        let add_zone = 2 + added.max(1).ilog10() as usize;
+        let rem_zone = 2 + removed.max(1).ilog10() as usize;
         let name_zone = width.saturating_sub(2 + add_zone + rem_zone);
         Self {
             total: width,
@@ -155,7 +147,7 @@ fn footer_line(entry: &DiffTreeEntry, width: usize, context: &RenderContext) -> 
         "{}{} +{} -{}",
         entry.full, badge, entry.added, entry.removed
     );
-    truncate_with(&raw, width, context.glyphs().ellipsis)
+    truncate_start(&raw, width, context.glyphs().ellipsis)
 }
 
 fn entry_line(
@@ -175,7 +167,7 @@ fn entry_line(
         tree,
         row,
         entry.depth,
-        metrics.name_zone.saturating_sub(2),
+        metrics.name_zone.saturating_sub(10),
         context,
     );
     let suffix = if entry.directory { "/" } else { "" };
@@ -192,19 +184,13 @@ fn entry_line(
             context.glyphs().ellipsis,
         )
     );
-    let mut spans = vec![Span::styled(
-        body.clone(),
-        context.selection_style(selected),
-    )];
-    if !badge.is_empty() {
-        spans.push(Span::styled(
-            badge.clone(),
-            status_style(entry.status.expect("badge implies status"), context),
-        ));
-    }
     let pad = metrics
         .name_zone
         .saturating_sub(display_width(&body) + display_width(&badge));
+    let mut spans = vec![Span::styled(body, context.selection_style(selected))];
+    if let Some(status) = entry.status {
+        spans.push(Span::styled(badge, status_style(status, context)));
+    }
     if pad > 0 {
         spans.push(Span::styled(
             " ".repeat(pad),
@@ -212,18 +198,14 @@ fn entry_line(
         ));
     }
     spans.push(Span::styled(
-        format!(
-            " {:>w$}",
-            format!("+{}", entry.added),
-            w = metrics.add_zone - 1
-        ),
+        format!(" {:>w$}", format!("+{}", entry.added), w = metrics.add_zone),
         context.style(context.added()),
     ));
     spans.push(Span::styled(
         format!(
             " {:>w$}",
             format!("-{}", entry.removed),
-            w = metrics.rem_zone - 1
+            w = metrics.rem_zone
         ),
         context.style(context.removed()),
     ));
@@ -241,24 +223,22 @@ fn guide_prefix(
     context: &RenderContext,
 ) -> String {
     let mut out = String::new();
-    for level in 0..depth {
-        if out.len() + 2 > budget {
-            return out;
-        }
+    let last = if has_sibling_after(tree, row, depth) {
+        context.glyphs().tree.tee
+    } else {
+        context.glyphs().tree.corner
+    };
+    let Some(room) = budget.checked_sub(display_width(last)) else {
+        return out;
+    };
+    for level in depth.saturating_sub(room / 2)..depth {
         out.push_str(if has_sibling_after(tree, row, level) {
             context.glyphs().tree.vertical
         } else {
             "  "
         });
     }
-    let last = if has_sibling_after(tree, row, depth) {
-        context.glyphs().tree.tee
-    } else {
-        context.glyphs().tree.corner
-    };
-    if out.len() + last.len() < budget {
-        out.push_str(last);
-    }
+    out.push_str(last);
     out
 }
 

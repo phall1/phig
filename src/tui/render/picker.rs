@@ -265,7 +265,10 @@ mod tests {
 
     #[test]
     fn emoji_labels_fit_without_splitting_variation_selectors_or_zwj_sequences() {
-        let context = RenderContext::new(RenderConfig::default());
+        let context = RenderContext::new(RenderConfig {
+            glyph_mode: GlyphMode::Unicode,
+            ..RenderConfig::default()
+        });
         for (text, width, expected) in
             [("☀️x", 2, "…"), ("abc☀️xyz", 5, "abc…"), ("👩‍💻xx", 3, "👩‍💻…")]
         {

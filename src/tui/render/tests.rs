@@ -525,6 +525,7 @@ fn diff_review_benchmark() {
             }));
     }
     let start = Instant::now();
+    let mut app = app.into_terminal();
     app.apply_preview(detail);
     eprintln!("index 102,000 patch lines: {:?}", start.elapsed());
     let mut terminal = Terminal::new(TestBackend::new(140, 40)).unwrap();
@@ -742,6 +743,23 @@ fn styled_screen(width: u16, height: u16, app: &App) -> String {
 #[test]
 fn golden_log_narrow_60x16() {
     insta::assert_snapshot!("log-narrow-60x16", styled_screen(60, 16, &sample_app()));
+}
+
+#[test]
+fn pending_history_detail_shows_the_new_heading_without_stale_patch_text() {
+    use crate::app::Action;
+    let mut app = sample_app();
+    let mut next = app.commits[0].clone();
+    next.id = "b".repeat(40).parse().unwrap();
+    next.subject = "new selection".into();
+    app.commits.push(next);
+    app.update(Action::Open, 10);
+    app.update(Action::StepCommit(1), 10);
+    let text = screen(100, 28, &app);
+    assert!(text.contains("new selection"));
+    assert!(text.contains("Loading diff"));
+    assert!(!text.contains("make history pleasant"));
+    assert!(!text.contains("-old"));
 }
 
 #[test]

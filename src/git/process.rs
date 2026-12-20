@@ -2,7 +2,7 @@ use std::{
     ffi::OsStr,
     io::{self, Read},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Command, ExitStatus, Stdio},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -210,9 +210,18 @@ impl GitRunner {
             .env_remove("GIT_CONFIG_KEY_0")
             .env_remove("GIT_CONFIG_VALUE_0");
 
-        let mut child = command
+        let child = command
             .group_spawn()
             .map_err(|source| GitError::Io { operation, source })?;
+        self.supervise(child, operation, cancellation)
+    }
+
+    fn supervise(
+        &self,
+        mut child: GroupChild,
+        operation: &'static str,
+        cancellation: &CancellationToken,
+    ) -> Result<GitOutput, GitError> {
         let stdout = child.inner().stdout.take().ok_or_else(|| GitError::Io {
             operation,
             source: io::Error::other("Git stdout pipe was unavailable"),
@@ -221,65 +230,20 @@ impl GitRunner {
             operation,
             source: io::Error::other("Git stderr pipe was unavailable"),
         })?;
-        let stdout_reader = spawn_reader(stdout, self.limits.stdout_bytes, false);
-        let stderr_reader = spawn_reader(stderr, self.limits.stderr_bytes, true);
+        // Keep one sender alive through wait so early closure of both pipes
+        // cannot turn recv_timeout into a busy loop on a disconnected channel.
+        let (wake, events) = mpsc::sync_channel(2);
+        let stdout_reader = spawn_reader(stdout, self.limits.stdout_bytes, false, wake.clone());
+        let stderr_reader = spawn_reader(stderr, self.limits.stderr_bytes, true, wake.clone());
+        let status = wait_for_git(
+            &mut child,
+            operation,
+            cancellation,
+            self.limits.timeout,
+            events,
+        );
 
-        let started = Instant::now();
-        let termination = loop {
-            if cancellation.is_cancelled() {
-                break Some(GitError::Cancelled(operation));
-            }
-            if started.elapsed() > self.limits.timeout {
-                break Some(GitError::Timeout(operation));
-            }
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    break if status.success() {
-                        None
-                    } else {
-                        Some(GitError::Failed {
-                            operation,
-                            code: status.code(),
-                            stderr: String::new(),
-                            truncated: false,
-                        })
-                    };
-                }
-                Ok(None) => wait_for_git(started, self.limits.timeout),
-                Err(source) => break Some(GitError::Io { operation, source }),
-            }
-        };
-
-        // One shared deadline covers process-group kill, guaranteed child
-        // reaping, and both pipe drains. The reaper owns the child until wait.
-        let cleanup_deadline = Instant::now() + Duration::from_secs(1);
-        let reaper = spawn_reaper(child);
-        let stdout_result = receive_reader(stdout_reader, operation, cleanup_deadline);
-        let stderr_result = receive_reader(stderr_reader, operation, cleanup_deadline);
-        let reaper_result = receive_reaper(reaper, operation, cleanup_deadline);
-        let (stdout, stdout_truncated) = stdout_result?;
-        let (stderr, stderr_truncated) = stderr_result?;
-        reaper_result?;
-
-        if let Some(error) = termination {
-            return Err(match error {
-                GitError::Failed {
-                    operation, code, ..
-                } => GitError::Failed {
-                    operation,
-                    code,
-                    stderr: sanitize_bytes(&stderr),
-                    truncated: stdout_truncated || stderr_truncated,
-                },
-                other => other,
-            });
-        }
-        Ok(GitOutput {
-            stdout,
-            stderr,
-            stdout_truncated,
-            stderr_truncated,
-        })
+        finish(child, operation, status, stdout_reader, stderr_reader)
     }
 
     pub fn run_complete<I, S>(
@@ -319,32 +283,102 @@ impl GitRunner {
     }
 }
 
-fn wait_for_git(started: Instant, timeout: Duration) {
-    // Most plumbing commands finish almost immediately. Don't round each one
-    // up to 10 ms; switch back to bounded low-frequency polling for slow Git.
-    let elapsed = started.elapsed();
-    let interval = Duration::from_millis(if elapsed < Duration::from_millis(8) {
-        1
+type PipeReader = Receiver<io::Result<(Vec<u8>, bool)>>;
+
+fn finish(
+    mut child: GroupChild,
+    operation: &'static str,
+    status: Result<ExitStatus, GitError>,
+    stdout_reader: PipeReader,
+    stderr_reader: PipeReader,
+) -> Result<GitOutput, GitError> {
+    // One shared deadline covers process-group kill, guaranteed child
+    // reaping, and both pipe drains. The reaper owns the child until wait.
+    let cleanup_deadline = Instant::now() + Duration::from_secs(1);
+    let reaper = if status.is_ok() {
+        // GroupChild::try_wait already reaped the leader. Descendants
+        // may still hold the pipes; kill the group before draining.
+        let _ = child.kill();
+        None
     } else {
-        10
-    });
-    thread::sleep(interval.min(timeout.saturating_sub(elapsed)));
+        Some(spawn_reaper(child))
+    };
+    let stdout_result = receive_reader(stdout_reader, operation, cleanup_deadline);
+    let stderr_result = receive_reader(stderr_reader, operation, cleanup_deadline);
+    let reaper_result = reaper
+        .map(|rx| receive_reaper(rx, operation, cleanup_deadline))
+        .transpose();
+    let (stdout, stdout_truncated) = stdout_result?;
+    let (stderr, stderr_truncated) = stderr_result?;
+    reaper_result?;
+
+    let status = status?;
+    if !status.success() {
+        return Err(GitError::Failed {
+            operation,
+            code: status.code(),
+            stderr: sanitize_bytes(&stderr),
+            truncated: stdout_truncated || stderr_truncated,
+        });
+    }
+    Ok(GitOutput {
+        stdout,
+        stderr,
+        stdout_truncated,
+        stderr_truncated,
+    })
+}
+
+fn wait_for_git(
+    child: &mut GroupChild,
+    operation: &'static str,
+    cancellation: &CancellationToken,
+    timeout: Duration,
+    events: Receiver<()>,
+) -> Result<ExitStatus, GitError> {
+    let started = Instant::now();
+    let mut interval = Duration::from_millis(10);
+    loop {
+        if cancellation.is_cancelled() {
+            return Err(GitError::Cancelled(operation));
+        }
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return Err(GitError::Timeout(operation));
+        }
+        if let Some(status) = child
+            .try_wait()
+            .map_err(|source| GitError::Io { operation, source })?
+        {
+            return Ok(status);
+        }
+        // EOF usually coincides with exit, but can precede waitable status
+        // briefly. Retry once promptly, then resume bounded polling for
+        // cancellation, early pipe closure, or inherited descriptors.
+        interval = if events.recv_timeout(interval.min(remaining)).is_ok() {
+            Duration::from_micros(100)
+        } else {
+            Duration::from_millis(10)
+        };
+    }
 }
 
 fn spawn_reader<R: Read + Send + 'static>(
     reader: R,
     limit: usize,
     keep_tail: bool,
-) -> Receiver<io::Result<(Vec<u8>, bool)>> {
+    wake: mpsc::SyncSender<()>,
+) -> PipeReader {
     let (sender, receiver) = mpsc::sync_channel(1);
     thread::spawn(move || {
         let _ = sender.send(read_bounded(reader, limit, keep_tail));
+        let _ = wake.send(());
     });
     receiver
 }
 
 fn receive_reader(
-    receiver: Receiver<io::Result<(Vec<u8>, bool)>>,
+    receiver: PipeReader,
     operation: &'static str,
     deadline: Instant,
 ) -> Result<(Vec<u8>, bool), GitError> {

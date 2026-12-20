@@ -89,6 +89,14 @@ Effects are sent to a small bounded worker service. Results include an operation
 kind and monotonically increasing generation. Moving selection increments the
 preview generation; older results may complete but cannot replace current state.
 
+Input bursts are bounded by 128 events or four milliseconds. Dirty frames
+are spaced at least eight milliseconds apart. Repeated selections defer cold
+preview work for 40 ms; cached selections bypass this delay. The terminal
+retains at most 16 small commit previews (128 KiB per key and payload together),
+keyed by repository, full object ID, parent and paths. Working-tree patches
+are never cached. Wheel hit testing stays in the terminal scene; history
+stepping, source anchors and patch indexing live in the application core.
+
 A supervisor owns each child and concurrently drains bounded stdout/stderr. On
 Unix each operation uses a separate process group. Completion, cancellation, or
 timeout force-kills any remaining group members, then transfers the child to a

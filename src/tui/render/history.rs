@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 
 use ratatui::{
-    layout::{Constraint, Direction, Layout, Rect},
+    layout::Rect,
     style::{Modifier, Style},
     text::{Line, Span},
     widgets::Paragraph,
@@ -11,7 +11,7 @@ use ratatui::{
 
 use crate::{
     app::{App, Focus, View},
-    domain::{Commit, DiffLineKind},
+    domain::Commit,
     sanitize::sanitize_str,
 };
 
@@ -160,11 +160,18 @@ fn log_highlight_style(context: &RenderContext, active: bool) -> Style {
 
 /// Hash cells: eight hex digits plus the gap before the next column.
 const HASH_WIDTH: usize = 9;
+/// On very narrow graphs give the two divider cells back to refs and subjects.
+fn metadata_rule(width: u16, context: &RenderContext) -> String {
+    if width < 50 {
+        return String::new();
+    }
+    format!("{} ", context.glyphs().vertical)
+}
 /// Author names beyond this are truncated; the subject deserves the room.
 const AUTHOR_MAX: usize = 16;
 const AUTHOR_COMPACT: usize = 8;
 /// Subject cells each optional column must leave behind to be shown.
-const SUBJECT_WITH_AUTHOR: usize = 32;
+const SUBJECT_WITH_AUTHOR: usize = 30;
 const SUBJECT_WITH_DATE: usize = 16;
 /// Narrowest room worth giving a named ref.
 const MIN_REF_CELLS: usize = 7;
@@ -186,7 +193,8 @@ impl LogColumns {
         context: &RenderContext,
     ) -> Self {
         let gutter = display_width(context.glyphs().selected);
-        let available = usize::from(width).saturating_sub(gutter + graph + HASH_WIDTH);
+        let rule_width = display_width(&metadata_rule(width, context));
+        let available = usize::from(width).saturating_sub(gutter + graph + HASH_WIDTH + rule_width);
         let date = commits
             .iter()
             .map(|commit| display_width(&commit_date(commit, context)))
@@ -270,7 +278,18 @@ pub(super) struct HistoryLineOpts<'a> {
     pub search: &'a str,
 }
 
-/// One log row: `gutter graph hash date author refs subject`.
+fn history_marker(opts: &HistoryLineOpts<'_>, context: &RenderContext) -> Span<'static> {
+    let glyphs = context.glyphs();
+    let marker = match (opts.selected, opts.marked) {
+        (true, true) => format!("{}{}", glyphs.selected.trim_end(), glyphs.marked.trim_end()),
+        (true, false) => glyphs.selected.to_owned(),
+        (false, true) => glyphs.marked.to_owned(),
+        (false, false) => return Span::raw(" ".repeat(display_width(glyphs.selected))),
+    };
+    Span::styled(marker, context.strong(context.accent()))
+}
+
+/// One log row: `gutter graph hash date author │ [refs] subject`.
 ///
 /// The selection marker lives in the row so it can stay accent-colored
 /// without List highlight replacing graph and decoration colors. Named refs
@@ -289,14 +308,7 @@ pub(super) fn history_line(
         ..opts.columns
     };
     let muted = context.style(context.muted());
-    let gutter = if opts.selected {
-        Span::styled(glyphs.selected.to_owned(), context.strong(context.accent()))
-    } else if opts.marked {
-        Span::styled(glyphs.marked.to_owned(), context.strong(context.accent()))
-    } else {
-        Span::raw(" ".repeat(gutter_width))
-    };
-    let mut spans = vec![gutter];
+    let mut spans = vec![history_marker(&opts, context)];
     spans.extend(match opts.selected_branch {
         Some(color) => graph.spans_with_highlight(context, Some(color)),
         None => graph.spans(context),
@@ -306,8 +318,10 @@ pub(super) fn history_line(
     ));
     let hash_style = if opts.marked {
         context.emphasize(context.strong(context.accent()), Modifier::UNDERLINED)
-    } else {
+    } else if opts.selected {
         context.style(context.warning())
+    } else {
+        muted
     };
     // Search hits are marked in the fields log search reads: id, author,
     // and subject.
@@ -327,40 +341,62 @@ pub(super) fn history_line(
             columns.author,
             glyphs.ellipsis,
         );
-        spans.extend(hit(Span::styled(
-            format!("{} ", pad_right(&name, columns.author)),
-            muted,
-        )));
+        spans.extend(hit(Span::raw(format!(
+            "{} ",
+            pad_right(&name, columns.author)
+        ))));
     }
-
-    let mut remaining = usize::from(opts.width).saturating_sub(columns.fixed_width(gutter_width));
+    let rule = metadata_rule(opts.width, context);
+    let remaining = usize::from(opts.width)
+        .saturating_sub(columns.fixed_width(gutter_width) + display_width(&rule));
+    spans.push(Span::styled(rule, muted));
     let subject = sanitize_str(&commit.subject);
-    let minimum_subject = display_width(&subject).min(16);
-    // A ref squeezed below a few cells is noise (`H…`); leave it out.
-    let ref_budget = remaining.saturating_sub(minimum_subject + 1);
-    let ref_budget = if ref_budget < MIN_REF_CELLS {
-        0
-    } else {
-        ref_budget
-    };
-    let mut decorations = decoration_spans(
-        &commit.decorations,
-        opts.inherited_label,
-        ref_budget,
-        Some(graph.color()),
-        context,
-    );
-    if !decorations.is_empty() {
-        decorations.push(Span::raw(" "));
-        remaining = remaining.saturating_sub(spans_width(&decorations));
-    }
-    spans.extend(decorations);
+    let refs = history_refs(commit, graph, &opts, remaining, &subject, context);
+    let subject_width = remaining.saturating_sub(spans_width(&refs));
+    spans.extend(refs);
     spans.extend(hit(Span::raw(truncate_with(
         &subject,
-        remaining,
+        subject_width,
         glyphs.ellipsis,
     ))));
     Line::from(spans)
+}
+
+fn history_refs(
+    commit: &Commit,
+    graph: &GraphRow,
+    opts: &HistoryLineOpts<'_>,
+    remaining: usize,
+    subject: &str,
+    context: &RenderContext,
+) -> Vec<Span<'static>> {
+    // Reserve at least half the line for longer subjects. Brackets mark
+    // actual tips; parentheses denote lane context even without color.
+    let minimum_subject = display_width(subject).min((remaining / 2).max(16));
+    let budget = remaining.saturating_sub(minimum_subject + 3);
+    if budget < MIN_REF_CELLS {
+        return Vec::new();
+    }
+    let decorations = decoration_spans(
+        &commit.decorations,
+        opts.inherited_label,
+        budget,
+        Some(graph.color()),
+        context,
+    );
+    if decorations.is_empty() {
+        return decorations;
+    }
+    let (open, close) = if opts.inherited_label.is_some() {
+        ("(", ") ")
+    } else {
+        ("[", "] ")
+    };
+    let muted = context.style(context.muted());
+    let mut spans = vec![Span::styled(open, muted)];
+    spans.extend(decorations);
+    spans.push(Span::styled(close, muted));
+    spans
 }
 
 pub(super) fn render_preview(
@@ -369,7 +405,7 @@ pub(super) fn render_preview(
     area: Rect,
     context: &RenderContext,
 ) {
-    if app.preview.is_none() {
+    let Some(plan) = MetadataPlan::new(app, area.width, area.height) else {
         let message = if app.preview_loading {
             format!("Loading diff{}", context.glyphs().ellipsis)
         } else if app.preview_error.is_some() {
@@ -382,19 +418,18 @@ pub(super) fn render_preview(
         };
         render_notice(frame, area, &message, context);
         return;
-    }
-    let header_height = metadata_height(app, area.width, area.height);
-    let sections = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(header_height), Constraint::Min(0)])
-        .split(area);
-    let metadata = detail_metadata(app, area, context);
-    frame.render_widget(Paragraph::new(metadata), sections[0]);
-    render_diff(frame, app, sections[1], context);
+    };
+    let height = plan.visible_height(area.height);
+    let header = Rect { height, ..area };
+    let patch = Rect::new(area.x, header.bottom(), area.width, area.height - height);
+    let metadata = detail_metadata(app, area, context, &plan);
+    frame.render_widget(Paragraph::new(metadata), header);
+    render_diff(frame, app, patch, context);
 }
 
 /// Commit metadata above a patch, pre-wrapped so height and paint agree.
-struct MetadataPlan {
+struct MetadataPlan<'a> {
+    commit: &'a Commit,
     subject: Vec<String>,
     body: Vec<String>,
     hidden_body: usize,
@@ -405,19 +440,19 @@ const METADATA_FIXED_ROWS: usize = 3;
 /// Patch rows the header must always leave visible.
 const METADATA_MIN_PATCH_ROWS: usize = 3;
 
-impl MetadataPlan {
-    fn new(app: &App, width: u16, available: u16) -> Option<Self> {
+impl<'a> MetadataPlan<'a> {
+    fn new(app: &'a App, width: u16, available: u16) -> Option<Self> {
         if !matches!(
             app.view,
             View::Detail | View::Log | View::Refs | View::Blame | View::Stash
         ) {
             return None;
         }
-        let detail = app.preview.as_ref()?;
+        let commit = preview_commit(app)?;
         let width = usize::from(width.max(1));
         let available = usize::from(available);
         let detail_view = app.view == View::Detail;
-        let mut subject = wrap_words(&sanitize_str(&detail.commit.subject), width);
+        let mut subject = wrap_words(&sanitize_str(&commit.subject), width);
         subject.truncate(if detail_view { 3 } else { 2 });
         let fixed = METADATA_FIXED_ROWS + subject.len() + 1;
         let wanted = if detail_view {
@@ -431,24 +466,38 @@ impl MetadataPlan {
                 .saturating_sub(fixed + METADATA_MIN_PATCH_ROWS)
                 .saturating_sub(1),
         );
-        let mut body = body_rows(&detail.commit.body, width);
+        let mut body = body_rows(&commit.body, width);
         let hidden_body = body.len().saturating_sub(budget);
         body.truncate(budget);
         Some(Self {
+            commit,
             subject,
             body,
             hidden_body,
         })
     }
 
-    fn height(&self) -> usize {
+    fn visible_height(&self, available: u16) -> u16 {
         let body = if self.body.is_empty() {
             0
         } else {
             self.body.len() + 1
         };
-        METADATA_FIXED_ROWS + self.subject.len() + body + 1
+        let total = METADATA_FIXED_ROWS + self.subject.len() + body + 1;
+        total.min(usize::from(available).saturating_sub(METADATA_MIN_PATCH_ROWS)) as u16
     }
+}
+
+// The history page already contains the new heading. Keep it stable while
+// Git reads the patch, without showing a previous commit's diff or stats.
+fn preview_commit(app: &App) -> Option<&Commit> {
+    if let Some(detail) = &app.preview {
+        return Some(&detail.commit);
+    }
+    if !app.preview_loading {
+        return None;
+    }
+    app.selected_commit().filter(|_| app.browsing_history())
 }
 
 /// Wrap a commit body for a pane. Hard-wrapped paragraphs are reflowed only
@@ -497,25 +546,20 @@ fn body_rows(body: &str, width: usize) -> Vec<String> {
 }
 
 pub(super) fn metadata_height(app: &App, width: u16, available: u16) -> u16 {
-    MetadataPlan::new(app, width, available).map_or(0, |plan| {
-        u16::try_from(plan.height())
-            .unwrap_or(u16::MAX)
-            .min(available.saturating_sub(METADATA_MIN_PATCH_ROWS as u16))
-    })
+    MetadataPlan::new(app, width, available).map_or(0, |plan| plan.visible_height(available))
 }
 
-fn detail_metadata(app: &App, area: Rect, context: &RenderContext) -> Vec<Line<'static>> {
-    let (Some(detail), Some(plan)) = (
-        &app.preview,
-        MetadataPlan::new(app, area.width, area.height),
-    ) else {
-        return Vec::new();
-    };
+fn detail_metadata(
+    app: &App,
+    area: Rect,
+    context: &RenderContext,
+    plan: &MetadataPlan<'_>,
+) -> Vec<Line<'static>> {
     let glyphs = context.glyphs();
     let separator = format!(" {} ", glyphs.separator);
     let muted = context.style(context.muted());
     let width = usize::from(area.width);
-    let commit = &detail.commit;
+    let commit = plan.commit;
 
     let mut ids = vec![Span::styled(
         commit.id.short(12).to_owned(),
@@ -561,7 +605,10 @@ fn detail_metadata(app: &App, area: Rect, context: &RenderContext) -> Vec<Line<'
         truncate_with(&byline, width, glyphs.ellipsis),
         muted,
     ));
-    lines.push(stats_line(app, detail, (&separator, width), context));
+    lines.push(match &app.preview {
+        Some(detail) => stats_line(app, detail, (&separator, width), context),
+        None => Line::styled(format!("Loading diff{}", glyphs.ellipsis), muted),
+    });
     if !plan.body.is_empty() {
         lines.push(Line::raw(""));
         let last = plan.body.len() - 1;
@@ -586,16 +633,7 @@ fn stats_line(
     context: &RenderContext,
 ) -> Line<'static> {
     let muted = context.style(context.muted());
-    let (added, removed) =
-        detail
-            .diff
-            .lines
-            .iter()
-            .fold((0, 0), |(added, removed), line| match line.kind {
-                DiffLineKind::Added => (added + 1, removed),
-                DiffLineKind::Removed => (added, removed + 1),
-                _ => (added, removed),
-            });
+    let crate::app::patch::FileStats { added, removed } = app.patch_index().totals;
     let files = detail.diff.files.len();
     let mut totals = vec![
         Span::styled(

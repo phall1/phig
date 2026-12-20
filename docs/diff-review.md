@@ -6,8 +6,8 @@ Make patches easy to read and changed files easy to explore, with reversible
 navigation that retains the original commit, selection, and patch position.
 Design references: [Pierre](https://diffs.com/),
 [OpenCode](https://opencode.ai/v2/docs/cli/config#diffs),
-[Hunk](https://hunk.dev/), and [SeenDiff](https://seendiff.com/).
-Figma: none provided; the user requested adapting these viewer references.
+[Hunk](https://hunk.dev/), [SeenDiff](https://seendiff.com/), and
+[Tern](https://github.com/stencil-hq/tern).
 
 ## Behavior
 
@@ -39,7 +39,9 @@ Figma: none provided; the user requested adapting these viewer references.
    Opening a file retains its chosen position and expands the patch when needed.
    Opening the tree again selects that file. Existing `f` fuzzy search remains
    available after leaving the tree; overlays do not stack.
-5. Fullscreen patches retain file/hunk location. `Tab`/`Shift-Tab` move between
+5. Fullscreen patches retain file/hunk location and show Git's hunk scope when
+   space permits. `J`/`K` step through history without closing the patch.
+   `Tab`/`Shift-Tab` move between
    files in every dominant diff, including expanded previews and comparisons.
    Expanding/restoring, tree browsing, and file/hunk jumps issue no Git requests.
 6. Empty diffs explain why there is no tree. Binary, rename, mode-only, and
@@ -64,8 +66,10 @@ visible styled rows. `similar` supplies Unicode word refinement, bounded to
 length rather than a wall-clock deadline, so emphasis is identical on every
 frame and machine. Both sides are refined together on demand; a bounded
 per-patch cache reuses the result across adjacent frames and layouts.
-Ambiguous pairings use whole-line styling. Public App mutations are
-validated against cached line kinds and hunk metadata without rescanning text.
+Ambiguous pairings use whole-line styling. Library calls validate cached
+line kinds, hunk metadata and suppressed header prefixes. On taking ownership
+of an App, the terminal rebuilds any preloaded indexes. From then on only the
+reducer replaces patches and their indexes, so painting skips revalidation.
 The tree snapshots structural metadata on open,
 rebuilds its visible index only on collapse/expand, and paints a viewport slice.
 Entries are laid out as a depth-first preorder (directories first, then files,

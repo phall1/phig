@@ -124,7 +124,9 @@ fn normalized_action(app: &App, key: KeyEvent) -> Option<Action> {
     match key.code {
         KeyCode::Down | KeyCode::Char('j') => Some(Action::Move(1)),
         KeyCode::Up | KeyCode::Char('k') => Some(Action::Move(-1)),
-        KeyCode::PageDown => Some(Action::Page(1)),
+        KeyCode::Char('J') => Some(Action::StepCommit(1)),
+        KeyCode::Char('K') => Some(Action::StepCommit(-1)),
+        KeyCode::PageDown | KeyCode::Char(' ') => Some(Action::Page(1)),
         KeyCode::PageUp => Some(Action::Page(-1)),
         KeyCode::Char('d') if key.modifiers.ctrl => Some(Action::Page(1)),
         KeyCode::Char('l') if key.modifiers.ctrl => Some(Action::Redraw),

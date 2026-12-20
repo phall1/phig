@@ -4,9 +4,9 @@ expression: "format!(\"PALETTE\\n{}\\nFILES\\n{}\\nERROR\\n{}\", styled_screen(6
 ---
 PALETTE
 TEXT
- LOG  phig-demo · main · HEAD
-›╭ Commands ──────────────────────────────────────────────╮
- │ Find: type to fuzzy-find                    46 results │
+ LOG  phig-demo · main · HEAD ──────────────────────────────
+›╭ Commands ──────────────────────────────────────────────╮…
+ │ Find: type to fuzzy-find                    48 results │
  │ › Inspect commit                                 Enter │
  │   Search                                             / │
  │   Compare revisions                                  c │
@@ -19,22 +19,24 @@ TEXT
  │ Enter run · ↑/↓ move · Esc close                       │
  ╰────────────────────────────────────────────────────────╯
 
- j/k move · Enter inspect · / search · v mark · ? help  1/1
+ j/k move  Enter inspect  / search  : commands  ? help  1/1
 STYLES
 0:0-4 fg=Cyan bg=Reset mod=BOLD | REVERSED text=" LOG "
 0:6-14 fg=Reset bg=Reset mod=BOLD text="phig-demo"
 0:15-17 fg=DarkGray bg=Reset mod=NONE text=" · "
-0:18-21 fg=Green bg=Reset mod=NONE text="main"
-0:22-28 fg=DarkGray bg=Reset mod=NONE text=" · HEAD"
+0:18-21 fg=Green bg=Reset mod=BOLD text="main"
+0:22-24 fg=DarkGray bg=Reset mod=NONE text=" · "
+0:25-28 fg=Cyan bg=Reset mod=NONE text="HEAD"
+0:29-59 fg=DarkGray bg=Reset mod=NONE text=" ──────────────────────────────"
 1:0-0 fg=Cyan bg=Reset mod=BOLD text="›"
 1:1-1 fg=DarkGray bg=Reset mod=NONE text="╭"
 1:2-11 fg=Cyan bg=Reset mod=BOLD text=" Commands "
 1:12-58 fg=DarkGray bg=Reset mod=NONE text="──────────────────────────────────────────────╮"
-1:59-59 fg=Reset bg=Reset mod=BOLD text=" "
+1:59-59 fg=Reset bg=Reset mod=BOLD text="…"
 2:1-1 fg=DarkGray bg=Reset mod=NONE text="│"
 2:3-8 fg=Cyan bg=Reset mod=BOLD text="Find: "
 2:9-26 fg=DarkGray bg=Reset mod=NONE text="type to fuzzy-find"
-2:47-56 fg=DarkGray bg=Reset mod=NONE text="46 results"
+2:47-56 fg=DarkGray bg=Reset mod=NONE text="48 results"
 2:58-58 fg=DarkGray bg=Reset mod=NONE text="│"
 3:1-1 fg=DarkGray bg=Reset mod=NONE text="│"
 3:3-56 fg=Cyan bg=Reset mod=BOLD text="› Inspect commit                                 Enter"
@@ -67,22 +69,17 @@ STYLES
 12:3-56 fg=DarkGray bg=Reset mod=NONE text="Enter run · ↑/↓ move · Esc close                      "
 12:58-58 fg=DarkGray bg=Reset mod=NONE text="│"
 13:1-58 fg=DarkGray bg=Reset mod=NONE text="╰────────────────────────────────────────────────────────╯"
-15:1-4 fg=Reset bg=Reset mod=BOLD text="j/k "
-15:5-11 fg=DarkGray bg=Reset mod=NONE text="move · "
-15:12-17 fg=Reset bg=Reset mod=BOLD text="Enter "
-15:18-27 fg=DarkGray bg=Reset mod=NONE text="inspect · "
-15:28-29 fg=Reset bg=Reset mod=BOLD text="/ "
-15:30-38 fg=DarkGray bg=Reset mod=NONE text="search · "
-15:39-40 fg=Reset bg=Reset mod=BOLD text="v "
-15:41-47 fg=DarkGray bg=Reset mod=NONE text="mark · "
-15:48-49 fg=Reset bg=Reset mod=BOLD text="? "
-15:50-53 fg=DarkGray bg=Reset mod=NONE text="help"
-15:56-59 fg=DarkGray bg=Reset mod=NONE text="1/1 "
+15:1-4 fg=Cyan bg=Reset mod=BOLD text="j/k "
+15:11-16 fg=Cyan bg=Reset mod=BOLD text="Enter "
+15:26-27 fg=Cyan bg=Reset mod=BOLD text="/ "
+15:36-37 fg=Cyan bg=Reset mod=BOLD text=": "
+15:48-49 fg=Cyan bg=Reset mod=BOLD text="? "
+15:56-59 fg=Reset bg=Reset mod=BOLD text="1/1 "
 
 FILES
 TEXT
- LOG  phig-demo · main · HEAD
-› ◌ aaaaaaaa 1700000000 Pat HEAD→main make history pleasant
+ LOG  phig-demo · main · HEAD ──────────────────────────────
+› ◌ aaaaaaaa 1700000000 Pat │ [HEAD→main] make history plea…
 
 
  ╭ Changed files ─────────────────────────────────────────╮
@@ -96,21 +93,26 @@ TEXT
 
 
 
- j/k move · Enter inspect · / search · v mark · ? help  1/1
+ j/k move  Enter inspect  / search  : commands  ? help  1/1
 STYLES
 0:0-4 fg=Cyan bg=Reset mod=BOLD | REVERSED text=" LOG "
 0:6-14 fg=Reset bg=Reset mod=BOLD text="phig-demo"
 0:15-17 fg=DarkGray bg=Reset mod=NONE text=" · "
-0:18-21 fg=Green bg=Reset mod=NONE text="main"
-0:22-28 fg=DarkGray bg=Reset mod=NONE text=" · HEAD"
+0:18-21 fg=Green bg=Reset mod=BOLD text="main"
+0:22-24 fg=DarkGray bg=Reset mod=NONE text=" · "
+0:25-28 fg=Cyan bg=Reset mod=NONE text="HEAD"
+0:29-59 fg=DarkGray bg=Reset mod=NONE text=" ──────────────────────────────"
 1:0-3 fg=Cyan bg=Reset mod=BOLD text="› ◌ "
 1:4-11 fg=Yellow bg=Reset mod=BOLD text="aaaaaaaa"
 1:12-12 fg=Reset bg=Reset mod=BOLD text=" "
-1:13-27 fg=DarkGray bg=Reset mod=BOLD text="1700000000 Pat "
-1:28-31 fg=Cyan bg=Reset mod=BOLD text="HEAD"
-1:32-32 fg=DarkGray bg=Reset mod=BOLD text="→"
-1:33-36 fg=Cyan bg=Reset mod=BOLD text="main"
-1:37-59 fg=Reset bg=Reset mod=BOLD text=" make history pleasant "
+1:13-23 fg=DarkGray bg=Reset mod=BOLD text="1700000000 "
+1:24-27 fg=Reset bg=Reset mod=BOLD text="Pat "
+1:28-30 fg=DarkGray bg=Reset mod=BOLD text="│ ["
+1:31-34 fg=Cyan bg=Reset mod=BOLD text="HEAD"
+1:35-35 fg=DarkGray bg=Reset mod=BOLD text="→"
+1:36-39 fg=Cyan bg=Reset mod=BOLD text="main"
+1:40-41 fg=DarkGray bg=Reset mod=BOLD text="] "
+1:42-59 fg=Reset bg=Reset mod=BOLD text="make history plea…"
 4:1-1 fg=DarkGray bg=Reset mod=NONE text="╭"
 4:2-16 fg=Cyan bg=Reset mod=BOLD text=" Changed files "
 4:17-58 fg=DarkGray bg=Reset mod=NONE text="─────────────────────────────────────────╮"
@@ -130,22 +132,17 @@ STYLES
 9:3-56 fg=DarkGray bg=Reset mod=NONE text="Enter jump · ↑/↓ move · Esc close                     "
 9:58-58 fg=DarkGray bg=Reset mod=NONE text="│"
 10:1-58 fg=DarkGray bg=Reset mod=NONE text="╰────────────────────────────────────────────────────────╯"
-15:1-4 fg=Reset bg=Reset mod=BOLD text="j/k "
-15:5-11 fg=DarkGray bg=Reset mod=NONE text="move · "
-15:12-17 fg=Reset bg=Reset mod=BOLD text="Enter "
-15:18-27 fg=DarkGray bg=Reset mod=NONE text="inspect · "
-15:28-29 fg=Reset bg=Reset mod=BOLD text="/ "
-15:30-38 fg=DarkGray bg=Reset mod=NONE text="search · "
-15:39-40 fg=Reset bg=Reset mod=BOLD text="v "
-15:41-47 fg=DarkGray bg=Reset mod=NONE text="mark · "
-15:48-49 fg=Reset bg=Reset mod=BOLD text="? "
-15:50-53 fg=DarkGray bg=Reset mod=NONE text="help"
-15:56-59 fg=DarkGray bg=Reset mod=NONE text="1/1 "
+15:1-4 fg=Cyan bg=Reset mod=BOLD text="j/k "
+15:11-16 fg=Cyan bg=Reset mod=BOLD text="Enter "
+15:26-27 fg=Cyan bg=Reset mod=BOLD text="/ "
+15:36-37 fg=Cyan bg=Reset mod=BOLD text=": "
+15:48-49 fg=Cyan bg=Reset mod=BOLD text="? "
+15:56-59 fg=Reset bg=Reset mod=BOLD text="1/1 "
 
 ERROR
 TEXT
- LOG  phig-demo · main · HEAD                 request failed
-› ◌ aaaaaaaa 1700000000 Pat HEAD→main make history pleasant
+ LOG  phig-demo · main · HEAD ────────────── request failed
+› ◌ aaaaaaaa 1700000000 Pat │ [HEAD→main] make history plea…
 
 
  ╭ Request failed ────────────────────────────────────────╮
@@ -159,22 +156,27 @@ TEXT
 
 
 
- j/k move · Enter inspect · / search · v mark · ? help  1/1
+ j/k move  Enter inspect  / search  : commands  ? help  1/1
 STYLES
 0:0-4 fg=Cyan bg=Reset mod=BOLD | REVERSED text=" LOG "
 0:6-14 fg=Reset bg=Reset mod=BOLD text="phig-demo"
 0:15-17 fg=DarkGray bg=Reset mod=NONE text=" · "
-0:18-21 fg=Green bg=Reset mod=NONE text="main"
-0:22-28 fg=DarkGray bg=Reset mod=NONE text=" · HEAD"
-0:45-59 fg=Red bg=Reset mod=BOLD text=" request failed"
+0:18-21 fg=Green bg=Reset mod=BOLD text="main"
+0:22-24 fg=DarkGray bg=Reset mod=NONE text=" · "
+0:25-28 fg=Cyan bg=Reset mod=NONE text="HEAD"
+0:29-43 fg=DarkGray bg=Reset mod=NONE text=" ──────────────"
+0:44-59 fg=Red bg=Reset mod=BOLD text=" request failed "
 1:0-3 fg=Cyan bg=Reset mod=BOLD text="› ◌ "
 1:4-11 fg=Yellow bg=Reset mod=BOLD text="aaaaaaaa"
 1:12-12 fg=Reset bg=Reset mod=BOLD text=" "
-1:13-27 fg=DarkGray bg=Reset mod=BOLD text="1700000000 Pat "
-1:28-31 fg=Cyan bg=Reset mod=BOLD text="HEAD"
-1:32-32 fg=DarkGray bg=Reset mod=BOLD text="→"
-1:33-36 fg=Cyan bg=Reset mod=BOLD text="main"
-1:37-59 fg=Reset bg=Reset mod=BOLD text=" make history pleasant "
+1:13-23 fg=DarkGray bg=Reset mod=BOLD text="1700000000 "
+1:24-27 fg=Reset bg=Reset mod=BOLD text="Pat "
+1:28-30 fg=DarkGray bg=Reset mod=BOLD text="│ ["
+1:31-34 fg=Cyan bg=Reset mod=BOLD text="HEAD"
+1:35-35 fg=DarkGray bg=Reset mod=BOLD text="→"
+1:36-39 fg=Cyan bg=Reset mod=BOLD text="main"
+1:40-41 fg=DarkGray bg=Reset mod=BOLD text="] "
+1:42-59 fg=Reset bg=Reset mod=BOLD text="make history plea…"
 4:1-1 fg=DarkGray bg=Reset mod=NONE text="╭"
 4:2-17 fg=Red bg=Reset mod=BOLD text=" Request failed "
 4:18-58 fg=DarkGray bg=Reset mod=NONE text="────────────────────────────────────────╮"
@@ -193,14 +195,9 @@ STYLES
 10:3-56 fg=Yellow bg=Reset mod=NONE text="r retry · Esc dismiss                                 "
 10:58-58 fg=DarkGray bg=Reset mod=NONE text="│"
 11:1-58 fg=DarkGray bg=Reset mod=NONE text="╰────────────────────────────────────────────────────────╯"
-15:1-4 fg=Reset bg=Reset mod=BOLD text="j/k "
-15:5-11 fg=DarkGray bg=Reset mod=NONE text="move · "
-15:12-17 fg=Reset bg=Reset mod=BOLD text="Enter "
-15:18-27 fg=DarkGray bg=Reset mod=NONE text="inspect · "
-15:28-29 fg=Reset bg=Reset mod=BOLD text="/ "
-15:30-38 fg=DarkGray bg=Reset mod=NONE text="search · "
-15:39-40 fg=Reset bg=Reset mod=BOLD text="v "
-15:41-47 fg=DarkGray bg=Reset mod=NONE text="mark · "
-15:48-49 fg=Reset bg=Reset mod=BOLD text="? "
-15:50-53 fg=DarkGray bg=Reset mod=NONE text="help"
-15:56-59 fg=DarkGray bg=Reset mod=NONE text="1/1 "
+15:1-4 fg=Cyan bg=Reset mod=BOLD text="j/k "
+15:11-16 fg=Cyan bg=Reset mod=BOLD text="Enter "
+15:26-27 fg=Cyan bg=Reset mod=BOLD text="/ "
+15:36-37 fg=Cyan bg=Reset mod=BOLD text=": "
+15:48-49 fg=Cyan bg=Reset mod=BOLD text="? "
+15:56-59 fg=Reset bg=Reset mod=BOLD text="1/1 "

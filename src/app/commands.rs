@@ -103,6 +103,16 @@ pub const COMMANDS: &[CommandDescriptor] = &[
         Action::NextFile(-1)
     ),
     command!("next-parent", "Next merge parent", Action::NextParent),
+    command!(
+        "next-commit",
+        "Next commit in history",
+        Action::StepCommit(1)
+    ),
+    command!(
+        "previous-commit",
+        "Previous commit in history",
+        Action::StepCommit(-1)
+    ),
     command!("view-log", "View history", Action::ViewLog),
     command!("view-refs", "View refs", Action::ViewRefs),
     command!("view-status", "View status", Action::ViewStatus),

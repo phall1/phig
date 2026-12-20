@@ -6,6 +6,29 @@ fixture and standard-library harness rather than a developer's changing checkout
 
 ## Release benchmark
 
+### 1.10.0 candidate
+
+On 2026-12-20, Apple Silicon macOS 27.0.1, Rust 1.88.0, Git 2.56.1, a
+development build of 1.10.0 (release profile, based on `7eea51b`, before
+final review fixes) was compared with Homebrew 1.9.0. On a real 6,364-commit
+checkout at `cfa9a5cdb`, ten alternating launches per binary measured from
+process start to the first eight characters of the tip ID at 100×28:
+
+| First useful history frame | Median | p95 |
+| --- | ---: | ---: |
+| 1.9.0 | 314.5 ms | 419.9 ms |
+| 1.10.0 candidate | 156.6 ms | 230.6 ms |
+
+The synthetic 1,000-commit release fixture (`4130afd`) also passed the standard
+20 snapshot / 10 PTY gate: 156.5 ms snapshot p95, 199.8 ms PTY p95, 2.94 MiB
+binary. Host load varies; compare alternating runs on the same checkout.
+
+`diff_review_benchmark` exercises terminal-owned indexes in all four
+combinations of unified/split and full/changes-only. On the 102,000-line
+fixture, median move and paint time was 0.13–0.15 ms across those modes
+(200 samples each at 140×40). This measures the reducer and test backend;
+terminal display, input scheduling and Git latency are outside the timer.
+
 ### ratcn migration
 
 On Apple Silicon macOS, Rust 1.88.0 and Git 2.56.0, the optimized builds at

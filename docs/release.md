@@ -97,7 +97,7 @@ Three repository secrets are used by the automated path:
 
 Use this path when the automated path cannot (workflow breakage, first-time
 runoff, a prerelease that must stay out of crates.io). A manual cut is a
-prepared commit on `main`, then a tag; the `release-tag` and `publish-crates`
+prepared commit on `main`, then a tag; the `Release` and `publish-crates`
 workflows still fire on the tag push, so keep `Cargo.toml` at the intended
 version in the commit you tag.
 
