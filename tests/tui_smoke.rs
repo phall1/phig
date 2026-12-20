@@ -397,7 +397,9 @@ fn narrow_log_cannot_focus_an_invisible_preview() {
     output.lock().unwrap().clear();
     writer.write_all(b"K").unwrap();
     writer.flush().unwrap();
-    wait_for_marker(&output, "+two", Duration::from_secs(5));
+    // The root commit already painted a '+' in this cell. On a cache
+    // hit only the replacement text may be sent to the terminal.
+    wait_for_marker(&output, "two", Duration::from_secs(5));
     output.lock().unwrap().clear();
     writer.write_all(b"J").unwrap();
     writer.flush().unwrap();
@@ -503,7 +505,9 @@ fn real_pty_exercises_navigation_overlays_resize_and_cleanup() {
     writer.write_all(b"/\x1b[200~first\x1b[201~\r").unwrap(); // pasted diff search
     writer.write_all(b":help\r").unwrap(); // palette -> contextual help
     writer.flush().unwrap();
-    wait_for_marker(&output, "Keys", Duration::from_secs(5));
+    // The title overlaps the file picker and can be sent in fragments.
+    // This help-only binding is in the clear lower part of the overlay.
+    wait_for_marker(&output, "staged/unstaged", Duration::from_secs(5));
     writer.write_all(b"\x1b").unwrap(); // close help
     writer.flush().unwrap();
     pair.master
@@ -532,7 +536,10 @@ fn real_pty_exercises_navigation_overlays_resize_and_cleanup() {
         "Enter did not render commit detail"
     );
     assert!(screen.contains("+side"), "commit diff was not rendered");
-    assert!(screen.contains("Keys"), "help overlay was not rendered");
+    assert!(
+        screen.contains("staged/unstaged"),
+        "help overlay was not rendered"
+    );
     assert!(
         screen.contains("\u{1b}[?2004h"),
         "bracketed paste was not enabled"
