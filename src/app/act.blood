@@ -350,7 +350,10 @@ priv fn App.copy_current(mut a: App) {
         a.notice = "Copying is turned off in the configuration"
         return
     }
-    let short = if text.len() == 40 || text.len() == 64 { text[..12].clone() } else { text.clone() }
+    let short = match phig.domain.Oid.parse(std.bytes.of_str(text)) {
+        .Some(id) => id.short(12),
+        .None => text.clone(),
+    }
     a.notice = "Copied $short"
     a.copy = .Some(text)
 }

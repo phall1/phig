@@ -461,3 +461,21 @@ test "help never scrolls past its end, so the way back up starts at once" {
     a.press(phig.keys.Key { code: 'g' })
     assert a.overlay is .Help { top } && top == 0
 }
+
+test "copy shortens commit ids but never a non-ascii path of id length" {
+    let a = started(120, 30)
+    let weird = "a${std.text.repeat("é", 19)}b"
+    assert weird.len() == 40
+    let paths = [weird.clone()]
+    answer(mut a, .Status, .Status { status: dirty(paths) })
+    a.act(.ViewChanges)
+    a.act(.Copy)
+    assert a.copy is .Some(text) && text == weird
+    assert a.notice == "Copied $weird"
+    let b = started(120, 30)
+    answer(mut b, .History, .History { commits: test_commits(0, 3), more: false })
+    b.act(.Copy)
+    let id = test_id(0).hex()
+    assert b.copy is .Some(text) && text == id
+    assert b.notice == "Copied ${test_id(0).short(12)}"
+}
