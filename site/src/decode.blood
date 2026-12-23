@@ -19,6 +19,7 @@ pub fn answer(q: phig.git.Query, bytes: [u8]) -> phig.git.Loaded fails { phig.gi
         .Refs => .Refs { refs: phig.git.parse.refs(bytes)? }
         .Status { .. } => .Status { status: phig.git.parse.status(bytes)? }
         .Tree { .. } => .Tree { entries: phig.git.parse.tree(bytes)? }
+        .Paths { rev } => .Paths { rev: rev.clone(), paths: phig.git.parse.paths(bytes)? }
         .Stashes => .Stashes { stashes: phig.git.parse.stashes(bytes)? }
         .Blame { .. } => .Blame { lines: phig.git.parse.blame(bytes)? }
         .File { path, .. } => .File { blob: blob(path, bytes) }

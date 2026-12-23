@@ -44,6 +44,7 @@ priv fn record_all(r: Recorder) needs { std.sys.Process, std.sys.Fs, std.sys.Env
     }
     r.working()?
     r.tree(.None)?
+    r.save("paths/all", r.read(["ls-tree", "-r", "-z", "--name-only", "HEAD"])?)?
 }
 
 priv fn Recorder.history(r: Recorder, rev: str) needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { Trouble } {

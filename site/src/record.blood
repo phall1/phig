@@ -19,6 +19,7 @@ pub fn name(q: phig.git.Query, head: str) -> Result<str, str> {
         .Status { .. } => .Ok("status")
         .Stashes => .Ok("stashes")
         .Tree { rev, path } => at_head("tree", rev, head, path_name(path))
+        .Paths { rev } => at_head("paths", rev, head, "all")
         .File { rev, path } => if rev.is_empty() { .Ok("work-file/${hex(path.bytes)}") } else { at_head("file", rev, head, hex(path.bytes)) }
         .Blame { rev, path } => at_head("blame", rev, head, hex(path.bytes))
     }
