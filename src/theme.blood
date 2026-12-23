@@ -65,21 +65,427 @@ pub struct Theme {
     pub lanes: Vec<terminal.Color>
 }
 
-/// `depth` and `dark` come from the terminal; `ascii` from the glyph policy.
-pub fn Theme.build(config: phig.config.ThemeConfig, depth: terminal.ColorDepth, dark: bool, ascii: bool) -> Theme {
-    let d = terminal.default_style()
-    Theme {
-        dark, mono: depth is .Mono, ascii
-        glyphs: Glyphs {
-            cursor: '>', vline: '|', hline: '-', ellipsis: '~', folded: '>', unfolded: 'v', commit: '*', merge: 'M', root: 'o', more_lanes: '~'
-            edges: [32; 16], bar: '#', tree_branch: '|', tree_last: '`', bullet: '*', arrow: '>', minus: '-'
-        }
-        text: d, strong: d, muted: d, faint: d, accent: d, added: d, removed: d, warning: d, error: d, found: d, hunk: d, id: d
-        ref_head: d, ref_local: d, ref_remote: d, ref_tag: d
-        cursor_bg: .Default, idle_bg: .Default, banner_bg: .Default, added_bg: .Default, removed_bg: .Default
-        added_word_bg: .Default, removed_word_bg: .Default, overlay_bg: .Default, lanes: [.Default]
+priv fn glyphs_unicode() -> Glyphs {
+    Glyphs {
+        cursor: 0x258c,
+        vline: 0x2502,
+        hline: 0x2500,
+        ellipsis: 0x2026,
+        folded: 0x25b8,
+        unfolded: 0x25be,
+        commit: 0x25cf,
+        merge: 0x25c6,
+        root: 0x25c9,
+        more_lanes: '~'
+        edges: [
+            32, 0x2502, 0x2502, 0x2502, 0x2500, 0x256f, 0x256e, 0x2524,
+            0x2500, 0x2570, 0x256d, 0x251c, 0x2500, 0x2534, 0x252c, 0x253c
+        ]
+        bar: 0x25a0
+        tree_branch: 0x251c
+        tree_last: 0x2514
+        bullet: 0x2022
+        arrow: 0x2192
+        minus: 0x2212
     }
 }
 
+priv fn glyphs_ascii() -> Glyphs {
+    Glyphs {
+        cursor: '>'
+        vline: '|'
+        hline: '-'
+        ellipsis: '~'
+        folded: '>'
+        unfolded: 'v'
+        commit: '*'
+        merge: 'M'
+        root: 'o'
+        more_lanes: '~'
+        edges: [32, '|', '|', '|', '-', '/', '\\', '+', '-', '\\', '/', '+', '-', '+', '+', '+']
+        bar: '#'
+        tree_branch: '|'
+        tree_last: '`'
+        bullet: '*'
+        arrow: '>'
+        minus: '-'
+    }
+}
+
+priv fn plain(c: terminal.Color) -> terminal.Style {
+    terminal.Style { fg: c, bg: terminal.Color.Default, attr: terminal.ATTR_NONE }
+}
+
+priv fn decorated(c: terminal.Color, attr: terminal.Attr) -> terminal.Style {
+    terminal.Style { fg: c, bg: terminal.Color.Default, attr }
+}
+
+priv fn mono_style(attr: terminal.Attr) -> terminal.Style {
+    terminal.Style { fg: terminal.Color.Default, bg: terminal.Color.Default, attr }
+}
+
+priv fn join_attr(a: terminal.Attr, b: terminal.Attr) -> terminal.Attr {
+    terminal.attr_with(a, b)
+}
+
+priv fn default_lanes() -> Vec<terminal.Color> {
+    let out: Vec<terminal.Color> = []
+    for _ in 0..8 { out.push(terminal.Color.Default) }
+    out
+}
+
+priv fn lane_vec(lanes: [terminal.Color; 8]) -> Vec<terminal.Color> {
+    let out: Vec<terminal.Color> = []
+    for i in 0..8 { out.push(lanes[i]) }
+    out
+}
+
+priv fn rgb_lanes(values: [u32; 8]) -> Vec<terminal.Color> {
+    let out: Vec<terminal.Color> = []
+    for i in 0..8 {
+        let v = values[i]
+        out.push(terminal.rgb(((v >> 16) & 255).to_u8(), ((v >> 8) & 255).to_u8(), (v & 255).to_u8()))
+    }
+    out
+}
+
+priv fn pal_lanes(indices: [u8; 8]) -> Vec<terminal.Color> {
+    let out: Vec<terminal.Color> = []
+    for i in 0..8 { out.push(terminal.palette(indices[i])) }
+    out
+}
+
+priv fn ansi_lanes(indices: [u8; 8]) -> Vec<terminal.Color> {
+    let out: Vec<terminal.Color> = []
+    for i in 0..8 { out.push(terminal.ansi(indices[i])) }
+    out
+}
+
+priv fn mono_theme(dark: bool, ascii: bool, glyphs: Glyphs) -> Theme {
+    let d = terminal.default_style()
+    let bold = terminal.ATTR_BOLD
+    let dim = terminal.ATTR_DIM
+    let under = terminal.ATTR_UNDERLINE
+    let rev = terminal.ATTR_REVERSE
+    Theme {
+        dark, mono: true, ascii, glyphs
+        text: d
+        strong: mono_style(bold)
+        muted: mono_style(dim)
+        faint: mono_style(dim)
+        accent: mono_style(join_attr(bold, under))
+        added: mono_style(bold)
+        removed: mono_style(under)
+        warning: mono_style(join_attr(bold, rev))
+        error: mono_style(join_attr(under, rev))
+        found: mono_style(rev)
+        hunk: mono_style(join_attr(bold, under))
+        id: mono_style(join_attr(dim, rev))
+        ref_head: mono_style(join_attr(bold, under))
+        ref_local: mono_style(bold)
+        ref_remote: mono_style(join_attr(dim, under))
+        ref_tag: mono_style(join_attr(under, rev))
+        cursor_bg: .Default, idle_bg: .Default, banner_bg: .Default
+        added_bg: .Default, removed_bg: .Default, added_word_bg: .Default, removed_word_bg: .Default
+        overlay_bg: .Default, lanes: default_lanes()
+    }
+}
+
+priv fn c16_lanes(dark: bool) -> Vec<terminal.Color> {
+    if dark { ansi_lanes([14, 10, 11, 13, 12, 9, 6, 7]) } else { ansi_lanes([4, 2, 3, 5, 1, 6, 8, 9]) }
+}
+
+priv fn c16_theme(dark: bool, ascii: bool, glyphs: Glyphs) -> Theme {
+    let default = terminal.default_style()
+    let bold = terminal.attr_with(default.attr, terminal.ATTR_BOLD)
+    let strong = terminal.Style { fg: default.fg, bg: terminal.Color.Default, attr: bold }
+    let muted_attr = terminal.ATTR_DIM
+    let accent_idx: u8 = if dark { 14 } else { 4 }
+    let added_idx: u8 = if dark { 10 } else { 2 }
+    let removed_idx: u8 = if dark { 9 } else { 1 }
+    let warning_idx: u8 = if dark { 11 } else { 3 }
+    let error_idx: u8 = if dark { 9 } else { 1 }
+    let hunk_idx: u8 = if dark { 12 } else { 4 }
+    let id_idx: u8 = if dark { 13 } else { 5 }
+    let remote_idx: u8 = if dark { 13 } else { 5 }
+    let muted = decorated(terminal.ansi(8), muted_attr)
+    let error = decorated(terminal.ansi(error_idx), terminal.ATTR_BOLD)
+    Theme {
+        dark, mono: false, ascii, glyphs
+        text: default
+        strong
+        muted
+        faint: decorated(terminal.ansi(8), terminal.ATTR_NONE)
+        accent: plain(terminal.ansi(accent_idx))
+        added: plain(terminal.ansi(added_idx))
+        removed: plain(terminal.ansi(removed_idx))
+        warning: plain(terminal.ansi(warning_idx))
+        error
+        found: decorated(terminal.ansi(warning_idx), terminal.ATTR_REVERSE)
+        hunk: plain(terminal.ansi(hunk_idx))
+        id: plain(terminal.ansi(id_idx))
+        ref_head: plain(terminal.ansi(accent_idx))
+        ref_local: plain(terminal.ansi(added_idx))
+        ref_remote: plain(terminal.ansi(remote_idx))
+        ref_tag: plain(terminal.ansi(warning_idx))
+        cursor_bg: .Default, idle_bg: .Default, banner_bg: .Default
+        added_bg: .Default, removed_bg: .Default
+        added_word_bg: .Default, removed_word_bg: .Default
+        overlay_bg: .Default, lanes: c16_lanes(dark)
+    }
+}
+
+priv fn true_dark(ascii: bool, glyphs: Glyphs) -> Theme {
+    let text = plain(terminal.rgb(0xd6, 0xdb, 0xe7))
+    let strong = decorated(terminal.rgb(0xee, 0xf2, 0xfa), terminal.ATTR_BOLD)
+    let muted = plain(terminal.rgb(0x8f, 0x9b, 0xb3))
+    let faint = plain(terminal.rgb(0x74, 0x80, 0x9a))
+    let accent = plain(terminal.rgb(0x7d, 0xcf, 0xff))
+    let added = plain(terminal.rgb(0x7e, 0xe7, 0x87))
+    let removed = plain(terminal.rgb(0xf7, 0x76, 0x8e))
+    let warning = plain(terminal.rgb(0xe0, 0xb6, 0x5c))
+    let error = plain(terminal.rgb(0xff, 0x78, 0x85))
+    let hunk = plain(terminal.rgb(0x82, 0xaa, 0xff))
+    let id = plain(terminal.rgb(0xa9, 0xb1, 0xff))
+    let remote = plain(terminal.rgb(0xc7, 0x92, 0xea))
+    Theme {
+        dark: true, mono: false, ascii, glyphs
+        text, strong, muted, faint, accent, added, removed, warning, error
+        found: decorated(terminal.rgb(0xe0, 0xb6, 0x5c), terminal.ATTR_REVERSE)
+        hunk, id
+        ref_head: accent, ref_local: added, ref_remote: remote, ref_tag: warning
+        cursor_bg: terminal.rgb(0x2b, 0x35, 0x4b)
+        idle_bg: terminal.rgb(0x17, 0x1b, 0x25)
+        banner_bg: terminal.rgb(0x20, 0x28, 0x38)
+        added_bg: terminal.rgb(0x15, 0x23, 0x1b)
+        removed_bg: terminal.rgb(0x26, 0x18, 0x1d)
+        added_word_bg: terminal.rgb(0x1b, 0x35, 0x25)
+        removed_word_bg: terminal.rgb(0x53, 0x23, 0x2c)
+        overlay_bg: terminal.rgb(0x20, 0x26, 0x38)
+        lanes: rgb_lanes([0xe69f00, 0x56b4e9, 0x00c2a8, 0xf0e442, 0x6a9bff, 0xff7b5c, 0xe07fc0, 0xa8b3c4])
+    }
+}
+
+priv fn true_light(ascii: bool, glyphs: Glyphs) -> Theme {
+    let text = plain(terminal.rgb(0x24, 0x29, 0x2f))
+    let strong = decorated(terminal.rgb(0x11, 0x14, 0x18), terminal.ATTR_BOLD)
+    let muted = plain(terminal.rgb(0x5c, 0x65, 0x73))
+    let faint = plain(terminal.rgb(0x6e, 0x77, 0x81))
+    let accent = plain(terminal.rgb(0x0a, 0x57, 0x9f))
+    let added = plain(terminal.rgb(0x15, 0x6b, 0x2e))
+    let removed = plain(terminal.rgb(0xa8, 0x20, 0x15))
+    let warning = plain(terminal.rgb(0x7a, 0x4e, 0x00))
+    let error = plain(terminal.rgb(0xb0, 0x1b, 0x25))
+    let hunk = plain(terminal.rgb(0x05, 0x50, 0xae))
+    let id = plain(terminal.rgb(0x4c, 0x3d, 0xbd))
+    let remote = plain(terminal.rgb(0x63, 0x38, 0xbd))
+    Theme {
+        dark: false, mono: false, ascii, glyphs
+        text, strong, muted, faint, accent, added, removed, warning, error
+        found: decorated(terminal.rgb(0x7a, 0x4e, 0x00), terminal.ATTR_REVERSE)
+        hunk, id
+        ref_head: accent, ref_local: added, ref_remote: remote, ref_tag: warning
+        cursor_bg: terminal.rgb(0xe8, 0xee, 0xf7)
+        idle_bg: terminal.rgb(0xf0, 0xf2, 0xf5)
+        banner_bg: terminal.rgb(0xee, 0xf2, 0xf7)
+        added_bg: terminal.rgb(0xef, 0xf8, 0xf1)
+        removed_bg: terminal.rgb(0xfd, 0xf0, 0xf1)
+        added_word_bg: terminal.rgb(0xc5, 0xeb, 0xce)
+        removed_word_bg: terminal.rgb(0xf7, 0xdc, 0xe0)
+        overlay_bg: terminal.rgb(0xf0, 0xf3, 0xf6)
+        lanes: rgb_lanes([0xb35900, 0x0b7fab, 0x008060, 0x8a6d00, 0x1f5fd1, 0xc43e00, 0xa84a8f, 0x5a6675])
+    }
+}
+
+priv fn pal_dark(ascii: bool, glyphs: Glyphs) -> Theme {
+    let text = plain(terminal.palette(253))
+    let strong = decorated(terminal.palette(255), terminal.ATTR_BOLD)
+    let muted = plain(terminal.palette(103))
+    let faint = plain(terminal.palette(66))
+    let accent = plain(terminal.palette(117))
+    let added = plain(terminal.palette(114))
+    let removed = plain(terminal.palette(210))
+    let warning = plain(terminal.palette(179))
+    let error = plain(terminal.palette(204))
+    let hunk = plain(terminal.palette(111))
+    let id = plain(terminal.palette(147))
+    let remote = plain(terminal.palette(176))
+    Theme {
+        dark: true, mono: false, ascii, glyphs
+        text, strong, muted, faint, accent, added, removed, warning, error
+        found: decorated(terminal.palette(179), terminal.ATTR_REVERSE)
+        hunk, id
+        ref_head: accent, ref_local: added, ref_remote: remote, ref_tag: warning
+        cursor_bg: terminal.palette(236)
+        idle_bg: terminal.palette(232)
+        banner_bg: terminal.palette(235)
+        added_bg: terminal.palette(233)
+        removed_bg: terminal.palette(234)
+        added_word_bg: terminal.palette(236)
+        removed_word_bg: terminal.palette(237)
+        overlay_bg: terminal.palette(235)
+        lanes: pal_lanes([178, 74, 37, 221, 69, 209, 175, 249])
+    }
+}
+
+priv fn pal_light(ascii: bool, glyphs: Glyphs) -> Theme {
+    let text = plain(terminal.palette(235))
+    let strong = decorated(terminal.palette(233), terminal.ATTR_BOLD)
+    let muted = plain(terminal.palette(241))
+    let faint = plain(terminal.palette(243))
+    let accent = plain(terminal.palette(25))
+    let added = plain(terminal.palette(22))
+    let removed = plain(terminal.palette(124))
+    let warning = plain(terminal.palette(94))
+    let error = plain(terminal.palette(160))
+    let hunk = plain(terminal.palette(26))
+    let id = plain(terminal.palette(61))
+    let remote = plain(terminal.palette(61))
+    Theme {
+        dark: false, mono: false, ascii, glyphs
+        text, strong, muted, faint, accent, added, removed, warning, error
+        found: decorated(terminal.palette(94), terminal.ATTR_REVERSE)
+        hunk, id
+        ref_head: accent, ref_local: added, ref_remote: remote, ref_tag: warning
+        cursor_bg: terminal.palette(255)
+        idle_bg: terminal.palette(255)
+        banner_bg: terminal.palette(255)
+        added_bg: terminal.palette(255)
+        removed_bg: terminal.palette(255)
+        added_word_bg: terminal.palette(188)
+        removed_word_bg: terminal.palette(224)
+        overlay_bg: terminal.palette(255)
+        lanes: pal_lanes([130, 31, 29, 94, 26, 166, 132, 60])
+    }
+}
+
+priv fn hex_digit(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10) }
+    .None
+}
+
+priv fn hex_byte(s: str, at: u64) -> Option<u8> {
+    let .Some(hi) = hex_digit(s.byte(at)) else { return .None }
+    let .Some(lo) = hex_digit(s.byte(at + 1)) else { return .None }
+    .Some(hi * 16 + lo)
+}
+
+priv fn parse_hex(s: str) -> Option<terminal.Color> {
+    if s.len() != 7 || s.byte(0) != '#' { return .None }
+    let .Some(r) = hex_byte(s, 1) else { return .None }
+    let .Some(g) = hex_byte(s, 3) else { return .None }
+    let .Some(b) = hex_byte(s, 5) else { return .None }
+    .Some(terminal.rgb(r, g, b))
+}
+
+priv fn named_color(text: str) -> Option<terminal.Color> {
+    if text.eq_ignore_ascii_case("reset") { return .Some(terminal.Color.Default) }
+    if text.eq_ignore_ascii_case("black") { return .Some(terminal.ansi(0)) }
+    if text.eq_ignore_ascii_case("red") { return .Some(terminal.ansi(1)) }
+    if text.eq_ignore_ascii_case("green") { return .Some(terminal.ansi(2)) }
+    if text.eq_ignore_ascii_case("yellow") { return .Some(terminal.ansi(3)) }
+    if text.eq_ignore_ascii_case("blue") { return .Some(terminal.ansi(4)) }
+    if text.eq_ignore_ascii_case("magenta") { return .Some(terminal.ansi(5)) }
+    if text.eq_ignore_ascii_case("cyan") { return .Some(terminal.ansi(6)) }
+    if text.eq_ignore_ascii_case("gray") || text.eq_ignore_ascii_case("grey") { return .Some(terminal.ansi(7)) }
+    if text.eq_ignore_ascii_case("dark-gray") || text.eq_ignore_ascii_case("dark-grey") { return .Some(terminal.ansi(8)) }
+    if text.eq_ignore_ascii_case("light-red") { return .Some(terminal.ansi(9)) }
+    if text.eq_ignore_ascii_case("light-green") { return .Some(terminal.ansi(10)) }
+    if text.eq_ignore_ascii_case("light-yellow") { return .Some(terminal.ansi(11)) }
+    if text.eq_ignore_ascii_case("light-blue") { return .Some(terminal.ansi(12)) }
+    if text.eq_ignore_ascii_case("light-magenta") { return .Some(terminal.ansi(13)) }
+    if text.eq_ignore_ascii_case("light-cyan") { return .Some(terminal.ansi(14)) }
+    if text.eq_ignore_ascii_case("white") || text.eq_ignore_ascii_case("light-white") { return .Some(terminal.ansi(15)) }
+    .None
+}
+
+priv fn parse_color(text: str) -> Option<terminal.Color> {
+    if text.len() == 0 { return .None }
+    if text.byte(0) == '#' { return parse_hex(text) }
+    named_color(text)
+}
+
+priv fn with_fg(s: terminal.Style, c: terminal.Color) -> terminal.Style {
+    terminal.Style { fg: c, ..s }
+}
+
+priv fn apply_color(mut theme: Theme, text: str, field: u8) {
+    let .Some(color) = parse_color(text) else { return }
+    match field {
+        0u8 => theme.accent = with_fg(theme.accent, color)
+        1u8 => theme.muted = with_fg(theme.muted, color)
+        2u8 => theme.added = with_fg(theme.added, color)
+        3u8 => theme.removed = with_fg(theme.removed, color)
+        4u8 => theme.warning = with_fg(theme.warning, color)
+        5u8 => theme.error = with_fg(theme.error, color)
+        _ => ()
+    }
+}
+
+priv fn apply_config(mut theme: Theme, config: phig.config.ThemeConfig) {
+    if theme.mono { return }
+    apply_color(mut theme, config.accent, 0u8)
+    apply_color(mut theme, config.muted, 1u8)
+    apply_color(mut theme, config.added, 2u8)
+    apply_color(mut theme, config.removed, 3u8)
+    apply_color(mut theme, config.warning, 4u8)
+    apply_color(mut theme, config.error, 5u8)
+    if parse_color(config.accent) is .None {
+        if parse_color(config.selection_fg) is .Some(fg) {
+            theme.accent = with_fg(theme.accent, fg)
+        }
+    }
+    if parse_color(config.selection_bg) is .Some(bg) {
+        theme.cursor_bg = bg
+    }
+    if parse_color(config.warning) is .Some(c) {
+        theme.found = with_fg(theme.found, c)
+    }
+    if !config.graph_lanes.is_empty() {
+        let lanes: Vec<terminal.Color> = []
+        for raw in config.graph_lanes {
+            if parse_color(raw) is .Some(c) { lanes.push(c) }
+        }
+        if !lanes.is_empty() { theme.lanes = lanes }
+    }
+}
+
+/// `depth` and `dark` come from the terminal; `ascii` from the glyph policy.
+pub fn Theme.build(config: phig.config.ThemeConfig, depth: terminal.ColorDepth, dark: bool, ascii: bool) -> Theme {
+    let glyphs = if ascii { glyphs_ascii() } else { glyphs_unicode() }
+    let mono = depth is .Mono
+    let theme = if mono {
+        mono_theme(dark, ascii, glyphs)
+    } else if depth is .C16 {
+        c16_theme(dark, ascii, glyphs)
+    } else if depth is .C256 {
+        if dark { pal_dark(ascii, glyphs) } else { pal_light(ascii, glyphs) }
+    } else {
+        if dark { true_dark(ascii, glyphs) } else { true_light(ascii, glyphs) }
+    }
+    apply_config(mut theme, config)
+    theme
+}
+
 /// The style of a syntax token; `Plain` is `text`.
-pub fn Theme.tone(t: Theme, tone: syntax.Tone) -> terminal.Style { t.text }
+pub fn Theme.tone(t: Theme, tone: syntax.Tone) -> terminal.Style {
+    match tone {
+        .Plain | .Space | .Punctuation | .Operator | .Variable | .Parameter | .Property => t.text
+        .Comment => {
+            if t.mono {
+                t.muted
+            } else {
+                terminal.Style { attr: terminal.attr_with(t.muted.attr, terminal.ATTR_ITALIC), ..t.muted }
+            }
+        }
+        .Keyword => t.ref_remote
+        .StringLit | .Addition => t.added
+        .Number | .Constant => t.warning
+        .Type => t.accent
+        .Function => t.id
+        .Deletion => t.removed
+        .Info => t.accent
+    }
+}

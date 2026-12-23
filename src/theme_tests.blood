@@ -1,0 +1,388 @@
+/// Colour, contrast and glyph checks for the theme.
+namespace phig.theme
+
+priv fn t_lin(component: u8) -> f64 {
+    let x = component.to_f64() / 255.0
+    if x <= 0.04045 { x / 12.92 } else { std.f64.pow((x + 0.055) / 1.055, 2.4) }
+}
+
+priv fn t_lum_rgb(r: f64, g: f64, b: f64) -> f64 {
+    0.2126 * t_lin(r.to_u8()) + 0.7152 * t_lin(g.to_u8()) + 0.0722 * t_lin(b.to_u8())
+}
+
+priv fn t_lum(c: terminal.Color) -> f64 {
+    match c {
+        .Rgb { r, g, b } => {
+            0.2126 * t_lin(r) + 0.7152 * t_lin(g) + 0.0722 * t_lin(b)
+        }
+        .Palette { idx } => {
+            let i = idx.to_u64()
+            if i < 16 {
+                let table: [u32; 16] = [
+                    0x000000, 0x800000, 0x008000, 0x808000, 0x000080, 0x800080, 0x008080, 0xc0c0c0,
+                    0x808080, 0xff0000, 0x00ff00, 0xffff00, 0x0000ff, 0xff00ff, 0x00ffff, 0xffffff
+                ]
+                let v = table[i]
+                let (r, g, b) = t_u32_rgb(v)
+                t_lum_rgb(r, g, b)
+            } else if i < 232 {
+                let v = i - 16
+                let comps: [u8; 6] = [0, 95, 135, 175, 215, 255]
+                let r = comps[v / 36]
+                let g = comps[(v / 6) % 6]
+                let b = comps[v % 6]
+                t_lum_rgb(r.to_f64(), g.to_f64(), b.to_f64())
+            } else {
+                let v = (8 + (i - 232) * 10).to_f64()
+                t_lum_rgb(v, v, v)
+            }
+        }
+        .Ansi { idx } => {
+            let table: [u32; 16] = [
+                0x000000, 0x800000, 0x008000, 0x808000, 0x000080, 0x800080, 0x008080, 0xc0c0c0,
+                0x808080, 0xff0000, 0x00ff00, 0xffff00, 0x0000ff, 0xff00ff, 0x00ffff, 0xffffff
+            ]
+            let ii = std.num.min(idx.to_u64(), 15)
+            let (r, g, b) = t_u32_rgb(table[ii])
+            t_lum_rgb(r, g, b)
+        }
+        .Default => 0.0
+    }
+}
+
+priv fn t_u32_rgb(v: u32) -> (f64, f64, f64) {
+    (((v >> 16) & 255).to_f64(), ((v >> 8) & 255).to_f64(), (v & 255).to_f64())
+}
+
+priv fn t_hex(v: u32) -> terminal.Color {
+    terminal.rgb(((v >> 16) & 255).to_u8(), ((v >> 8) & 255).to_u8(), (v & 255).to_u8())
+}
+
+priv fn t_contrast(a: terminal.Color, b: terminal.Color) -> f64 {
+    let la = t_lum(a)
+    let lb = t_lum(b)
+    (std.num.max(la, lb) + 0.05) / (std.num.min(la, lb) + 0.05)
+}
+
+priv fn t_role_styles(t: Theme) -> [terminal.Style; 14] {
+    [
+        t.text, t.strong, t.accent, t.added, t.removed, t.warning, t.error,
+        t.found, t.hunk, t.id, t.ref_head, t.ref_local, t.ref_remote, t.ref_tag
+    ]
+}
+
+priv fn t_tone_styles(t: Theme) -> [terminal.Style; 10] {
+    [
+        t.tone(.Comment), t.tone(.Keyword), t.tone(.StringLit), t.tone(.Number),
+        t.tone(.Constant), t.tone(.Type), t.tone(.Function), t.tone(.Addition),
+        t.tone(.Deletion), t.tone(.Info)
+    ]
+}
+
+priv fn check_contrast(t: Theme, dark_bg: u32) {
+    let b1 = t_hex(dark_bg)
+    let b2 = t_hex(if dark_bg == 0x1a1b26 { 0x000000 } else { 0xf5f5f5 })
+    for role in t_role_styles(t) {
+        assert t_contrast(role.fg, b1) >= 4.5
+        assert t_contrast(role.fg, b2) >= 4.5
+    }
+    assert t_contrast(t.muted.fg, b1) >= 3.0
+    assert t_contrast(t.muted.fg, b2) >= 3.0
+    assert t_contrast(t.faint.fg, b1) >= 3.0
+    assert t_contrast(t.faint.fg, b2) >= 3.0
+}
+
+priv fn check_diff_backgrounds(t: Theme, base_hex: u32) {
+    let base = t_hex(base_hex)
+    let added_line = t_contrast(t.added_bg, base)
+    let removed_line = t_contrast(t.removed_bg, base)
+    let added_word = t_contrast(t.added_word_bg, base)
+    let removed_word = t_contrast(t.removed_word_bg, base)
+    assert added_line <= 1.35 && removed_line <= 1.35
+    assert added_word >= 1.25 && removed_word >= 1.25
+    assert added_word >= added_line + 0.1
+    assert removed_word >= removed_line + 0.1
+    for tone in t_tone_styles(t) {
+        assert tone.fg is .Default || t_contrast(tone.fg, t.added_bg) >= 4.5
+        assert tone.fg is .Default || t_contrast(tone.fg, t.removed_bg) >= 4.5
+        assert tone.fg is .Default || t_contrast(tone.fg, t.added_word_bg) >= 3.0
+        assert tone.fg is .Default || t_contrast(tone.fg, t.removed_word_bg) >= 3.0
+    }
+}
+
+
+priv fn check_surfaces(t: Theme) {
+    for surface in [t.cursor_bg, t.idle_bg, t.banner_bg, t.overlay_bg] {
+        for role in t_role_styles(t) {
+            assert t_contrast(role.fg, surface) >= 4.5
+        }
+        assert t_contrast(t.muted.fg, surface) >= 3.0
+        assert t_contrast(t.faint.fg, surface) >= 3.0
+    }
+}
+
+priv fn check_truecolor_kinds(t: Theme) {
+    for role in t_role_styles(t) {
+        assert role.fg is .Rgb { .. }
+    }
+    for c in [t.cursor_bg, t.idle_bg, t.banner_bg, t.added_bg, t.removed_bg, t.added_word_bg, t.removed_word_bg, t.overlay_bg] {
+        assert c is .Rgb { .. }
+    }
+    for c in t.lanes { assert c is .Rgb { .. } }
+}
+
+priv fn check_palette_kinds(t: Theme) {
+    for role in t_role_styles(t) {
+        assert role.fg is .Palette { .. }
+    }
+    for c in [t.cursor_bg, t.idle_bg, t.banner_bg, t.added_bg, t.removed_bg, t.added_word_bg, t.removed_word_bg, t.overlay_bg] {
+        assert c is .Palette { .. }
+    }
+    for c in t.lanes { assert c is .Palette { .. } }
+}
+
+priv fn all_glyph_widths_one(gp: Glyphs) -> bool {
+    let scalar_list: [u32; 15] = [
+        gp.cursor, gp.vline, gp.hline, gp.ellipsis, gp.folded, gp.unfolded,
+        gp.commit, gp.merge, gp.root, gp.more_lanes, gp.bar, gp.tree_branch,
+        gp.tree_last, gp.bullet, gp.arrow
+    ]
+    for s in scalar_list {
+        if std.text.str_width(std.text.from_scalar(s)) != 1 { return false }
+    }
+    if std.text.str_width(std.text.from_scalar(gp.minus)) != 1 { return false }
+    for e in gp.edges {
+        if std.text.str_width(std.text.from_scalar(e)) != 1 { return false }
+    }
+    true
+}
+
+test "unicode glyphs cover every edge and shape" {
+    let t = Theme.build(phig.config.ThemeConfig {}, .Truecolor, true, false)
+    assert !t.ascii
+    assert t.glyphs.cursor == 0x258c && t.glyphs.vline == 0x2502 && t.glyphs.hline == 0x2500
+    assert t.glyphs.ellipsis == 0x2026 && t.glyphs.folded == 0x25b8 && t.glyphs.unfolded == 0x25be
+    assert t.glyphs.commit == 0x25cf && t.glyphs.merge == 0x25c6
+    assert t.glyphs.root == 0x25c9 || t.glyphs.root == 0x25cb
+    assert t.glyphs.bar == 0x25a0 || t.glyphs.bar == 0x25aa
+    assert t.glyphs.tree_branch == 0x251c && t.glyphs.tree_last == 0x2514
+    assert t.glyphs.bullet == 0x2022 && t.glyphs.arrow == 0x2192 && t.glyphs.minus == 0x2212
+    let expected: [u32; 16] = [
+        32, 0x2502, 0x2502, 0x2502, 0x2500, 0x256f, 0x256e, 0x2524,
+        0x2500, 0x2570, 0x256d, 0x251c, 0x2500, 0x2534, 0x252c, 0x253c
+    ]
+    for i in 0..16 { assert t.glyphs.edges[i] == expected[i] }
+    assert all_glyph_widths_one(t.glyphs)
+}
+
+test "ascii glyphs stay one column everywhere" {
+    let t = Theme.build(phig.config.ThemeConfig {}, .Truecolor, true, true)
+    assert t.ascii
+    assert t.glyphs.cursor == '>' && t.glyphs.vline == '|' && t.glyphs.hline == '-'
+    assert t.glyphs.ellipsis == '~' && t.glyphs.folded == '>' && t.glyphs.unfolded == 'v'
+    assert t.glyphs.commit == '*' && t.glyphs.merge == 'M' && t.glyphs.root == 'o'
+    assert t.glyphs.more_lanes == '~' && t.glyphs.bar == '#'
+    assert t.glyphs.tree_branch == '|' && t.glyphs.tree_last == '`'
+    assert t.glyphs.bullet == '*' && t.glyphs.arrow == '>' && t.glyphs.minus == '-'
+    assert t.glyphs.edges[6] == '\\' && t.glyphs.edges[5] == '/'
+    assert t.glyphs.edges[9] == '\\' && t.glyphs.edges[10] == '/'
+    assert all_glyph_widths_one(t.glyphs)
+}
+
+test "colour names and hex parse strictly" {
+    assert parse_color("reset") == .Some(terminal.Color.Default)
+    assert parse_color("black") == .Some(terminal.ansi(0))
+    assert parse_color("red") == .Some(terminal.ansi(1))
+    assert parse_color("green") == .Some(terminal.ansi(2))
+    assert parse_color("yellow") == .Some(terminal.ansi(3))
+    assert parse_color("blue") == .Some(terminal.ansi(4))
+    assert parse_color("magenta") == .Some(terminal.ansi(5))
+    assert parse_color("cyan") == .Some(terminal.ansi(6))
+    assert parse_color("gray") == .Some(terminal.ansi(7))
+    assert parse_color("grey") == .Some(terminal.ansi(7))
+    assert parse_color("dark-gray") == .Some(terminal.ansi(8))
+    assert parse_color("light-red") == .Some(terminal.ansi(9))
+    assert parse_color("light-green") == .Some(terminal.ansi(10))
+    assert parse_color("light-yellow") == .Some(terminal.ansi(11))
+    assert parse_color("light-blue") == .Some(terminal.ansi(12))
+    assert parse_color("light-magenta") == .Some(terminal.ansi(13))
+    assert parse_color("light-cyan") == .Some(terminal.ansi(14))
+    assert parse_color("white") == .Some(terminal.ansi(15))
+    assert parse_color("RED") == .Some(terminal.ansi(1))
+    assert parse_color("#0a1B2c") == .Some(terminal.rgb(0x0a, 0x1b, 0x2c))
+    assert parse_color("") is .None
+    assert parse_color("#12345") is .None
+    assert parse_color("#1234567") is .None
+    assert parse_color("#gggggg") is .None
+    assert parse_color("no-such-color") is .None
+}
+
+test "truecolor dark palette is readable and restrained" {
+    let t = Theme.build(phig.config.ThemeConfig {}, .Truecolor, true, false)
+    assert t.dark && !t.mono && !t.ascii
+    check_truecolor_kinds(t)
+    check_contrast(t, 0x1a1b26)
+    check_diff_backgrounds(t, 0x1a1b26)
+    check_surfaces(t)
+    assert t.lanes.len() == 8
+    let seen: Vec<terminal.Color> = []
+    for lane in t.lanes {
+        if !seen.contains(lane) { seen.push(lane) }
+    }
+    assert seen.len() == 8
+}
+
+test "truecolor light palette is readable and restrained" {
+    let t = Theme.build(phig.config.ThemeConfig {}, .Truecolor, false, false)
+    assert !t.dark && !t.mono && !t.ascii
+    check_truecolor_kinds(t)
+    check_contrast(t, 0xffffff)
+    check_diff_backgrounds(t, 0xffffff)
+    check_surfaces(t)
+    assert t.lanes.len() == 8
+    let seen: Vec<terminal.Color> = []
+    for lane in t.lanes {
+        if !seen.contains(lane) { seen.push(lane) }
+    }
+    assert seen.len() == 8
+}
+
+test "256 colour dark palette uses indexed colours and passes contrast" {
+    let t = Theme.build(phig.config.ThemeConfig {}, .C256, true, false)
+    assert t.dark && !t.mono
+    check_palette_kinds(t)
+    check_contrast(t, 0x1a1b26)
+    check_diff_backgrounds(t, 0x1a1b26)
+    check_surfaces(t)
+    assert t.lanes.len() == 8
+}
+
+test "256 colour light palette uses indexed colours and passes contrast" {
+    let t = Theme.build(phig.config.ThemeConfig {}, .C256, false, false)
+    assert !t.dark && !t.mono
+    check_palette_kinds(t)
+    check_contrast(t, 0xffffff)
+    check_diff_backgrounds(t, 0xffffff)
+    check_surfaces(t)
+    assert t.lanes.len() == 8
+}
+
+test "16 colour themes keep ANSI foregrounds and default backgrounds" {
+    for dark in [true, false] {
+        let t = Theme.build(phig.config.ThemeConfig {}, .C16, dark, false)
+        assert t.dark == dark && !t.mono
+        assert t.text.fg is .Default
+        assert t.strong.fg is .Default
+        assert terminal.attr_has(t.strong.attr, terminal.ATTR_BOLD)
+        for role in t_role_styles(t) {
+            assert role.fg is .Default || role.fg is .Ansi { .. }
+            assert role.bg is .Default
+            assert role.fg is .Default || !(role.fg is .Rgb { .. })
+            assert role.fg is .Default || !(role.fg is .Palette { .. })
+        }
+        for c in [t.cursor_bg, t.idle_bg, t.banner_bg, t.added_bg, t.removed_bg, t.added_word_bg, t.removed_word_bg, t.overlay_bg] {
+            assert c is .Default
+        }
+        assert t.lanes.len() == 8
+        let seen: Vec<terminal.Color> = []
+        for lane in t.lanes {
+            assert lane is .Ansi { .. }
+            if !seen.contains(lane) { seen.push(lane) }
+        }
+        assert seen.len() == 8
+    }
+}
+
+test "monochrome themes keep every distinction in attributes" {
+    let t = Theme.build(phig.config.ThemeConfig { accent: "#ff0000", graph_lanes: ["red"] }, .Mono, true, false)
+    assert t.mono && t.dark
+    for role in t_role_styles(t) {
+        assert role.fg is .Default
+        assert role.bg is .Default
+    }
+    assert t.text.attr == terminal.ATTR_NONE
+    assert terminal.attr_has(t.strong.attr, terminal.ATTR_BOLD)
+    assert terminal.attr_has(t.muted.attr, terminal.ATTR_DIM)
+    assert terminal.attr_has(t.accent.attr, terminal.ATTR_UNDERLINE)
+    assert terminal.attr_has(t.found.attr, terminal.ATTR_REVERSE)
+    assert t.added.attr != t.removed.attr
+    assert terminal.attr_has(t.error.attr, terminal.ATTR_REVERSE)
+    assert terminal.attr_has(t.ref_remote.attr, terminal.ATTR_UNDERLINE)
+    for c in [t.cursor_bg, t.idle_bg, t.banner_bg, t.added_bg, t.removed_bg, t.added_word_bg, t.removed_word_bg, t.overlay_bg] {
+        assert c is .Default
+    }
+    assert t.lanes.len() == 8
+    for lane in t.lanes { assert lane is .Default }
+    for tone in t_tone_styles(t) {
+        assert tone.fg is .Default
+        assert tone.bg is .Default
+    }
+    assert t.tone(.Comment) != t.tone(.Plain)
+    assert t.tone(.Keyword) != t.tone(.Plain)
+    assert t.tone(.StringLit) != t.tone(.Plain)
+    assert t.tone(.Number) != t.tone(.Plain)
+    assert t.tone(.Type) != t.tone(.Plain)
+    assert t.tone(.Function) != t.tone(.Plain)
+    let t2 = Theme.build(phig.config.ThemeConfig {}, .Mono, false, true)
+    assert !t2.dark && t2.mono && t2.ascii
+}
+
+test "configuration overrides colours and graph lanes" {
+    let cfg = phig.config.ThemeConfig {
+        accent: "#123456",
+        muted: "blue",
+        added: "#00ff00",
+        removed: "red",
+        warning: "#abcdef",
+        error: "light-red",
+        selection_fg: "yellow",
+        selection_bg: "#102030",
+        graph_lanes: ["red", "#112233"]
+    }
+    let t = Theme.build(cfg, .Truecolor, true, false)
+    assert t.accent.fg == terminal.rgb(0x12, 0x34, 0x56)
+    assert t.muted.fg == terminal.ansi(4)
+    assert t.added.fg == terminal.rgb(0x00, 0xff, 0x00)
+    assert t.removed.fg == terminal.ansi(1)
+    assert t.warning.fg == terminal.rgb(0xab, 0xcd, 0xef)
+    assert t.error.fg == terminal.ansi(9)
+    assert t.cursor_bg == terminal.rgb(0x10, 0x20, 0x30)
+    assert t.lanes.len() == 2
+    assert t.lanes[0] == terminal.ansi(1)
+    assert t.lanes[1] == terminal.rgb(0x11, 0x22, 0x33)
+    let fallback = Theme.build(phig.config.ThemeConfig { selection_fg: "yellow" }, .Truecolor, true, false)
+    assert fallback.accent.fg == terminal.ansi(3)
+    let bad = Theme.build(phig.config.ThemeConfig { accent: "nope", graph_lanes: ["bogus"] }, .Truecolor, true, false)
+    let plain = Theme.build(phig.config.ThemeConfig {}, .Truecolor, true, false)
+    assert bad.accent.fg == plain.accent.fg
+    assert bad.lanes.len() == 8
+}
+
+test "syntax tones map to the calm palette" {
+    let t = Theme.build(phig.config.ThemeConfig {}, .Truecolor, true, false)
+    assert t.tone(.Plain) == t.text
+    assert t.tone(.Space) == t.text
+    assert t.tone(.Punctuation) == t.text
+    assert t.tone(.Operator) == t.text
+    assert t.tone(.Variable) == t.text
+    assert t.tone(.Parameter) == t.text
+    assert t.tone(.Property) == t.text
+    assert t.tone(.Comment).fg == t.muted.fg
+    assert terminal.attr_has(t.tone(.Comment).attr, terminal.ATTR_ITALIC)
+    assert t.tone(.Keyword).fg == t.ref_remote.fg
+    assert t.tone(.StringLit).fg == t.added.fg
+    assert t.tone(.Addition).fg == t.added.fg
+    assert t.tone(.Number).fg == t.warning.fg
+    assert t.tone(.Constant).fg == t.warning.fg
+    assert t.tone(.Type).fg == t.accent.fg
+    assert t.tone(.Function).fg == t.id.fg
+    assert t.tone(.Deletion).fg == t.removed.fg
+    assert t.tone(.Info).fg == t.accent.fg
+    let light = Theme.build(phig.config.ThemeConfig {}, .Truecolor, false, false)
+    assert light.tone(.Comment).fg == light.muted.fg
+    assert light.tone(.Keyword).fg == light.ref_remote.fg
+    assert light.tone(.StringLit).fg == light.added.fg
+    assert light.tone(.Number).fg == light.warning.fg
+    assert light.tone(.Type).fg == light.accent.fg
+    assert light.tone(.Function).fg == light.id.fg
+}

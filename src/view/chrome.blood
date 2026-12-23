@@ -1,14 +1,633 @@
 /// Header, footer and the divider.
 namespace phig.view.chrome
 
-/// The top row: tabs on the left, where we are on the right.
-pub fn header(mut g: terminal.Grid, a: phig.app.App, s: phig.view.paint.Scene, r: phig.layout.Rect) {}
+@derive(Copy)
+priv enum FieldKind { Repo, Branch, Sync, Label, Paths, Spinner }
 
-/// The bottom row: notice, search or key hints on the left, position on the right.
-pub fn footer(mut g: terminal.Grid, a: phig.app.App, s: phig.view.paint.Scene, r: phig.layout.Rect) {}
+priv struct HeaderField {
+    kind: FieldKind
+    text: str
+    priority: u8
+}
+
+@derive(Copy)
+priv struct TabSlot {
+    tab: phig.app.Tab
+    x: u64
+    w: u64
+    full: bool
+}
+
+priv fn emphasized(s: terminal.Style, a: terminal.Attr) -> terminal.Style {
+    terminal.Style { attr: terminal.attr_with(s.attr, a), ..s }
+}
+
+priv fn tab_at_index(i: u64) -> phig.app.Tab {
+    match i {
+        0u64 => .History
+        1u64 => .Refs
+        2u64 => .Changes
+        3u64 => .Files
+        _ => .Stashes
+    }
+}
+
+priv fn tab_index(tab: phig.app.Tab) -> u64 {
+    match tab {
+        .History => 0u64
+        .Refs => 1u64
+        .Changes => 2u64
+        .Files => 3u64
+        .Stashes => 4u64
+    }
+}
+
+priv fn tab_digit(tab: phig.app.Tab) -> str {
+    match tab {
+        .History => "1"
+        .Refs => "2"
+        .Changes => "3"
+        .Files => "4"
+        .Stashes => "5"
+    }
+}
+
+priv fn tab_label(a: phig.app.App, tab: phig.app.Tab) -> str {
+    match tab {
+        .History => "1 History"
+        .Refs => "2 Branches"
+        .Changes => {
+            let n = a.work()
+            if n > 0 { "3 Changes ${n}" } else { "3 Changes" }
+        }
+        .Files => "4 Files"
+        .Stashes => "5 Stashes"
+    }
+}
+
+priv fn tab_text(a: phig.app.App, slot: TabSlot) -> str {
+    if slot.full { tab_label(a, slot.tab) } else { tab_digit(slot.tab) }
+}
+
+priv fn last_component(path: str) -> str {
+    let end: u64 = path.len()
+    while end > 1 && path.byte(end - 1) == '/' { end -= 1 }
+    if end == 0 { return "" }
+    let start: u64 = 0
+    for i in 0..end {
+        if path.byte(i) == '/' { start = i + 1 }
+    }
+    if start >= end { return "/" }
+    let part: view str = path[start..end]
+    part.to_owned()
+}
+
+priv fn detached_text(a: phig.app.App) -> str {
+    match a.repo.head {
+        .Some(oid) => "detached ${oid.short(7)}"
+        .None => "detached"
+    }
+}
+
+priv fn branch_text(a: phig.app.App) -> str {
+    match a.repo.branch {
+        .Some(name) => {
+            if name.len() > 0 { name.clone() } else { detached_text(a) }
+        }
+        .None => detached_text(a)
+    }
+}
+
+priv fn sync_text(a: phig.app.App, ascii: bool) -> str {
+    if a.changes.status is .Some(status) {
+        let ahead = status.ahead
+        let behind = status.behind
+        if ahead == 0 && behind == 0 { return "" }
+        let out: str = ""
+        if ahead > 0 {
+            let mark = if ascii { "+" } else { "↑" }
+            out = "${out}${mark}${ahead}"
+        }
+        if behind > 0 {
+            if !out.is_empty() { out = "${out} " }
+            let mark = if ascii { "-" } else { "↓" }
+            out = "${out}${mark}${behind}"
+        }
+        return out
+    }
+    ""
+}
+
+priv fn paths_text(a: phig.app.App) -> str {
+    let out: str = ""
+    for path in a.paths {
+        if !out.is_empty() { out.push(",") }
+        out.push(path.display)
+    }
+    out
+}
+
+priv fn is_loading(a: phig.app.App) -> bool {
+    if !a.jobs.is_empty() { return true }
+    if a.history.feed.loading || a.refs.feed.loading || a.changes.feed.loading
+        || a.files.feed.loading || a.stashes.feed.loading { return true }
+    for i in 0..a.docs.len() {
+        if a.docs[i].loading { return true }
+    }
+    false
+}
+
+priv fn header_fields(a: phig.app.App, ascii: bool) -> Vec<HeaderField> {
+    let out: Vec<HeaderField> = []
+    let repo = last_component(a.repo.root.display)
+    if !repo.is_empty() {
+        out.push(HeaderField { kind: .Repo, text: repo, priority: 6 })
+    }
+    out.push(HeaderField { kind: .Branch, text: branch_text(a), priority: 5 })
+    let sync = sync_text(a, ascii)
+    if !sync.is_empty() {
+        out.push(HeaderField { kind: .Sync, text: sync, priority: 3 })
+    }
+    if !a.history.label.is_empty() {
+        out.push(HeaderField { kind: .Label, text: a.history.label.clone(), priority: 2 })
+    }
+    let paths = paths_text(a)
+    if !paths.is_empty() {
+        out.push(HeaderField { kind: .Paths, text: paths, priority: 1 })
+    }
+    if is_loading(a) {
+        out.push(HeaderField { kind: .Spinner, text: if ascii { "~" } else { "…" }, priority: 4 })
+    }
+    out
+}
+
+priv fn fields_width(fields: [HeaderField]) -> u64 {
+    let total: u64 = 0
+    let count: u64 = 0
+    for field in fields {
+        if count > 0 { total += 2 }
+        total += phig.view.paint.width(field.text)
+        count += 1
+    }
+    total
+}
+
+priv fn fields_width_above(fields: [HeaderField], cut: u8) -> u64 {
+    let total: u64 = 0
+    let count: u64 = 0
+    for field in fields {
+        if field.priority <= cut { continue }
+        if count > 0 { total += 2 }
+        total += phig.view.paint.width(field.text)
+        count += 1
+    }
+    total
+}
+
+priv fn fields_count_above(fields: [HeaderField], cut: u8) -> u64 {
+    let count: u64 = 0
+    for field in fields {
+        if field.priority > cut { count += 1 }
+    }
+    count
+}
+
+priv fn choose_cut(fields: [HeaderField], avail: u64) -> u8 {
+    if fields.len() == 0 || fields_width(fields) <= avail { return 0 }
+    let cut: u8 = 0
+    while cut < 7 && fields_count_above(fields, cut) > 1 {
+        cut += 1
+        if fields_width_above(fields, cut) <= avail { break }
+    }
+    cut
+}
+
+priv fn tabs_width(a: phig.app.App, levels: [u8; 5]) -> u64 {
+    let total: u64 = 0
+    let count: u64 = 0
+    for i in 0..5 {
+        if levels[i] == 0 { continue }
+        if count > 0 { total += 2 }
+        let tab = tab_at_index(i)
+        let text = if levels[i] == 2 { tab_label(a, tab) } else { tab_digit(tab) }
+        total += phig.view.paint.width(text)
+        count += 1
+    }
+    total
+}
+
+priv fn header_fits(a: phig.app.App, levels: [u8; 5], right_w: u64, width: u64) -> bool {
+    let left_w = tabs_width(a, levels)
+    if right_w == 0 { left_w <= width }
+    else if left_w == 0 { right_w <= width }
+    else { left_w + 2 + right_w <= width }
+}
+
+priv fn layout_tabs(a: phig.app.App, width: u64) -> Vec<TabSlot> {
+    let slots: Vec<TabSlot> = []
+    if width == 0 || a.select is .Some(_) { return slots }
+    let active_idx = tab_index(a.tab)
+    let levels: [u8; 5] = [2, 2, 2, 2, 2]
+    let right_w = fields_width(header_fields(a, false).view_of())
+    for offset in 0..5 {
+        if header_fits(a, levels, right_w, width) { break }
+        let idx = 4 - offset
+        if idx == active_idx { continue }
+        if levels[idx] == 2 { levels[idx] = 1 }
+    }
+    for offset in 0..5 {
+        if header_fits(a, levels, right_w, width) { break }
+        let idx = 4 - offset
+        if idx == active_idx { continue }
+        if levels[idx] == 1 { levels[idx] = 0 }
+    }
+    if levels[active_idx] == 2 && phig.view.paint.width(tab_label(a, a.tab)) > width {
+        levels[active_idx] = 1
+    }
+    let x: u64 = 0
+    let shown: u64 = 0
+    for i in 0..5 {
+        if levels[i] == 0 { continue }
+        let tab = tab_at_index(i)
+        let full = levels[i] == 2
+        let text = if full { tab_label(a, tab) } else { tab_digit(tab) }
+        let w = phig.view.paint.width(text)
+        if shown > 0 { x += 2 }
+        slots.push(TabSlot { tab, x, w, full })
+        x += w
+        shown += 1
+    }
+    slots
+}
+
+priv fn select_text(a: phig.app.App) -> str {
+    match a.select {
+        .Some(.Commit) => "Select a commit"
+        .Some(.Ref) => "Select a ref"
+        .Some(.File) => "Select a file"
+        .Some(.Hunk) => "Select a hunk"
+        .Some(.Line) => "Select a line"
+        .Some(.Compare) => "Select a comparison base"
+        .None => ""
+    }
+}
+
+priv fn field_style(s: phig.view.paint.Scene, kind: FieldKind) -> terminal.Style {
+    match kind {
+        .Repo => s.theme.strong
+        .Branch => s.theme.muted
+        .Sync => s.theme.muted
+        .Label => s.theme.accent
+        .Paths => s.theme.muted
+        .Spinner => s.theme.accent
+    }
+}
+
+priv fn spinner_glyph(s: phig.view.paint.Scene) -> str {
+    let step = s.now / 2
+    if s.theme.ascii {
+        let frames: [u32; 4] = ['|', '/', '-', '\\']
+        let m = step % 4
+        let idx: u64 = if m < 0 { (m + 4).to_u64() } else { m.to_u64() }
+        return std.text.from_scalar(frames[idx])
+    }
+    let frames: [u32; 10] = [0x280b, 0x2819, 0x2839, 0x2838, 0x283c, 0x2834, 0x2826, 0x2827, 0x2807, 0x280f]
+    let m = step % 10
+    let idx: u64 = if m < 0 { (m + 10).to_u64() } else { m.to_u64() }
+    std.text.from_scalar(frames[idx])
+}
+
+priv fn field_text(s: phig.view.paint.Scene, field: HeaderField) -> str {
+    if field.kind is .Spinner { spinner_glyph(s) } else { field.text.clone() }
+}
+
+priv fn draw_header_left(mut g: terminal.Grid, a: phig.app.App, s: phig.view.paint.Scene, r: phig.layout.Rect) -> u64 {
+    if a.select is .Some(_) {
+        let prompt = select_text(a)
+        let pw = phig.view.paint.width(prompt)
+        if pw > r.w {
+            let _ = phig.view.paint.put(mut g, s.theme, r.x, r.y, r.w, prompt, emphasized(s.theme.accent, terminal.ATTR_BOLD))
+        } else {
+            let _ = terminal.put_str_clipped(mut g, r.x, r.y, pw, prompt, emphasized(s.theme.accent, terminal.ATTR_BOLD))
+        }
+        return std.num.min(pw, r.w)
+    }
+    let active_style = emphasized(emphasized(s.theme.accent, terminal.ATTR_BOLD), terminal.ATTR_UNDERLINE)
+    let slots = layout_tabs(a, r.w)
+    for slot in slots {
+        let text = tab_text(a, slot)
+        let style = if slot.tab == a.tab { active_style } else { s.theme.muted }
+        let x = r.x + slot.x
+        if x < r.x + r.w {
+            let max = std.num.min(slot.w, r.x + r.w - x)
+            let _ = terminal.put_str_clipped(mut g, x, r.y, max, text, style)
+        }
+    }
+    if slots.len() == 0 { 0 } else { let last = slots[slots.len() - 1]; last.x + last.w }
+}
+
+priv fn draw_header_right(mut g: terminal.Grid, a: phig.app.App, s: phig.view.paint.Scene, r: phig.layout.Rect, left_w: u64) {
+    let avail: u64 = if left_w == 0 {
+        r.w
+    } else if r.w > left_w + 2 {
+        r.w - left_w - 2
+    } else {
+        0
+    }
+    if avail == 0 { return }
+    let fields = header_fields(a, s.theme.ascii)
+    let cut = choose_cut(fields.view_of(), avail)
+    let right_w = fields_width_above(fields.view_of(), cut)
+    if right_w == 0 { return }
+    let shown_w = std.num.min(right_w, avail)
+    let x = r.x + r.w - shown_w
+    let count = fields_count_above(fields.view_of(), cut)
+    let single = count == 1 && right_w > avail
+    let first = true
+    for field in fields {
+        if field.priority <= cut { continue }
+        let text = field_text(s, field)
+        let style = field_style(s, field.kind)
+        let w = phig.view.paint.width(text)
+        if single {
+            let _ = phig.view.paint.put(mut g, s.theme, x, r.y, avail, text, style)
+            break
+        }
+        if !first { x += 2 }
+        let _ = terminal.put_str_clipped(mut g, x, r.y, w, text, style)
+        x += w
+        first = false
+    }
+}
+
+/// The top row: tabs on the left, where we are on the right.
+pub fn header(mut g: terminal.Grid, a: phig.app.App, s: phig.view.paint.Scene, r: phig.layout.Rect) {
+    if r.w == 0 || r.h == 0 { return }
+    let left_w = draw_header_left(mut g, a, s, r)
+    draw_header_right(mut g, a, s, r, left_w)
+}
 
 /// The tab at header column `x`, for clicks.
-pub fn tab_at(a: phig.app.App, x: u64) -> Option<phig.app.Tab> { .None }
+pub fn tab_at(a: phig.app.App, x: u64) -> Option<phig.app.Tab> {
+    if a.select is .Some(_) { return .None }
+    let slots = layout_tabs(a, a.cols)
+    for slot in slots {
+        if x >= slot.x && x < slot.x + slot.w { return .Some(slot.tab) }
+    }
+    .None
+}
+
+priv fn list_position(a: phig.app.App) -> str {
+    let count: u64 = match a.tab {
+        .History => a.history_rows()
+        .Refs => a.refs.refs.len()
+        .Changes => match a.changes.status {
+            .Some(status) => status.entries.len()
+            .None => 0u64
+        }
+        .Files => a.files.entries.len()
+        .Stashes => a.stashes.stashes.len()
+    }
+    let at: u64 = match a.tab {
+        .History => a.history.cursor.at
+        .Refs => a.refs.cursor.at
+        .Changes => a.changes.cursor.at
+        .Files => a.files.cursor.at
+        .Stashes => a.stashes.cursor.at
+    }
+    let cur: u64 = if count == 0 { 0 } else { std.num.min(at, count - 1) + 1 }
+    let out = "${cur}/${count}"
+    if a.tab is .History && a.history.more && !a.history.commits.is_empty() { out.push("+") }
+    out
+}
+
+priv fn doc_position(d: phig.doc.Doc) -> str {
+    let total = d.diff.files.len()
+    let n: u64 = if total == 0 { 1 } else { total }
+    let file_no: u64 = 1
+    let rows_n = d.rows.len()
+    if rows_n > 0 {
+        let at = std.num.min(d.cursor, rows_n - 1)
+        let i = at + 1
+        while i > 0 {
+            i -= 1
+            if d.rows[i].kind is .File {
+                file_no = d.rows[i].a.to_u64() + 1
+                break
+            }
+        }
+    }
+    let pct: u64 = if rows_n == 0 {
+        0
+    } else {
+        let pos = std.num.min(d.cursor, rows_n - 1) + 1
+        std.num.min(pos * 100 / rows_n, 100)
+    }
+    let f = std.num.min(file_no, n)
+    "file ${f}/${n}  ${pct}%"
+}
+
+priv fn position_text(a: phig.app.App) -> str {
+    if a.focus is .Doc {
+        if a.doc() is .Some(doc) { return doc_position(doc) }
+    }
+    list_position(a)
+}
+
+priv fn hint_pairs(a: phig.app.App) -> Vec<(str, str)> {
+    let pairs: Vec<(str, str)> = []
+    let raw = a.hints()
+    for entry in raw {
+        let action = entry.0
+        if action is .Help { continue }
+        let key = a.bindings.label(action)
+        let word = entry.1
+        if key.is_empty() || word.is_empty() { continue }
+        pairs.push((key, word.clone()))
+    }
+    pairs
+}
+
+priv fn help_key_text(a: phig.app.App) -> str {
+    let key = a.bindings.label(.Help)
+    if key.is_empty() { "?" } else { key }
+}
+
+/// Draws hint pairs and the always-present help hint within `max` columns, dropping whole
+/// trailing hint pairs that do not fit; returns the columns used.
+priv fn draw_hint_line(mut g: terminal.Grid, t: phig.theme.Theme, x: u64, y: u64, max: u64, hints: [(str, str)], help_key: str) -> u64 {
+    if max == 0 { return 0 }
+    let help_key_w = phig.view.paint.width(help_key)
+    let help_w = help_key_w + 1 + 4
+    if help_w > max {
+        let _ = phig.view.paint.put(mut g, t, x, y, max, "${help_key} help", t.strong)
+        return max
+    }
+    let chosen: Vec<(str, str)> = []
+    let used = help_w
+    for pair in hints {
+        let kw = phig.view.paint.width(pair.0)
+        let ww = phig.view.paint.width(pair.1)
+        let pair_w = if kw == 0 { ww } else { kw + 1 + ww }
+        if used + pair_w + 2 > max { break }
+        used += pair_w + 2
+        chosen.push((pair.0.clone(), pair.1.clone()))
+    }
+    let col: u64 = x
+    for i in 0..chosen.len() {
+        let pair = chosen[i]
+        let key = pair.0
+        let word = pair.1
+        let kw = phig.view.paint.width(key)
+        if kw > 0 {
+            let _ = terminal.put_str_clipped(mut g, col, y, kw, key, t.strong)
+            col += kw
+            col += 1
+        }
+        let _ = terminal.put_str_clipped(mut g, col, y, phig.view.paint.width(word), word, t.muted)
+        col += phig.view.paint.width(word)
+        col += 2
+    }
+    let _ = terminal.put_str_clipped(mut g, col, y, help_key_w, help_key, t.strong)
+    col += help_key_w + 1
+    let _ = terminal.put_str_clipped(mut g, col, y, 4, "help", t.muted)
+    x + used
+}
+
+priv fn draw_search(mut g: terminal.Grid, a: phig.app.App, s: phig.view.paint.Scene, r: phig.layout.Rect, left_w: u64, draft: str) {
+    if left_w == 0 { return }
+    let slash_style = emphasized(s.theme.accent, terminal.ATTR_BOLD)
+    let _ = terminal.put_str_clipped(mut g, r.x, r.y, 1, "/", slash_style)
+    let draft_x = r.x + 1
+    let draft_room = left_w - 1
+    let draft_w = phig.view.paint.width(draft)
+    if draft_room > 0 {
+        let _ = phig.view.paint.put(mut g, s.theme, draft_x, r.y, draft_room, draft, s.theme.text)
+    }
+    if a.search.missed {
+        let after = 1 + draft_w
+        if after + 2 < left_w {
+            let room = left_w - after - 2
+            let _ = phig.view.paint.put(mut g, s.theme, r.x + after + 2, r.y, room, "no match", s.theme.warning)
+        }
+    }
+    let end_col = std.num.min(r.x + 1 + draft_w, r.x + left_w - 1)
+    terminal.set_cursor(mut g, end_col, r.y, true)
+}
+
+/// The bottom row: notice, search or key hints on the left, position on the right.
+pub fn footer(mut g: terminal.Grid, a: phig.app.App, s: phig.view.paint.Scene, r: phig.layout.Rect) {
+    if r.w == 0 || r.h == 0 { return }
+    terminal.hide_cursor(mut g)
+    let pos = position_text(a)
+    let pos_w = phig.view.paint.width(pos)
+    let pos_take = std.num.min(pos_w, r.w)
+    let pos_x = r.x + r.w - pos_take
+    let left_w: u64 = if r.w > pos_w {
+        let room = r.w - pos_w
+        if room > 2 { room - 2 } else if room > 1 { room - 1 } else { 0 }
+    } else {
+        0
+    }
+    match a.overlay {
+        .Search { draft, .. } => draw_search(mut g, a, s, r, left_w, draft)
+        _ => {
+            if !a.notice.is_empty() {
+                if left_w > 0 {
+                    let _ = phig.view.paint.put(mut g, s.theme, r.x, r.y, left_w, a.notice, s.theme.accent)
+                }
+            } else if left_w > 0 {
+                let pairs = hint_pairs(a)
+                let help_key = help_key_text(a)
+                let _ = draw_hint_line(mut g, s.theme, r.x, r.y, left_w, pairs.view_of(), help_key)
+            }
+        }
+    }
+    if pos_w <= r.w {
+        let _ = terminal.put_str_clipped(mut g, pos_x, r.y, pos_w, pos, s.theme.strong)
+    } else {
+        let _ = phig.view.paint.put(mut g, s.theme, pos_x, r.y, r.w, pos, s.theme.strong)
+    }
+}
+
+priv fn split_long_word(word: str, max_w: u64) -> Vec<str> {
+    let chunks: Vec<str> = []
+    if max_w == 0 { return chunks }
+    let cur: str = ""
+    let cw: u64 = 0
+    for c in word.chars() {
+        let piece = std.text.from_scalar(c)
+        let pw = phig.view.paint.width(piece)
+        if pw > max_w { continue }
+        if cw > 0 && cw + pw > max_w {
+            chunks.push(cur)
+            cur = ""
+            cw = 0
+        }
+        cur.push(piece)
+        cw += pw
+    }
+    if !cur.is_empty() { chunks.push(cur) }
+    chunks
+}
+
+priv fn wrap_detail(text: str, max_w: u64) -> Vec<str> {
+    let lines: Vec<str> = []
+    if max_w == 0 || text.len() == 0 { return lines }
+    for para in text.split("\n") {
+        let line: str = ""
+        let words = std.text.split(para, " ")
+        for word in words {
+            if word.is_empty() { continue }
+            let ww = phig.view.paint.width(word)
+            if ww > max_w {
+                if !line.is_empty() { lines.push(line); line = "" }
+                let chunks = split_long_word(word, max_w)
+                for j in 0..chunks.len() {
+                    if j + 1 < chunks.len() { lines.push(chunks[j].clone()) } else { line = chunks[j].clone() }
+                }
+                continue
+            }
+            if line.is_empty() {
+                line = word.clone()
+            } else if phig.view.paint.width(line) + 1 + ww <= max_w {
+                line.push(" ")
+                line.push(word)
+            } else {
+                lines.push(line)
+                line = word.clone()
+            }
+        }
+        lines.push(line)
+    }
+    lines
+}
 
 /// A message where a pane has nothing to list: loading, empty or failed, centred in `r`.
-pub fn blank(mut g: terminal.Grid, s: phig.view.paint.Scene, r: phig.layout.Rect, title: str, detail: str) {}
+pub fn blank(mut g: terminal.Grid, s: phig.view.paint.Scene, r: phig.layout.Rect, title: str, detail: str) {
+    if r.w == 0 || r.h == 0 { return }
+    let title_style = emphasized(s.theme.muted, terminal.ATTR_BOLD)
+    let lines = wrap_detail(detail, r.w)
+    let total: u64 = 1 + lines.len()
+    let top: u64 = if total >= r.h { r.y } else { r.y + (r.h - total) / 2 }
+    let tw = phig.view.paint.width(title)
+    if tw > r.w {
+        let _ = phig.view.paint.put(mut g, s.theme, r.x, top, r.w, title, title_style)
+    } else if tw > 0 {
+        let tx = r.x + (r.w - tw) / 2
+        let _ = terminal.put_str_clipped(mut g, tx, top, tw, title, title_style)
+    }
+    let visible = std.num.min(lines.len(), r.h - 1)
+    for i in 0..visible {
+        let line = lines[i]
+        let lw = phig.view.paint.width(line)
+        let ly = top + 1 + i
+        if ly >= r.y + r.h { break }
+        if lw > r.w {
+            let _ = phig.view.paint.put(mut g, s.theme, r.x, ly, r.w, line, s.theme.muted)
+        } else if lw > 0 {
+            let lx = r.x + (r.w - lw) / 2
+            let _ = terminal.put_str_clipped(mut g, lx, ly, lw, line, s.theme.muted)
+        }
+    }
+}
