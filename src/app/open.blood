@@ -453,12 +453,12 @@ pub fn App.target(a: App) -> Option<(str, phig.doc.Place)> {
             if e.kind is .Blob { .Some((a.files.rev.clone(), phig.doc.Place { path: a.full_path(e.path), line: 1, old: false })) } else { .None }
         }
         .Changes => match a.changes.status {
-            .Some(s) => .Some(("HEAD", phig.doc.Place { path: s.entries[at].path.clone(), line: 1, old: false }))
+            .Some(s) => .Some(("", phig.doc.Place { path: s.entries[at].path.clone(), line: 1, old: false }))
             .None => .None
         }
         .History => {
             if a.paths.len() != 1 { return .None }
-            let rev = match a.commit_at(at) { .Some(i) => a.history.commits[i].id.hex(), .None => "HEAD" }
+            let rev = match a.commit_at(at) { .Some(i) => a.history.commits[i].id.hex(), .None => "" }
             .Some((rev, phig.doc.Place { path: a.paths[0].clone(), line: 1, old: false }))
         }
         _ => .None

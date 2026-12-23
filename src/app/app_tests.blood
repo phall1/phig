@@ -785,3 +785,31 @@ test "clicking inside a picker off the choices keeps it open; a click outside di
     a.mouse(.Click, 0, 0)
     assert a.overlay is .None
 }
+
+test "open whole file from changes and the uncommitted row reads the working tree" {
+    let a = started(120, 30)
+    answer(mut a, .History, .History { commits: test_commits(0, 5), more: false })
+    answer(mut a, .Status, .Status { status: dirty(["a.txt"]) })
+    a.act(.ViewChanges)
+    let _ = a.take_jobs()
+    a.act(.OpenFile)
+    assert a.docs.len() == 1
+    assert a.docs[0].subject is .File { rev, path } && rev.is_empty() && path.display == "a.txt"
+    let jobs = a.take_jobs()
+    assert jobs.len() == 1 && jobs[0].query is .File { rev, .. } && rev.is_empty()
+
+    let b = started(120, 30)
+    answer(mut b, .History, .History { commits: test_commits(0, 5), more: false })
+    answer(mut b, .Status, .Status { status: dirty(["f00.txt"]) })
+    b.act(.Up)
+    assert b.commit_at(b.list_cursor().at) is .None
+    b.act(.Open)
+    answer(mut b, .Doc, .Working { diff: tree_diff(1) })
+    let _ = b.take_jobs()
+    b.act(.OpenFile)
+    assert b.docs.len() == 2
+    let i = b.docs.len() - 1
+    assert b.docs[i].subject is .File { rev, path } && rev.is_empty() && path.display == "f00.txt"
+    let jobs2 = b.take_jobs()
+    assert jobs2.len() == 1 && jobs2[0].query is .File { rev, .. } && rev.is_empty()
+}
