@@ -37,9 +37,9 @@ with its diff. Use `J` and `K` to read adjacent commits without going back.
 
 ## Install
 
-Phig supports macOS 12+ and glibc-based Linux/WSL (glibc 2.31+) on x86-64 and
-ARM64. It requires Git 2.45.1 or newer. musl-native and native Windows are not
-supported in version 1.
+Phig supports macOS 15+ on Apple silicon and Intel, and glibc-based Linux/WSL on
+x86-64 (x86-64-v3) and arm64. It requires Git 2.45.1 or newer. musl-native and
+native Windows are not supported.
 
 ### Homebrew
 
@@ -54,8 +54,9 @@ curl --proto '=https' --tlsv1.2 -LsSf \
   https://raw.githubusercontent.com/phall1/phig/main/install.sh | sh
 ```
 
-The installer fetches a versioned cargo-dist installer, which verifies the
-release archive's SHA-256 checksum. Pin a release or choose a prefix when needed:
+The installer downloads the release archive over TLS, verifies its published
+SHA-256 checksum, and installs atomically. Pin a release or choose a prefix when
+needed:
 
 ```sh
 curl --proto '=https' --tlsv1.2 -LsSf \
@@ -63,15 +64,18 @@ curl --proto '=https' --tlsv1.2 -LsSf \
 PHIG_VERSION=1.1.1 sh /tmp/phig-install.sh --prefix "$HOME/.local" --yes
 ```
 
-### Cargo
+### From source
 
-Once the release is published and verified on crates.io:
+With Clang 16+, `git`, `curl`, `tar`, and `just` installed:
 
 ```sh
-cargo install phig-cli --locked
+just setup
+just build
+just install
 ```
 
-Verify any installation with `phig version`. See the complete
+`just setup` builds the Blood compiler pinned by `blood.rev`; the first run takes
+several minutes and is cached. Verify any installation with `phig version`. See the complete
 [installation, update, verification, and uninstall guide](docs/installation.md).
 
 ## Quick start
@@ -174,7 +178,7 @@ phig update
 ```
 
 Canonical Homebrew installations delegate to `brew upgrade phig`. Other
-installations stage the checksummed cargo-dist result beside the destination,
+installations stage the version-tagged release installer beside the destination,
 verify the exact version, and atomically replace the old executable with rollback
 protection. Failures return exit code 6 without reporting success.
 

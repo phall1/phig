@@ -21,16 +21,13 @@ CLI ─┬─ TUI (terminal input + rendering)
 
 ## Technology
 
-- Rust 2024 edition
-- [ratcn](https://ratcn.com/) on Ratatui with a Crossterm host
+- Blood compiler pinned by `blood.rev`
+- the `terminal` package for terminal input and rendering
 - installed Git CLI invoked with explicit argument vectors
-- Clap for the public command line
-- Serde for TOML configuration and versioned JSON
-- bounded standard threads/channels for background work; no async runtime in the
-  initial architecture
+- bounded worker processes for background Git work
+- `std.json` and the `toml` package for versioned JSON and configuration
 
-The Cargo package is `phig-cli` because `phig` is occupied on crates.io. The
-installed executable and product are `phig`.
+The package, installed executable, and product are `phig`.
 
 ## Source seams
 
@@ -50,10 +47,10 @@ installed executable and product are `phig`.
   `app::patch` maps raw source anchors to display rows and owns bounded word
   refinement; the TUI's unified and split painters consume that shared model.
 - `tui`: the host manages the terminal, Git completions, signals and the
-  controlling-TTY output used by `select`. The ratcn scene declares header,
+  controlling-TTY output used by `select`. The render scene declares header,
   body, footer and overlays, translates normalized input into semantic actions,
-  and paints through the same path in the live driver and buffer tests.
-  One viewport policy and ratcn list widget serve history, inspection lists
+  and paints through the same path in the live driver and grid tests.
+  One viewport policy and shared list renderer serve history, inspection lists
   and pickers. Git-specific graph, patch and metadata painters stay local to
   their views.
 - `protocol`: stable JSON envelopes and byte-clean writers
@@ -65,7 +62,7 @@ repository domain or protocol.
 
 Git 2.45.1 or newer is resolved from `PATH` unless explicitly overridden. This minimum is required because `GIT_NO_LAZY_FETCH` only became enforceable in 2.45.1. Every command:
 
-- uses `std::process::Command`, never a shell
+- uses `std.sys.Command`, never a shell
 - sets `--no-pager`, `GIT_TERMINAL_PROMPT=0`, and a deterministic locale where
   machine formats permit it
 - passes untrusted revisions and paths after validation and option terminators
@@ -110,14 +107,14 @@ equivalent job-object contract is implemented and tested.
 ## Rendering and terminal ownership
 
 Repository-derived text is treated as untrusted. Git color is always disabled;
-phig parses structural patch lines and applies Ratatui styles itself. C0/C1,
+phig parses structural patch lines and applies terminal styles itself. C0/C1,
 DEL, terminal escapes, malformed sequences, and bidirectional formatting
 controls are escaped before rendering. Machine output never contains ANSI.
 
-Each terminal driver owns a ratcn scene and an immutable render context with
+Each terminal driver owns a render scene and an immutable render context with
 resolved color, glyphs, dates and semantic key labels. The reducer remains the
 sole owner of selection, preview focus and modal state; a burst of keys reads
-that live state rather than waiting for another frame. The Crossterm host
+that live state rather than waiting for another frame. The terminal host
 retains raw-mode cleanup, job control, alternate-screen choices and the
 controlling TTY. Public rendering wrappers retain the original API.
 
@@ -157,7 +154,7 @@ semantic actions rather than implementation callbacks.
 - byte fixtures for NUL records, invalid UTF-8 paths, control characters,
   renames, merge parents, SHA-256 IDs, submodules, binary patches, and truncation
 - temporary-repository integration tests using the supported Git executable
-- Ratatui buffer snapshots at narrow, normal, and wide terminal sizes
+- terminal grid snapshots at narrow, normal, and wide terminal sizes
 - PTY tests for launch, keys, resize, suspend/resume, errors, and cleanup
 - exact stdout/exit tests for every machine mode
 - installer/update tests against local release fixtures
@@ -167,21 +164,20 @@ semantic actions rather than implementation callbacks.
 
 GitHub releases are the artifact authority. Release automation builds target
 archives, checksums, GitHub build-provenance attestations, and an installer.
-`phall1/homebrew-tap` renders the Homebrew formula from the published release
-rather than accepting cargo-dist's formula. A `phig-release` dispatch updates
-it immediately; a fifteen-minute poll is the backup. The curl installer downloads
-a versioned archive over authenticated TLS, verifies its published checksum for
-transport integrity, installs atomically under a user-selected prefix, and is
-safe to rerun for updates. Release documentation explains independent
+`phall1/homebrew-tap` renders the Homebrew formula from the published release.
+A `phig-release` dispatch updates it immediately; a fifteen-minute poll is the
+backup. The curl installer downloads a versioned archive over authenticated TLS,
+verifies its published checksum for transport integrity, installs atomically
+under a user-selected prefix, and is safe to rerun for updates. Release documentation explains independent
 `gh attestation verify` provenance verification; a checksum served by the same
 release authority is not described as a signature.
 
 Normal repository use performs no network access. `phig update --check` is the
 only check path that contacts GitHub; `phig update` is the only path that may
 execute Homebrew or a downloaded installer. Both require an explicit invocation.
-Release updates download the exact version-tagged cargo-dist installer into a
-private staging directory beside the destination, request its flat unmanaged
-layout, verify and sync the candidate, then atomically replace the current
-executable with rollback protection. Homebrew ownership requires canonical
+Release updates download the exact version-tagged installer into a private
+staging directory beside the destination, request its flat unmanaged layout,
+verify and sync the candidate, then atomically replace the current executable
+with rollback protection. Homebrew ownership requires canonical
 formula-prefix identity. Failures never trigger an unverified or background
 self-replacement.

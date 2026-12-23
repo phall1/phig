@@ -85,9 +85,9 @@ mutation release requires a separate authority, recovery, and conflict design.
 
 ## Supported environments
 
-- macOS 12 or newer on Apple Silicon and x86_64
-- glibc-based Linux 2.31 or newer on x86_64 and aarch64, including WSL
-- Git 2.45.1 or newer, required for enforceable no-lazy-fetch inspection; building from source requires Rust 1.88 or newer
+- macOS 15 or newer on Apple silicon and Intel
+- glibc-based Linux on x86_64 (x86-64-v3) and arm64, including WSL
+- Git 2.45.1 or newer, required for enforceable no-lazy-fetch inspection; building from source requires Clang 16+, `curl`, `tar`, and `just`
 - terminals supporting standard ANSI control sequences; true color is optional
 - no Nerd Font or patched font requirement
 
