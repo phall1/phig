@@ -144,6 +144,9 @@ pub struct App {
     pub full: bool = false
     /// The list pane shows the open diff's file tree instead of the list.
     pub tree: Option<phig.filetree.FileTree> = .None
+    /// The document cursor and scroll when the tree opened, restored if the tree is dismissed.
+    pub tree_cursor: u64 = 0
+    pub tree_top: u64 = 0
     pub history: History
     pub refs: Refs = Refs {}
     pub changes: Changes = Changes {}
@@ -160,6 +163,8 @@ pub struct App {
     pub search: Search = Search {}
     pub marked: Option<Mark> = .None
     pub select: Option<SelectKind> = .None
+    /// Documents already present when selection mode started; Esc cancels at this depth.
+    pub select_base: u64 = 0
     pub jobs: Vec<Job> = []
     pub tickets: [u64; 7] = [0; 7]
     pub notice: str = ""

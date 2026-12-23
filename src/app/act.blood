@@ -104,8 +104,9 @@ priv fn App.page(mut a: App, delta: i64) {
     }
     let height = a.list_height()
     let by = (if height > 2 { height - 2 } else { 1u64 }).to_i64()
+    let before = a.list_cursor().at
     a.move_list(delta * by)
-    let _ = a.follow()
+    if a.list_cursor().at != before { let _ = a.follow() }
 }
 
 priv fn App.jump(mut a: App, end: bool) {
@@ -115,8 +116,9 @@ priv fn App.jump(mut a: App, end: bool) {
         return
     }
     let rows = a.list_rows()
+    let before = a.list_cursor().at
     a.go_list(if end && rows > 0 { rows - 1 } else { 0 })
-    let _ = a.follow()
+    if a.list_cursor().at != before { let _ = a.follow() }
 }
 
 /// J and K: the next item of the list, without leaving the document that is open.
@@ -127,7 +129,12 @@ priv fn App.step_item(mut a: App, delta: i64) {
     }
     let tree = std.mem.replace(mut a.tree, .None)
     let had_tree = tree is .Some(_)
+    let before = a.list_cursor().at
     a.move_list(delta)
+    if a.list_cursor().at == before {
+        if had_tree { a.tree = tree }
+        return
+    }
     let fetching = a.follow()
     if !fetching && had_tree { a.tree = tree }
 }
@@ -190,7 +197,10 @@ priv fn App.switch_pane(mut a: App) {
 
 priv fn App.toggle_full(mut a: App) {
     if a.docs.is_empty() {
-        let .Some(subject) = a.subject() else { return }
+        let .Some(subject) = a.subject() else {
+            a.notice = "Nothing to show here"
+            return
+        }
         a.push_doc(move subject)
         a.full = true
         return
@@ -262,7 +272,10 @@ priv fn App.other_side(mut a: App, i: u64) {
 }
 
 priv fn App.next_parent(mut a: App, i: u64) {
-    let .Commit { rev, parent, title } = a.docs[i].subject else { return }
+    let .Commit { rev, parent, title } = a.docs[i].subject else {
+        a.notice = "Only commits have parents"
+        return
+    }
     let parents = match a.docs[i].commit { .Some(c) => c.parents.len(), .None => 0 }
     if parents < 2 {
         a.notice = "Only merges have another parent"
@@ -336,8 +349,8 @@ priv fn App.compare(mut a: App) {
 /// Compares `base` with the commit under the cursor, or HEAD.
 pub fn App.compare_from(mut a: App, base: str) {
     let head = match a.current_rev() {
-        .Some(c) if !(a.tab is .History && a.history.cursor.at == 0) => c.rev.clone()
-        _ => "HEAD"
+        .Some(c) => c.rev.clone()
+        .None => "HEAD"
     }
     a.open_comparison(base.clone(), if head == base { "HEAD" } else { head })
 }
@@ -356,7 +369,10 @@ priv fn App.copy_current(mut a: App) {
         a.notice = "Copying is turned off in the configuration"
         return
     }
-    let short = if text.len() == 40 || text.len() == 64 { text[..12].clone() } else { text.clone() }
+    let short = match phig.domain.Oid.parse(std.bytes.of_str(text)) {
+        .Some(id) => id.short(12),
+        .None => text.clone(),
+    }
     a.notice = "Copied $short"
     a.copy = .Some(text)
 }
@@ -391,7 +407,10 @@ pub fn App.refresh(mut a: App) {
     a.load_tab(a.tab, true)
     a.finder.feed.loaded = false
     if !(a.tab is .Changes) && !a.repo.bare && a.select is .None { a.want(.Status, .Status { ignored: false }) }
-    if !a.docs.is_empty() { a.want(.Doc, a.docs[a.docs.len() - 1].query(a.paths)) }
+    match a.next {
+        .Some(next) => a.want(.Doc, next.query(a.paths)),
+        .None => if !a.docs.is_empty() { a.want(.Doc, a.docs[a.docs.len() - 1].query(a.paths)) }
+    }
     a.notice = "Reloading"
 }
 
@@ -411,9 +430,9 @@ pub fn App.settle(mut a: App) {
     if !a.docs.is_empty() {
         let i = a.docs.len() - 1
         a.docs[i].layout(width, a.look)
-        a.docs[i].move_by(0, height)
+        a.docs[i].clamp(height)
     }
-    let c = a.list_cursor().fit(a.list_rows(), a.list_height())
+    let c = a.list_cursor().clamp(a.list_rows(), a.list_height())
     if c != a.list_cursor() { a.set_list_cursor(c) }
     if a.tab is .History && a.history.feed.loaded && a.history.feed.failure is .None && c.top + a.list_height() * 2 >= a.history.commits.len() { a.load_more() }
 }

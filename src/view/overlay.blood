@@ -68,6 +68,12 @@ pub fn picker_rows(cols: u64, rows: u64, total: u64) -> u64 {
     if cols >= 10 && rows >= 9 { std.num.min(want, rows - 7) } else { std.num.min(want, rows - 1) }
 }
 
+/// Whether `(x, y)` lies inside the picker's box.
+pub fn picker_contains(cols: u64, rows: u64, picker: phig.app.Picker, x: u64, y: u64) -> bool {
+    let .Some(layout) = picker_layout(cols, rows, picker) else { return false }
+    layout.surface.box.contains(x, y)
+}
+
 /// The choice index under `(x, y)`, or `None` outside the picker's list rows.
 pub fn picker_row_at(a: phig.app.App, x: u64, y: u64) -> Option<u64> {
     match a.overlay {

@@ -547,3 +547,468 @@ test "help never scrolls past its end, so the way back up starts at once" {
     a.press(phig.keys.Key { code: 'g' })
     assert a.overlay is .Help { top } && top == 0
 }
+
+test "copy shortens commit ids but never a non-ascii path of id length" {
+    let a = started(120, 30)
+    let weird = "a${std.text.repeat("é", 19)}b"
+    assert weird.len() == 40
+    let paths = [weird.clone()]
+    answer(mut a, .Status, .Status { status: dirty(paths) })
+    a.act(.ViewChanges)
+    a.act(.Copy)
+    assert a.copy is .Some(text) && text == weird
+    assert a.notice == "Copied $weird"
+    let b = started(120, 30)
+    answer(mut b, .History, .History { commits: test_commits(0, 3), more: false })
+    b.act(.Copy)
+    let id = test_id(0).hex()
+    assert b.copy is .Some(text) && text == id
+    assert b.notice == "Copied ${test_id(0).short(12)}"
+}
+
+test "refresh queries the pending document rather than the old one" {
+    let a = started(120, 30)
+    answer(mut a, .History, .History { commits: test_commits(0, 5), more: false })
+    answer(mut a, .Status, .Status { status: dirty(["a.txt"]) })
+    a.act(.Up)
+    a.act(.Open)
+    assert a.docs.len() == 1 && a.docs[0].subject is .Working { side, .. } && side == .All
+    a.act(.OtherSide)
+    assert a.next is .Some(next) && next.subject is .Working { side, .. } && side == .Unstaged
+    let _ = a.take_jobs()
+    a.act(.Refresh)
+    let jobs = a.take_jobs()
+    let doc_job = jobs.find_index { j => j.slot == Slot.Doc }
+    let .Some(at) = doc_job else { assert false; return }
+    assert jobs[at].query is .Working { side, .. } && side == .Unstaged
+}
+
+priv fn tall_doc(rows: u64) -> phig.doc.Doc {
+    let d = phig.doc.Doc.open(.Commit { rev: "HEAD", parent: 0, title: "" })
+    d.loading = false
+    for i in 0..rows { d.rows.push(phig.doc.Row { kind: .Line, a: i.to_u32() }) }
+    d
+}
+
+priv fn show_doc(mut a: App, rows: u64) {
+    a.docs.push(tall_doc(rows))
+    a.focus = .Doc
+    let i = a.docs.len() - 1
+    let w = a.doc_width()
+    a.docs[i].width = w
+    a.docs[i].look = a.look
+    a.settle()
+}
+
+test "the wheel scrolls a document steadily to the end and back through settle" {
+    let a = started(120, 30)
+    show_doc(mut a, 120)
+    let h = a.doc_height()
+    assert h > 6 && h < 120
+    let last = 120 - h
+    let l = a.layout()
+    let x = l.doc.x
+    let y = l.doc.y
+    assert a.docs[0].top == 0
+    for step in 1..=5u64 {
+        a.mouse(.ScrollDown, x, y)
+        assert a.docs[0].top == std.num.min(3 * step, last)
+    }
+    for _ in 0..80 { a.mouse(.ScrollDown, x, y) }
+    assert a.docs[0].top == last
+    for step in 1..=5u64 {
+        a.mouse(.ScrollUp, x, y)
+        let want = if last > 3 * step { last - 3 * step } else { 0 }
+        assert a.docs[0].top == want
+    }
+    for _ in 0..80 { a.mouse(.ScrollUp, x, y) }
+    assert a.docs[0].top == 0
+}
+
+test "clicking rows near document and list edges keeps the view still" {
+    let a = started(120, 30)
+    show_doc(mut a, 120)
+    a.docs[0].top = 10
+    a.docs[0].cursor = 15
+    a.settle()
+    assert a.docs[0].top == 10 && a.docs[0].cursor == 15
+    let l = a.layout()
+    a.mouse(.Click, l.doc.x + 1, l.doc.y + 2)
+    assert a.docs[0].cursor == 12 && a.docs[0].top == 10
+    let b = started(120, 30)
+    answer(mut b, .History, .History { commits: test_commits(0, 100), more: false })
+    b.history.cursor = Cursor { at: 15, top: 10 }
+    b.settle()
+    assert b.history.cursor.at == 15 && b.history.cursor.top == 10
+    let lb = b.layout()
+    b.mouse(.Click, lb.list.x, lb.list.y + 2)
+    assert b.history.cursor.at == 12 && b.history.cursor.top == 10
+}
+
+test "page down and page up move a document symmetrically" {
+    let a = started(120, 30)
+    show_doc(mut a, 120)
+    a.docs[0].top = 10
+    a.docs[0].cursor = 12
+    a.settle()
+    a.act(.PageDown)
+    let h = a.doc_height()
+    assert a.docs[0].top == 10 + h - 2 && a.docs[0].cursor == 12 + h - 2
+    a.act(.PageUp)
+    assert a.docs[0].top == 10 && a.docs[0].cursor == 12
+}
+
+test "the wheel scrolls a list steadily to the end and back through settle" {
+    let a = started(120, 30)
+    answer(mut a, .History, .History { commits: test_commits(0, 100), more: false })
+    let h = a.list_height()
+    let last = 100 - h
+    let l = a.layout()
+    let x = l.list.x
+    let y = l.list.y
+    assert a.history.cursor.top == 0
+    for step in 1..=5u64 {
+        a.mouse(.ScrollDown, x, y)
+        assert a.history.cursor.top == std.num.min(3 * step, last)
+    }
+    for _ in 0..80 { a.mouse(.ScrollDown, x, y) }
+    assert a.history.cursor.top == last
+    for step in 1..=5u64 {
+        a.mouse(.ScrollUp, x, y)
+        let want = if last > 3 * step { last - 3 * step } else { 0 }
+        assert a.history.cursor.top == want
+    }
+    for _ in 0..80 { a.mouse(.ScrollUp, x, y) }
+    assert a.history.cursor.top == 0
+}
+
+test "list boundary keys do not reload the linked document or drop its tree" {
+    let a = started(160, 40)
+    answer(mut a, .History, .History { commits: test_commits(0, 20), more: false })
+    a.act(.Open)
+    answer(mut a, .Doc, .Commit { detail: phig.domain.CommitDetail { commit: test_commit(0, "change 0"), diff: phig.domain.Diff.empty(), parent: .None } })
+    a.act(.SwitchPane)
+    assert a.focus is .List && a.docs.len() == 1
+    let _ = a.take_jobs()
+    a.act(.PageUp)
+    assert a.take_jobs().is_empty() && a.next is .None
+    a.act(.First)
+    assert a.take_jobs().is_empty() && a.next is .None
+    a.act(.PreviousCommit)
+    assert a.take_jobs().is_empty() && a.next is .None
+    a.tree = .Some(phig.filetree.FileTree.build(phig.domain.Diff.empty()))
+    a.act(.PreviousCommit)
+    assert a.tree is .Some(_)
+    assert a.take_jobs().is_empty() && a.next is .None
+}
+
+test "viewing files from a working-tree file asks HEAD not an empty revision" {
+    let a = test_app(120, 30)
+    let path = phig.domain.Path.of(std.bytes.of_str("notes.txt"))
+    a.start(.File { rev: "", path })
+    let _ = a.take_jobs()
+    a.act(.ViewFiles)
+    let jobs = a.take_jobs()
+    let at = jobs.find_index { j => j.slot == Slot.Tree } ?? 999u64
+    assert at < jobs.len()
+    assert jobs[at].query is .Tree { rev, .. } && rev == "HEAD"
+    assert a.files.rev == "HEAD"
+}
+
+priv fn hint_word(a: App, action: phig.actions.Action) -> str {
+    for pair in a.hints() {
+        if pair.0 == action { return pair.1.clone() }
+    }
+    ""
+}
+
+test "selection escape cancels at the starting view and backs out of opened documents" {
+    let history = test_app(120, 30)
+    history.select = .Some(.Commit)
+    history.start(.History { range: head_range("HEAD"), label: "" })
+    let _ = history.take_jobs()
+    assert hint_word(history, .Back) == "cancel"
+    history.act(.Back)
+    assert history.exit is .Quit && history.tab is .History
+
+    let refs = test_app(120, 30)
+    refs.select = .Some(.Ref)
+    refs.start(.Refs)
+    let _ = refs.take_jobs()
+    assert refs.tab is .Refs && hint_word(refs, .Back) == "cancel"
+    refs.act(.Back)
+    assert refs.exit is .Quit && refs.tab is .Refs
+
+    let started_doc = test_app(120, 30)
+    started_doc.select = .Some(.File)
+    started_doc.start(.Commit { rev: "HEAD" })
+    let _ = started_doc.take_jobs()
+    assert started_doc.docs.len() == 1 && hint_word(started_doc, .Back) == "cancel"
+    started_doc.act(.Back)
+    assert started_doc.exit is .Quit && started_doc.docs.len() == 1
+
+    let opened = test_app(120, 30)
+    opened.select = .Some(.Commit)
+    opened.start(.History { range: head_range("HEAD"), label: "" })
+    let _ = opened.take_jobs()
+    let commits = test_commits(0, 4)
+    answer(mut opened, .History, .History { commits, more: false })
+    opened.act(.Peek)
+    assert opened.docs.len() == 1 && hint_word(opened, .Back) == "back"
+    opened.act(.Back)
+    assert opened.exit is .None && opened.docs.is_empty()
+    assert hint_word(opened, .Back) == "cancel"
+    opened.act(.Back)
+    assert opened.exit is .Quit
+
+    let back_doc = test_app(120, 30)
+    back_doc.select = .Some(.Hunk)
+    back_doc.start(.Commit { rev: "HEAD" })
+    let _ = back_doc.take_jobs()
+    back_doc.push_doc(.File { rev: "HEAD", path: phig.domain.Path.of(std.bytes.of_str("a.txt")) })
+    let _ = back_doc.take_jobs()
+    assert back_doc.docs.len() == 2 && hint_word(back_doc, .Back) == "back"
+    back_doc.act(.Back)
+    assert back_doc.exit is .None && back_doc.docs.len() == 1
+    assert hint_word(back_doc, .Back) == "cancel"
+    back_doc.act(.Back)
+    assert back_doc.exit is .Quit
+}
+
+priv fn tree_diff(n: u64) -> phig.domain.Diff {
+    let files: Vec<phig.domain.DiffFile> = []
+    for i in 0..n {
+        let pad = if i < 10 { "0" } else { "" }
+        let name = "f${pad}${i}.txt"
+        let p = phig.domain.Path.of(std.bytes.of_str(name))
+        files.push(phig.domain.DiffFile {
+            header: 0, end: 0, old_path: .Some(p.clone()), new_path: .Some(p), change: .Modified
+            binary: false, added: 0, removed: 0, first_hunk: 0, end_hunk: 0
+        })
+    }
+    phig.domain.Diff { text: [], lines: [], hunks: [], files, truncated: false }
+}
+
+priv fn show_tree_doc(mut a: App, n: u64) {
+    let d = phig.doc.Doc.open(.Commit { rev: "HEAD", parent: 0, title: "" })
+    d.loading = false
+    d.diff = tree_diff(n)
+    for i in 0..60 { d.rows.push(phig.doc.Row { kind: .Line, a: i.to_u32() }) }
+    for i in 0..n { d.rows[5 + i * 2] = phig.doc.Row { kind: .File, a: i.to_u32() } }
+    a.docs.push(move d)
+    a.focus = .Doc
+    let i = a.docs.len() - 1
+    let w = a.doc_width()
+    a.docs[i].width = w
+    a.docs[i].look = a.look
+    a.docs[i].cursor = 5
+    a.docs[i].top = 3
+    a.settle()
+}
+
+test "the changed-file tree previews on wheel and restores the document on escape" {
+    let a = started(120, 14)
+    show_tree_doc(mut a, 20)
+    a.docs[0].cursor = 5
+    a.docs[0].top = 3
+    a.settle()
+    a.act(.FileTree)
+    assert a.tree is .Some(_) && a.focus is .List
+    assert a.docs[0].cursor == 5 && a.docs[0].top == 3
+    let l = a.layout()
+    a.mouse(.ScrollDown, l.list.x, l.list.y + 1)
+    let .Some(t) = a.tree else { assert false; return }
+    assert t.at > 0
+    let .Some(f) = t.file() else { assert false; return }
+    assert a.docs[0].rows[a.docs[0].cursor].kind is .File
+    assert a.docs[0].rows[a.docs[0].cursor].a == f
+    a.act(.Back)
+    assert a.tree is .None && a.focus is .Doc
+    assert a.docs[0].cursor == 5 && a.docs[0].top == 3
+}
+
+test "compare_from uses the highlighted commit at row zero when no work row exists" {
+    let a = started(120, 30)
+    answer(mut a, .History, .History { commits: test_commits(0, 5), more: false })
+    answer(mut a, .Status, .Status { status: dirty([]) })
+    assert a.work() == 0 && a.history.cursor.at == 0
+    a.compare_from("main")
+    let at = a.docs.len() - 1
+    assert a.docs[at].subject is .Compare { base, head, .. } && base == "main" && head == test_id(0).hex()
+    let b = started(120, 30)
+    answer(mut b, .History, .History { commits: test_commits(0, 5), more: false })
+    answer(mut b, .Status, .Status { status: dirty(["a.txt"]) })
+    b.act(.Up)
+    assert b.commit_at(b.history.cursor.at) is .None
+    b.compare_from("main")
+    let bt = b.docs.len() - 1
+    assert b.docs[bt].subject is .Compare { base, head, .. } && base == "main" && head == "HEAD"
+}
+
+test "backspace in an empty search keeps the prompt open and escape closes it" {
+    let a = started(120, 20)
+    answer(mut a, .History, .History { commits: test_commits(0, 5), more: false })
+    a.act(.Search)
+    assert a.overlay is .Search { draft, .. } && draft.is_empty()
+    a.press(phig.keys.Key { code: terminal.KEY_BACKSPACE })
+    assert a.overlay is .Search { draft, .. } && draft.is_empty()
+    a.press(phig.keys.Key { code: 'a' })
+    a.press(phig.keys.Key { code: terminal.KEY_BACKSPACE })
+    a.press(phig.keys.Key { code: terminal.KEY_BACKSPACE })
+    assert a.overlay is .Search { draft, .. } && draft.is_empty()
+    a.press(phig.keys.Key { code: terminal.KEY_ESCAPE })
+    assert a.overlay is .None
+}
+
+test "clicking inside a picker off the choices keeps it open; a click outside dismisses" {
+    let a = test_app(60, 16)
+    a.act(.Palette)
+    assert a.overlay is .Picker { .. }
+    a.mouse(.Click, 10, 3)
+    assert a.overlay is .Picker { .. }
+    a.mouse(.Click, 2, 1)
+    assert a.overlay is .Picker { .. }
+    a.mouse(.Click, 0, 0)
+    assert a.overlay is .None
+}
+
+test "open whole file from changes and the uncommitted row reads the working tree" {
+    let a = started(120, 30)
+    answer(mut a, .History, .History { commits: test_commits(0, 5), more: false })
+    answer(mut a, .Status, .Status { status: dirty(["a.txt"]) })
+    a.act(.ViewChanges)
+    let _ = a.take_jobs()
+    a.act(.OpenFile)
+    assert a.docs.len() == 1
+    assert a.docs[0].subject is .File { rev, path } && rev.is_empty() && path.display == "a.txt"
+    let jobs = a.take_jobs()
+    assert jobs.len() == 1 && jobs[0].query is .File { rev, .. } && rev.is_empty()
+
+    let b = started(120, 30)
+    answer(mut b, .History, .History { commits: test_commits(0, 5), more: false })
+    answer(mut b, .Status, .Status { status: dirty(["f00.txt"]) })
+    b.act(.Up)
+    assert b.commit_at(b.list_cursor().at) is .None
+    b.act(.Open)
+    answer(mut b, .Doc, .Working { diff: tree_diff(1) })
+    let _ = b.take_jobs()
+    b.act(.OpenFile)
+    assert b.docs.len() == 2
+    let i = b.docs.len() - 1
+    assert b.docs[i].subject is .File { rev, path } && rev.is_empty() && path.display == "f00.txt"
+    let jobs2 = b.take_jobs()
+    assert jobs2.len() == 1 && jobs2[0].query is .File { rev, .. } && rev.is_empty()
+}
+
+priv fn stash(id: u64, selector: str) -> phig.domain.Stash {
+    phig.domain.Stash { selector: selector.clone(), id: test_id(id), parents: [], time: .None, subject: "work $id" }
+}
+
+test "reloading stashes keeps the same stash by id" {
+    let a = started(120, 30)
+    a.act(.ViewStashes)
+    let _ = a.take_jobs()
+    answer(mut a, .Stashes, .Stashes { stashes: [stash(1, "stash@{0}"), stash(2, "stash@{1}")] })
+    a.act(.Down)
+    assert a.stashes.cursor.at == 1 && a.stashes.stashes[1].id == test_id(2)
+    a.act(.Refresh)
+    let _ = a.take_jobs()
+    answer(mut a, .Stashes, .Stashes { stashes: [stash(2, "stash@{0}"), stash(1, "stash@{1}"), stash(3, "stash@{2}")] })
+    assert a.stashes.cursor.at == 0
+    assert a.stashes.stashes[a.stashes.cursor.at].id == test_id(2)
+}
+
+priv fn nested_tree_diff() -> phig.domain.Diff {
+    let files: Vec<phig.domain.DiffFile> = []
+    for name in ["src/a.txt", "src/b.txt"] {
+        let p = phig.domain.Path.of(std.bytes.of_str(name))
+        files.push(phig.domain.DiffFile {
+            header: 0, end: 0, old_path: .Some(p.clone()), new_path: .Some(p), change: .Modified
+            binary: false, added: 0, removed: 0, first_hunk: 0, end_hunk: 0
+        })
+    }
+    phig.domain.Diff { text: [], lines: [], hunks: [], files, truncated: false }
+}
+
+priv fn show_file_tree_doc(mut a: App) {
+    let d = phig.doc.Doc.open(.Commit { rev: "HEAD", parent: 0, title: "" })
+    d.loading = false
+    d.diff = nested_tree_diff()
+    for i in 0..30 { d.rows.push(phig.doc.Row { kind: .Line, a: i.to_u32() }) }
+    d.rows[5] = phig.doc.Row { kind: .File, a: 0 }
+    d.rows[10] = phig.doc.Row { kind: .File, a: 1 }
+    a.docs.push(move d)
+    a.focus = .Doc
+    let i = a.docs.len() - 1
+    let w = a.doc_width()
+    a.docs[i].width = w
+    a.docs[i].look = a.look
+    a.docs[i].cursor = 5
+    a.docs[i].top = 3
+    a.settle()
+    let bindings = phig.keys.Bindings.build(phig.actions.commands(), [("open", "x"), ("back", "z")]) catch {
+        phig.keys.BadBinding { .. } => phig.keys.Bindings { by_key: Map.new() }
+    }
+    a.bindings = move bindings
+}
+
+test "tree navigation follows action overrides instead of raw h l left right" {
+    let a = started(120, 30)
+    show_file_tree_doc(mut a)
+    a.act(.FileTree)
+    assert a.tree is .Some(_) && a.focus is .List
+    a.with_tree { mut t =>
+        t.at = 0
+        true
+    }
+    // Raw h is unbound now and must not fold the open directory.
+    a.press(phig.keys.Key { code: 'h' })
+    let open_after_h = a.with_tree { mut t =>
+        let open = t.nodes[t.visible[t.at].to_u64()].open
+        open
+    }
+    assert a.tree is .Some(_) && open_after_h
+    // z is Back now: it folds the open directory without closing the tree.
+    a.press(phig.keys.Key { code: 'z' })
+    let still_open = a.with_tree { mut t =>
+        let open = t.nodes[t.visible[t.at].to_u64()].open
+        open
+    }
+    assert a.tree is .Some(_) && !still_open
+    // x is Open now: it unfolds the closed directory.
+    a.press(phig.keys.Key { code: 'x' })
+    let unfolded = a.with_tree { mut t =>
+        let open = t.nodes[t.visible[t.at].to_u64()].open
+        open
+    }
+    assert a.tree is .Some(_) && unfolded
+    // Raw l is unbound and must not step into the directory.
+    let at_before = a.list_cursor().at
+    a.press(phig.keys.Key { code: 'l' })
+    assert a.tree is .Some(_) && a.list_cursor().at == at_before
+}
+
+test "P on a non-commit and F with nothing to show explain themselves" {
+    let a = test_app(120, 30)
+    let path = phig.domain.Path.of(std.bytes.of_str("a.txt"))
+    a.start(.File { rev: "HEAD", path })
+    let _ = a.take_jobs()
+    a.act(.NextParent)
+    assert !a.notice.is_empty() && a.notice.contains("commit")
+
+    let b = started(120, 30)
+    assert b.subject() is .None
+    b.act(.Fullscreen)
+    assert b.notice == "Nothing to show here"
+    assert b.docs.is_empty()
+}
+
+test "prepare finds a known commit by parsing the object id once" {
+    let a = started(120, 30)
+    answer(mut a, .History, .History { commits: test_commits(0, 4), more: false })
+    let upper = std.text.ascii_upper_str(test_id(2).hex())
+    a.replace_doc(.Commit { rev: upper, parent: 0, title: "" })
+    let .Some(next) = a.next else { assert false; return }
+    let .Some(known) = next.commit else { assert false; return }
+    assert known.id == test_id(2)
+}

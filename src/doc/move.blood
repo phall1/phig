@@ -173,6 +173,22 @@ pub fn Doc.page(mut d: Doc, delta: i64, height: u64) {
     if d.top > d.cursor { d.top = d.cursor }
 }
 
+/// Clamps the cursor and view to the current rows without moving the margin.
+pub fn Doc.clamp(mut d: Doc, height: u64) {
+    if d.rows.is_empty() {
+        d.cursor = 0
+        d.top = 0
+        return
+    }
+    let last = d.rows.len() - 1
+    d.cursor = normalize_restable(d, std.num.min(d.cursor, last), 1)
+    if height == 0 {
+        if d.top > d.cursor { d.top = d.cursor }
+        return
+    }
+    clamp_view(mut d, height)
+}
+
 /// Scrolls the view without the cursor leaving it, as a wheel does.
 pub fn Doc.scroll(mut d: Doc, delta: i64, height: u64) {
     if d.rows.is_empty() { d.cursor = 0; d.top = 0; return }

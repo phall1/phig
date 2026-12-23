@@ -59,6 +59,18 @@ pub fn App.feed(a: App) -> view Feed {
     }
 }
 
+/// Clamps `c` to `rows`, moving the view only when the cursor is outside it.
+pub fn Cursor.clamp(c: Cursor, rows: u64, height: u64) -> Cursor {
+    if rows == 0 || height == 0 { return Cursor {} }
+    let at = std.num.min(c.at, rows - 1)
+    let last_top = if rows > height { rows - height } else { 0 }
+    let top = std.num.min(c.top, last_top)
+    let top = if at < top { at }
+        else if at >= top + height { at + 1 - height }
+        else { top }
+    Cursor { at, top }
+}
+
 /// Clamps `c` to `rows` and scrolls so the cursor shows with a margin in `height` rows.
 pub fn Cursor.fit(c: Cursor, rows: u64, height: u64) -> Cursor {
     if rows == 0 || height == 0 { return Cursor {} }

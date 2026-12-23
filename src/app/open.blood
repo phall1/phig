@@ -58,6 +58,7 @@ pub fn App.start(mut a: App, move start: Start) {
         }
         .Stashes => a.show_tab(.Stashes)
     }
+    if a.select is .Some(_) { a.select_base = a.docs.len() }
 }
 
 /// Queues `query` as the newest request in its slot.
@@ -134,6 +135,7 @@ pub fn App.show_tab(mut a: App, tab: Tab) {
 /// Files shows the open commit's tree when one is open, else the tree of the history's revision.
 priv fn App.aim_files(mut a: App) {
     let rev = match a.doc() { .Some(d) => doc_rev(d), .None => a.history.range.rev.clone() ?? "HEAD" }
+    if rev.is_empty() { rev = "HEAD" }
     if rev == a.files.rev || a.tab is .Files { return }
     a.files = Files { rev }
 }
@@ -177,12 +179,10 @@ pub fn App.replace_doc(mut a: App, move subject: phig.doc.Subject) {
 priv fn App.prepare(mut a: App, move subject: phig.doc.Subject) -> phig.doc.Doc {
     let d = phig.doc.Doc.open(move subject)
     if d.subject is .Commit { rev, .. } {
-        let oid = phig.domain.Oid.parse(std.bytes.of_str(rev))
-        let known: Option<u64> = match oid {
-            .Some(id) => a.history.commits.find_index { c => c.id == id },
-            .None => Option.None,
+        if phig.domain.Oid.parse(std.bytes.of_str(rev)) is .Some(id) {
+            let known = a.history.commits.find_index { c => c.id == id }
+            if known is .Some(i) { d.commit = .Some(a.history.commits[i].clone()) }
         }
-        if known is .Some(i) { d.commit = .Some(a.history.commits[i].clone()) }
     }
     a.want(.Doc, d.query(a.paths))
     d
@@ -371,6 +371,11 @@ pub fn App.back(mut a: App) -> bool {
         return true
     }
     if a.tree is .Some(_) {
+        if !a.docs.is_empty() {
+            let i = a.docs.len() - 1
+            a.docs[i].cursor = a.tree_cursor
+            a.docs[i].top = a.tree_top
+        }
         a.tree = .None
         a.focus = .Doc
         return true
@@ -379,7 +384,7 @@ pub fn App.back(mut a: App) -> bool {
         a.full = false
         return true
     }
-    if a.docs.len() > 1 {
+    if a.docs.len() > 1 && (a.select is .None || a.docs.len() > a.select_base) {
         a.docs.truncate(a.docs.len() - 1)
         a.next = .None
         a.forget(.Doc)
@@ -388,11 +393,24 @@ pub fn App.back(mut a: App) -> bool {
         return true
     }
     if !a.docs.is_empty() {
+        if a.select is .Some(_) && a.docs.len() <= a.select_base { return false }
         a.close_docs()
         return true
     }
     if a.tab is .Files && a.ascend() { return true }
+    if a.select is .Some(_) && a.trail.is_empty() { return false }
     a.retrace()
+}
+
+/// Whether Esc in selection mode closes something the user opened rather than cancelling.
+pub fn App.selection_backs(a: App) -> bool {
+    if a.select is .None { return false }
+    if !a.search.query.is_empty() { return true }
+    if a.tree is .Some(_) { return true }
+    if a.full && a.cols >= phig.layout.SIDE_BY_SIDE_COLS { return true }
+    if a.docs.len() > a.select_base { return true }
+    if a.tab is .Files && a.files.dir is .Some(_) { return true }
+    !a.trail.is_empty()
 }
 
 /// A document uncovered before its content arrived asks again.
@@ -440,12 +458,12 @@ pub fn App.target(a: App) -> Option<(str, phig.doc.Place)> {
             if e.kind is .Blob { .Some((a.files.rev.clone(), phig.doc.Place { path: a.full_path(e.path), line: 1, old: false })) } else { .None }
         }
         .Changes => match a.changes.status {
-            .Some(s) => .Some(("HEAD", phig.doc.Place { path: s.entries[at].path.clone(), line: 1, old: false }))
+            .Some(s) => .Some(("", phig.doc.Place { path: s.entries[at].path.clone(), line: 1, old: false }))
             .None => .None
         }
         .History => {
             if a.paths.len() != 1 { return .None }
-            let rev = match a.commit_at(at) { .Some(i) => a.history.commits[i].id.hex(), .None => "HEAD" }
+            let rev = match a.commit_at(at) { .Some(i) => a.history.commits[i].id.hex(), .None => "" }
             .Some((rev, phig.doc.Place { path: a.paths[0].clone(), line: 1, old: false }))
         }
         _ => .None

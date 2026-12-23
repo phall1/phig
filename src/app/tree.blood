@@ -27,6 +27,8 @@ pub fn App.toggle_tree(mut a: App) {
     }
     let t = phig.filetree.FileTree.build(a.docs[i].diff)
     if a.docs[i].file_at(a.docs[i].cursor) is .Some(f) { t.reveal(f) }
+    a.tree_cursor = a.docs[i].cursor
+    a.tree_top = a.docs[i].top
     a.tree = .Some(t)
     a.full = false
     a.focus = .List

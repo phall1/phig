@@ -192,7 +192,7 @@ test "an override takes its key from the default action and leaves it unadvertis
     assert bindings.label(phig.actions.Action.ViewRefs) == "2"
     let numbered = build_with([("open", "2")])
     assert numbered.action(key_of("2")) == .Some(phig.actions.Action.Open)
-    assert numbered.label(phig.actions.Action.ViewRefs) == ""
+    assert numbered.label(phig.actions.Action.ViewRefs) == "r"
     let quit_x = build_with([("quit", "x")])
     assert quit_x.action(key_of("x")) == .Some(phig.actions.Action.Quit)
     assert quit_x.label(phig.actions.Action.Quit) == "x"
@@ -201,12 +201,12 @@ test "an override takes its key from the default action and leaves it unadvertis
     let open_esc = build_with([("open", "esc")])
     assert open_esc.action(key_of("esc")) == .Some(phig.actions.Action.Open)
     assert open_esc.action(key_of("left")) == .Some(phig.actions.Action.Back)
-    assert open_esc.label(phig.actions.Action.Back) == ""
+    assert open_esc.label(phig.actions.Action.Back) == "←"
     assert open_esc.label(phig.actions.Action.Open) == "Esc"
     let quit_enter = build_with([("quit", "enter")])
     assert quit_enter.action(key_of("enter")) == .Some(phig.actions.Action.Quit)
     assert quit_enter.label(phig.actions.Action.Quit) == "Enter"
-    assert quit_enter.label(phig.actions.Action.Open) == ""
+    assert quit_enter.label(phig.actions.Action.Open) == "→"
 }
 
 test "bad overrides name the text and both actions" {
@@ -234,4 +234,12 @@ test "a shifted symbol is the symbol alone, whichever way the terminal reports i
     }
     let tab = terminal.Event.Key { code: terminal.KEY_TAB, mods: terminal.MOD_SHIFT, kind: terminal.KEY_PRESS, key: terminal.KEY_TAB, us_key: .None }
     assert phig.keys.from_event(tab) == .Some(phig.keys.Key { code: terminal.KEY_TAB, mods: phig.keys.SHIFT })
+}
+
+test "labels name the first key that still runs an action" {
+    let bindings = build_with([("quit", "j")])
+    assert bindings.action(key_of("j")) == .Some(phig.actions.Action.Quit)
+    assert bindings.action(key_of("down")) == .Some(phig.actions.Action.Down)
+    assert bindings.label(phig.actions.Action.Down) == key_of("down").label()
+    assert bindings.label(phig.actions.Action.Quit) == "j"
 }

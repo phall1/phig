@@ -306,10 +306,9 @@ priv fn label_in(b: Bindings, commands: [phig.actions.Command], action: phig.act
     }
     for cmd in commands {
         if cmd.action != action { continue }
-        if cmd.keys.is_empty() { return "" }
-        let Some(key) = parse(cmd.keys[0]) else { return "" }
-        if b.by_key.get_cloned(key) is .Some(owner) && owner == action {
-            return key.label()
+        for text in cmd.keys {
+            let Some(key) = parse(text) else { continue }
+            if b.by_key.get_cloned(key) is .Some(owner) && owner == action { return key.label() }
         }
         return ""
     }

@@ -49,7 +49,7 @@ priv struct Plan {
 
 pub fn draw(mut g: terminal.Grid, a: phig.app.App, s: phig.view.paint.Scene, r: phig.layout.Rect, focused: bool) {
     if r.w == 0 || r.h == 0 { return }
-    if a.history.commits.is_empty() { draw_empty(mut g, a, s, r); return }
+    if a.history.commits.is_empty() && a.work() == 0 { draw_empty(mut g, a, s, r); return }
     phig.view.paint.fill(mut g, r, s.theme.text)
     let plan = plan_columns(a, s, r.w)
     let marked = make_marking(a.marked)
