@@ -572,19 +572,41 @@ pub fn load(explicit: Option<str>, disabled: bool) -> Loaded needs { std.sys.Env
 }
 
 pub fn init(path: str, force: bool) needs { std.sys.Fs } fails { Error } {
-    let exists: bool = std.sys.Fs.exists(path) catch {
-        std.sys.IoError { .. } => fail Error { message: "${path}: cannot check configuration file" },
-    }
-    if exists && !force {
-        fail Error { message: "${path}: file already exists; use --force to replace it" }
-    }
     if std.path.parent_view(path) is .Some(dir) && dir.len > 0 && dir != "." && dir != "/" {
         let parent: str = dir.to_owned()
         std.sys.Fs.make_dir_all(parent) catch {
             std.sys.IoError { .. } => fail Error { message: "${path}: cannot create parent directory" },
         }
     }
-    std.sys.Fs.write_atomic(path, phig.config.example.CONTENT) catch {
-        std.sys.IoError { .. } => fail Error { message: "${path}: cannot write configuration file" },
+    if force {
+        std.sys.Fs.write_atomic(path, phig.config.example.CONTENT) catch {
+            std.sys.IoError { .. } => fail Error { message: "${path}: cannot write configuration file" },
+        }
+        return
+    }
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.CreateNew)?
+    } catch {
+        e => if e.kind is std.sys.IoKind.Exists {
+            fail Error { message: "${path}: file already exists; use --force to replace it" }
+        } else {
+            fail Error { message: "${path}: cannot write configuration file" }
+        },
+    }
+    let write_failed: bool = try {
+        std.sys.Fs.write_all(fd, std.bytes.of_str(phig.config.example.CONTENT).view_of())?
+        false
+    } catch {
+        std.sys.IoError { .. } => true,
+    }
+    let close_failed: bool = try {
+        std.sys.Fs.close(fd)?
+        false
+    } catch {
+        std.sys.IoError { .. } => true,
+    }
+    if write_failed || close_failed {
+        std.sys.Fs.remove(path) ?? ()
+        fail Error { message: "${path}: cannot write configuration file" }
     }
 }

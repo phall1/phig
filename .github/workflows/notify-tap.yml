@@ -34,6 +34,7 @@ jobs:
         startsWith(github.event.workflow_run.head_branch, 'v')))
     runs-on: ubuntu-22.04
     steps:
+      - uses: actions/checkout@v4
       - name: Wait until release assets are listed
         env:
           GH_TOKEN: ${{ github.token }}
@@ -43,6 +44,10 @@ jobs:
           tag="${TAG:-}"
           if [[ -z "$tag" ]]; then
             tag="$(gh release view --repo phall1/phig --json tagName --jq .tagName)"
+          fi
+          if ! scripts/semver.sh --tag "$tag"; then
+            echo "::error::Release tag '$tag' is not a strict v<semver> tag"
+            exit 1
           fi
           echo "tag=$tag" >> "$GITHUB_ENV"
           for _ in $(seq 1 30); do

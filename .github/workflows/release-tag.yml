@@ -27,8 +27,8 @@ jobs:
         run: |
           set -euo pipefail
           version=$(sed -n 's/^[[:space:]]*version:[[:space:]]*"\([^"]*\)".*$/\1/p' package.blood | head -n 1)
-          if [ -z "$version" ] || [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.+][0-9A-Za-z.-]+)?$ ]]; then
-            echo "::error::Could not read a semantic version from package.blood: '$version'"
+          if [ -z "$version" ] || ! scripts/semver.sh "$version"; then
+            echo "::error::Could not read a strict semantic version from package.blood: '$version'"
             exit 1
           fi
           if [ -f src/cli.blood ]; then
@@ -39,6 +39,10 @@ jobs:
             fi
           fi
           tag="v$version"
+          if ! scripts/semver.sh --tag "$tag"; then
+            echo "::error::Release tag '$tag' is not a strict v<semver> tag"
+            exit 1
+          fi
           if git rev-parse -q --verify "refs/tags/${tag}" >/dev/null; then
             echo "Tag ${tag} already exists; nothing to do."
             exit 0

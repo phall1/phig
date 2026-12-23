@@ -253,7 +253,10 @@ if [ -L "$source_bin" ] || [ ! -f "$source_bin" ] || [ ! -x "$source_bin" ]; the
 fi
 
 (umask 022; mkdir -p -- "$install_dir") || exit 1
-installed_tmp=$install_dir/.phig-install.$$
+installed_tmp=$(umask 077; mktemp "$install_dir/.phig-install.XXXXXX") || {
+  echo "install.sh: could not create a temporary file in $install_dir" >&2
+  exit 1
+}
 cp -f "$source_bin" "$installed_tmp" || exit 1
 chmod 0755 "$installed_tmp" || exit 1
 mv -f "$installed_tmp" "$install_dir/phig" || exit 1

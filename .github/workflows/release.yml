@@ -26,12 +26,12 @@ jobs:
         run: |
           set -euo pipefail
           version=$(sed -n 's/^[[:space:]]*version:[[:space:]]*"\([^"]*\)".*$/\1/p' package.blood | head -n 1)
-          if [ -z "$version" ] || [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.+][0-9A-Za-z.-]+)?$ ]]; then
-            echo "::error::Could not read a semantic version from package.blood: '$version'"
+          if [ -z "$version" ] || ! scripts/semver.sh "$version"; then
+            echo "::error::Could not read a strict semantic version from package.blood: '$version'"
             exit 1
           fi
           tag="${GITHUB_REF_NAME}"
-          if [ "$tag" != "v$version" ]; then
+          if [ "$tag" != "v$version" ] || ! scripts/semver.sh --tag "$tag"; then
             echo "::error::Tag $tag does not match package.blood version $version"
             exit 1
           fi
@@ -84,6 +84,7 @@ jobs:
           awk -v v="$VERSION" '{ if ($0 == "version=${PHIG_VERSION-latest}") print "version=${PHIG_VERSION-v" v "}"; else print }' \
             install.sh > dist/phig-cli-installer.sh
           chmod 0755 dist/phig-cli-installer.sh
+          (cd dist && sha256sum phig-cli-installer.sh > phig-cli-installer.sh.sha256)
           "$stage/phig" completions bash > "$RUNNER_TEMP/completions/phig.bash"
           "$stage/phig" completions zsh > "$RUNNER_TEMP/completions/phig.zsh"
           "$stage/phig" completions fish > "$RUNNER_TEMP/completions/phig.fish"

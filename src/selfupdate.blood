@@ -258,7 +258,7 @@ pub fn plan(current: Version, latest: Version, check_only: bool) -> Plan {
 
 /// Finds the latest release, compares it with `version`, and either reports or installs it.
 pub fn run(version: str, check_only: bool) -> UpdateResult
-    needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock }
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc }
     fails { Error }
 {
     let current: Version = Version.parse(version)?
@@ -351,6 +351,81 @@ priv fn curl_output(args: Vec<str>) -> std.sys.Output needs { std.sys.Process } 
         fail Error.Request { detail: output_error(output) }
     }
     output
+}
+
+priv fn curl_try(args: Vec<str>) -> Option<std.sys.Output> needs { std.sys.Process } fails { Error } {
+    let cmd: std.sys.Command = std.sys.command("curl")
+    for arg in args {
+        std.sys.arg(mut cmd, arg)
+    }
+    let output: std.sys.Output = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            if kind is std.sys.IoKind.NotFound {
+                fail Error.CurlMissing
+            }
+            fail Error.Prepare { detail: "${kind.message()}: ${path}" }
+        },
+    }
+    match output.status {
+        std.sys.Exit.Code { code } => {
+            if code == 0u8 { Option.Some { value: output } }
+            else if code == 22u8 { Option.None }
+            else { fail Error.Request { detail: output_error(output) } }
+        },
+        _ => fail Error.Request { detail: output_error(output) },
+    }
+}
+
+priv fn hex_lower(bytes: [u8]) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bytes.len() * 2u64)
+    let table: str = "0123456789abcdef"
+    for b in bytes {
+        out.push_byte(table.byte(((b >> 4u8) & 15u8).to_u64()))
+        out.push_byte(table.byte((b & 15u8).to_u64()))
+    }
+    out.to_str() ?? ""
+}
+
+priv fn parse_sidecar_digest(text: str) -> Option<str> {
+    let trimmed: str = text.trim()
+    if trimmed.len < 64u64 { return Option.None }
+    let token: str = trimmed[0..64u64].clone()
+    for i in 0..64u64 {
+        let c: u8 = token.byte(i)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return Option.None }
+    }
+    if trimmed.len > 64u64 {
+        let next: u8 = trimmed.byte(64u64)
+        if !(next == ' ' || next == '\t' || next == '\n' || next == '\r') { return Option.None }
+    }
+    Option.Some { value: token }
+}
+
+priv fn verify_installer_checksum(release: Release, installer_path: str) -> () needs { std.sys.Process, std.sys.Fs } fails { Error } {
+    let url: str = INSTALLER_TEMPLATE.replace("{tag}", release.tag)
+    let sidecar_url: str = "${url}.sha256"
+    let fetched: Option<std.sys.Output> = curl_try([
+        "--proto", "=https", "--tlsv1.2", "--fail", "--silent", "--show-error", "--location",
+        "--connect-timeout", "10", "--max-time", "30", "--max-filesize", "4096",
+        sidecar_url,
+    ])?
+    let .Some(output) = fetched else { return () }
+    let expected: str = match parse_sidecar_digest(output.stdout) {
+        Option.Some { value: digest } => digest,
+        Option.None => fail Error.Verification { detail: "published installer SHA-256 file is malformed" },
+    }
+    let bytes: Vec<u8> = try {
+        std.sys.Fs.read(installer_path)?
+    } catch {
+        e => fail Error.Prepare { detail: "${e}" },
+    }
+    let actual: str = hex_lower(std.crypto.sha256(bytes.view_of()))
+    if actual != expected {
+        fail Error.Verification { detail: "installer SHA-256 does not match the published checksum" }
+    }
+    ()
 }
 
 priv fn exit_succeeded(status: std.sys.Exit) -> bool {
@@ -531,13 +606,14 @@ priv fn create_staging(parent: str) -> StagingInstall
     fail Error.Prepare { detail: "could not create a private update staging directory" }
 }
 
-priv fn installed_env(extra: [(str, str)]) -> Vec<str> needs { std.sys.Env } {
+priv fn installed_env(extra: [(str, str)], removed: [str]) -> Vec<str> needs { std.sys.Env } {
     let vars: Vec<(str, str)> = std.sys.Env.vars()
     let out: Vec<str> = Vec.with_capacity(vars.len() + extra.len())
     for i in 0..vars.len() {
         let key: str = vars[i].0
         let value: str = vars[i].1
         let overridden: bool = false
+        for r in removed { if r == key { overridden = true } }
         for j in 0..extra.len() {
             if extra[j].0 == key { overridden = true }
         }
@@ -636,7 +712,7 @@ priv fn run_installer(release: Release, staging: StagingInstall) -> () needs { s
         ("PHIG_VERSION", release.tag.clone()),
         ("PHIG_CLI_UNMANAGED_INSTALL", staging.directory.clone()),
         ("PHIG_CLI_NO_MODIFY_PATH", "1"),
-    ]))
+    ], ["PHIG_CLI_DOWNLOAD_URL"]))
     let output: std.sys.Output = try {
         std.sys.Process.run_status(cmd)?
     } catch {
@@ -703,10 +779,28 @@ priv fn rollback_failed(post_error: Error, rollback_error: std.sys.IoError, stag
     }
 }
 
+priv fn staging_protected(path: str) -> bool needs { std.sys.Fs } {
+    let marker: str = std.path.join(path, ROLLBACK_MARKER)
+    let backup: str = std.path.join(path, "previous-phig")
+    let has_marker: bool = try {
+        std.sys.Fs.exists(marker)?
+    } catch {
+        std.sys.IoError { .. } => true,
+    }
+    if has_marker { return true }
+    try {
+        std.sys.Fs.exists(backup)?
+    } catch {
+        std.sys.IoError { .. } => true,
+    }
+}
+
 priv fn scavenge_stale_staging(parent: str) -> ()
-    needs { std.sys.Fs, std.sys.Clock }
+    needs { std.sys.Fs, std.sys.Clock, std.os.Libc }
     fails { Error }
 {
+    let uid: Option<u32> = std.os.current_euid()
+    let .Some(my_uid) = uid else { return () }
     let now: i64 = std.time.wall_ns()
     let entries: Vec<std.sys.DirEntry> = try {
         std.sys.Fs.list(parent)?
@@ -716,21 +810,18 @@ priv fn scavenge_stale_staging(parent: str) -> ()
     for entry in entries {
         if !entry.name.starts_with(STAGING_PREFIX) { continue }
         let path: str = std.path.join(parent, entry.name)
-        let st: std.sys.Stat = try {
-            std.sys.Fs.stat(path)?
+        let cst: std.sys.CStat = try {
+            std.os.lstat_bytes(std.bytes.of_str(path).view_of())?
         } catch {
-            std.sys.IoError { .. } => continue,
+            std.os.Errno { .. } => continue,
         }
+        let st: std.sys.Stat = std.sys.stat_meta(cst)
         if !(st.kind is std.sys.FileKind.Dir) { continue }
         if (st.mode & 0o077) != 0 { continue }
-        let marked: bool = try {
-            std.sys.Fs.exists(std.path.join(path, ROLLBACK_MARKER))?
-        } catch {
-            std.sys.IoError { .. } => true,
-        }
-        if marked { continue }
-        let stale: bool = st.modified.ns <= now && now - st.modified.ns >= STALE_STAGING_NS
-        if stale {
+        if std.sys.stat_uid(cst) != my_uid { continue }
+        if staging_protected(path) { continue }
+        let age_ns: i64 = std.i64.saturating_sub(now, st.modified.ns)
+        if age_ns >= STALE_STAGING_NS {
             try {
                 std.sys.Fs.remove_tree(path)?
             } catch {
@@ -742,7 +833,7 @@ priv fn scavenge_stale_staging(parent: str) -> ()
 }
 
 priv fn install_release(release: Release, executable: str) -> ()
-    needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock }
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc }
     fails { Error }
 {
     let parent: str = try {
@@ -771,6 +862,7 @@ priv fn install_release_steps(
     release: Release, executable: str, parent: str, mut staging: StagingInstall,
 ) -> () needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { Error } {
     download_installer(release, staging.installer)?
+    verify_installer_checksum(release, staging.installer)?
     run_installer(release, staging)?
     let expected: str = Version.normalized(release.version)
     verify_candidate(staging.candidate, expected)?

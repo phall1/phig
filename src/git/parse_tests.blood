@@ -582,3 +582,16 @@ test "parser robustness under byte mutations never traps" (seed: u64) {
         }
     }
 }
+
+test "signature times at i64 extremes and nine-hour zones parse safely" {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_bytes(history_record(A40, "", "Ann", "a@b", "9223372036854775807", "2020-01-01 00:00:00 +9999",
+        "Bob", "b@c", "-9223372036854775808", "2020-01-01 00:00:00 -9999", "", "extreme"))
+    let commits = phig.git.parse.history(out.view_of())?
+    assert commits[0].author.time == std.i64.MAX
+    assert commits[0].author.zone == "+9999"
+    assert commits[0].committer.time == std.i64.MIN
+    assert commits[0].committer.zone == "-9999"
+    assert rejects_history(history_record(A40, "", "a", "b", "9223372036854775808", "x +0000",
+        "c", "d", "1", "x +0000", "", "overflow"))
+}
