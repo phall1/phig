@@ -239,6 +239,22 @@ test "header shows detached head and select prompt" {
     assert row_text(g3, 0).contains("Select a hunk")
 }
 
+test "files header shows the current tree breadcrumb instead of path filters" {
+    let s = test_scene(false)
+    let a = test_app(80, 24)
+    a.tab = .Files
+    a.paths.push(test_path("only/filter.md"))
+    let g = terminal.new_grid(80, 24)
+    header(mut g, a, s, header_rect(80))
+    let root = row_text(g, 0)
+    assert std.text.trim_end(root).ends_with("/")
+    assert !root.contains("only/filter.md")
+    a.files.dir = .Some(test_path("src/deep"))
+    let g2 = terminal.new_grid(80, 24)
+    header(mut g2, a, s, header_rect(80))
+    assert row_text(g2, 0).contains("/src/deep")
+}
+
 test "footer shows help and the list position" {
     let a = test_app(60, 16)
     let commits: Vec<phig.domain.Commit> = []

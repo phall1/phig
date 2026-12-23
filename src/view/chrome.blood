@@ -2,7 +2,7 @@
 namespace phig.view.chrome
 
 @derive(Copy)
-priv enum FieldKind { Repo, Branch, Sync, Label, Paths, Spinner }
+priv enum FieldKind { Repo, Branch, Sync, Label, Paths, Tree, Spinner }
 
 priv struct HeaderField {
     kind: FieldKind
@@ -151,9 +151,17 @@ priv fn header_fields(a: phig.app.App, ascii: bool) -> Vec<HeaderField> {
     if !a.history.label.is_empty() {
         out.push(HeaderField { kind: .Label, text: a.history.label.clone(), priority: 2 })
     }
-    let paths = paths_text(a)
-    if !paths.is_empty() {
-        out.push(HeaderField { kind: .Paths, text: paths, priority: 1 })
+    if a.tab is .Files {
+        let tree = match a.files.dir {
+            .Some(dir) => "/${dir.display}",
+            .None => "/",
+        }
+        out.push(HeaderField { kind: .Tree, text: tree, priority: 2 })
+    } else {
+        let paths = paths_text(a)
+        if !paths.is_empty() {
+            out.push(HeaderField { kind: .Paths, text: paths, priority: 1 })
+        }
     }
     if is_loading(a) {
         out.push(HeaderField { kind: .Spinner, text: if ascii { "~" } else { "…" }, priority: 4 })
@@ -276,6 +284,7 @@ priv fn field_style(s: phig.view.paint.Scene, kind: FieldKind) -> terminal.Style
         .Sync => s.theme.muted
         .Label => s.theme.accent
         .Paths => s.theme.muted
+        .Tree => s.theme.muted
         .Spinner => s.theme.accent
     }
 }
