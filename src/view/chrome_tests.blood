@@ -1,0 +1,504 @@
+/// Header, footer, hit testing and blank-state checks.
+namespace phig.view.chrome
+
+priv fn test_path(text: str) -> phig.domain.Path {
+    phig.domain.Path.of(text)
+}
+
+priv fn test_oid() -> phig.domain.Oid {
+    let oid: phig.domain.Oid = phig.domain.Oid { len: 20, raw: [0u8; 32] }
+    oid.raw[0] = 0xab
+    oid.raw[1] = 0xc1
+    oid.raw[2] = 0x23
+    oid.raw[3] = 0x40
+    oid
+}
+
+priv fn test_signature() -> phig.domain.Signature {
+    phig.domain.Signature { name: "Ada", email: "ada@example.com", time: 1700000000, zone: "+0000" }
+}
+
+priv fn test_commit(n: u64) -> phig.domain.Commit {
+    phig.domain.Commit {
+        id: test_oid(),
+        parents: [],
+        author: test_signature(),
+        committer: test_signature(),
+        decorations: [],
+        subject: "commit ${n}",
+        body: ""
+    }
+}
+
+priv fn test_entry() -> phig.domain.StatusEntry {
+    phig.domain.StatusEntry {
+        index: 'M',
+        worktree: '.',
+        path: test_path("src/main.rs"),
+        original: .None,
+        submodule: "",
+        head_mode: .None,
+        index_mode: .None,
+        worktree_mode: .None,
+        head_oid: .None,
+        index_oid: .None,
+        conflict: .None
+    }
+}
+
+priv fn test_status(entries: u64, ahead: u64, behind: u64) -> phig.domain.Status {
+    let items: Vec<phig.domain.StatusEntry> = []
+    for _ in 0..entries { items.push(test_entry()) }
+    phig.domain.Status {
+        branch: .Some("main"),
+        oid: .Some(test_oid()),
+        upstream: .Some("origin/main"),
+        ahead,
+        behind,
+        entries: items
+    }
+}
+
+priv fn test_app(cols: u64, rows: u64) -> phig.app.App {
+    phig.app.App {
+        repo: phig.domain.Repository {
+            root: test_path("/home/phall/workspace/phig"),
+            git_dir: test_path("/home/phall/workspace/phig/.git"),
+            bare: false,
+            format: .Sha1,
+            git_version: "2.45.0",
+            head: .None,
+            branch: .Some("main")
+        },
+        options: phig.app.Options {},
+        bindings: phig.keys.Bindings { by_key: Map.new() },
+        commands: [],
+        cols,
+        rows,
+        history: phig.app.History {
+            range: phig.domain.Range { rev: .None },
+            graph: phig.graph.Graph {}
+        }
+    }
+}
+
+priv fn test_scene_depth(depth: terminal.ColorDepth, dark: bool, ascii: bool) -> phig.view.paint.Scene {
+    let theme = phig.theme.Theme.build(phig.config.ThemeConfig {}, depth, dark, ascii)
+    phig.view.paint.Scene { theme, dates: .Relative, now: 1700000000, utc_offset: 0, syntax: true }
+}
+
+priv fn test_scene(ascii: bool) -> phig.view.paint.Scene {
+    test_scene_depth(.Truecolor, true, ascii)
+}
+
+priv fn header_rect(w: u64) -> phig.layout.Rect {
+    phig.layout.Rect { x: 0, y: 0, w, h: 1 }
+}
+
+priv fn footer_rect(w: u64, h: u64) -> phig.layout.Rect {
+    phig.layout.Rect { x: 0, y: h - 1, w, h: 1 }
+}
+
+priv fn row_text(g: terminal.Grid, y: u64) -> str {
+    let out: str = ""
+    for x in 0..g.cols {
+        out.push(terminal.cell_text(g, x, y))
+    }
+    out
+}
+
+priv fn test_diff_file() -> phig.domain.DiffFile {
+    phig.domain.DiffFile {
+        header: 0,
+        end: 1,
+        old_path: .Some(test_path("src/lib.rs")),
+        new_path: .Some(test_path("src/lib.rs")),
+        change: .Modified,
+        binary: false,
+        added: 1,
+        removed: 0,
+        first_hunk: 0,
+        end_hunk: 0
+    }
+}
+
+priv fn test_doc() -> phig.doc.Doc {
+    let files: Vec<phig.domain.DiffFile> = []
+    for _ in 0..4 { files.push(test_diff_file()) }
+    let diff = phig.domain.Diff { text: [], lines: [], files, hunks: [], truncated: false }
+    let rows: Vec<phig.doc.Row> = []
+    for i in 0..50 {
+        if i == 10 {
+            rows.push(phig.doc.Row { kind: .File, a: 1 })
+        } else {
+            rows.push(phig.doc.Row { kind: .Line, a: 0 })
+        }
+    }
+    phig.doc.Doc {
+        subject: .File { rev: "", path: test_path("src/lib.rs") },
+        loading: false,
+        diff,
+        rows,
+        cursor: 18
+    }
+}
+
+test "header draws tabs, count and context on one row" {
+    let a = test_app(120, 40)
+    a.tab = .Changes
+    a.changes.status = .Some(test_status(4, 2, 1))
+    a.history.label = "origin/main"
+    a.history.feed.loading = true
+    let s = test_scene(false)
+    let g = terminal.new_grid(120, 40)
+    header(mut g, a, s, header_rect(120))
+    let row = row_text(g, 0)
+    assert row.contains("1 History")
+    assert row.contains("2 Branches")
+    assert row.contains("3 Changes 4")
+    assert row.contains("4 Files")
+    assert row.contains("5 Stashes")
+    assert row.contains("phig")
+    assert row.contains("main")
+    assert row.contains("↑2 ↓1")
+    assert row.contains("origin/main")
+    assert terminal.cell_text(g, 119, 0) == spinner_glyph(s)
+    assert terminal.cell_style(g, 0, 0).fg == s.theme.muted.fg
+    let active = terminal.cell_style(g, 23, 0)
+    assert active.fg == s.theme.accent.fg
+    assert terminal.attr_has(active.attr, terminal.ATTR_BOLD)
+    assert terminal.attr_has(active.attr, terminal.ATTR_UNDERLINE)
+    assert row_text(g, 1) == " ".repeat(120)
+}
+
+test "header collapses inactive tabs before yielding right context" {
+    let a = test_app(60, 16)
+    a.tab = .Changes
+    a.changes.status = .Some(test_status(4, 2, 1))
+    let s = test_scene(false)
+    let g = terminal.new_grid(60, 16)
+    header(mut g, a, s, header_rect(60))
+    let row = row_text(g, 0)
+    assert row.contains("1 History")
+    assert row.contains("2 Branches")
+    assert row.contains("3 Changes 4")
+    assert row.contains("4")
+    assert !row.contains("4 Files")
+    assert !row.contains("5 Stashes")
+    assert row.contains("phig")
+    assert row.contains("main")
+    assert row.contains("↑2 ↓1")
+    assert tab_at(a, 0) == .Some(.History)
+    assert tab_at(a, 9) is .None
+    assert tab_at(a, 11) == .Some(.Refs)
+    assert tab_at(a, 23) == .Some(.Changes)
+    assert tab_at(a, 36) == .Some(.Files)
+    assert tab_at(a, 37) is .None
+    assert tab_at(a, 59) is .None
+}
+
+test "header reaches tiny widths without overlap" {
+    let a = test_app(10, 4)
+    a.tab = .Changes
+    a.changes.status = .Some(test_status(4, 2, 1))
+    let s = test_scene(false)
+    let g = terminal.new_grid(10, 4)
+    header(mut g, a, s, header_rect(10))
+    let row = row_text(g, 0)
+    assert row.contains("3")
+    assert tab_at(a, 0) == .Some(.Changes)
+    let g1 = terminal.new_grid(1, 2)
+    header(mut g1, a, s, header_rect(1))
+    assert terminal.cell_text(g1, 0, 0) == "3"
+    assert tab_at(a, 0) == .Some(.Changes)
+}
+
+test "header shows detached head and select prompt" {
+    let s = test_scene(false)
+    let a = test_app(80, 24)
+    a.repo.branch = .None
+    a.repo.head = .Some(test_oid())
+    let g = terminal.new_grid(80, 24)
+    header(mut g, a, s, header_rect(80))
+    let row = row_text(g, 0)
+    assert row.contains("phig")
+    assert row.contains("detached abc1234")
+    let p = test_app(80, 24)
+    p.paths.push(test_path("src/"))
+    let gp = terminal.new_grid(80, 24)
+    header(mut gp, p, s, header_rect(80))
+    assert row_text(gp, 0).contains("src/")
+    let b = test_app(80, 24)
+    b.select = .Some(.Commit)
+    let g2 = terminal.new_grid(80, 24)
+    header(mut g2, b, s, header_rect(80))
+    let row2 = row_text(g2, 0)
+    assert row2.contains("Select a commit")
+    assert !row2.contains("1 History")
+    assert tab_at(b, 0) is .None
+    b.select = .Some(.Hunk)
+    let g3 = terminal.new_grid(80, 24)
+    header(mut g3, b, s, header_rect(80))
+    assert row_text(g3, 0).contains("Select a hunk")
+}
+
+test "footer shows help and the list position" {
+    let a = test_app(60, 16)
+    let commits: Vec<phig.domain.Commit> = []
+    for i in 0..256 { commits.push(test_commit(i)) }
+    a.history.commits = commits
+    a.history.cursor.at = 11
+    a.history.more = true
+    let s = test_scene(false)
+    let g = terminal.new_grid(60, 16)
+    footer(mut g, a, s, footer_rect(60, 16))
+    let row = row_text(g, 15)
+    assert row.starts_with("? help")
+    assert row.ends_with("12/256+")
+    assert terminal.cell_style(g, 0, 15).fg == s.theme.strong.fg
+    assert terminal.cell_style(g, 2, 15).fg == s.theme.muted.fg
+    assert terminal.cell_style(g, 53, 15).fg == s.theme.strong.fg
+    assert !g.cursor_visible
+    a.history.more = false
+    let g2 = terminal.new_grid(60, 16)
+    footer(mut g2, a, s, footer_rect(60, 16))
+    let row2 = row_text(g2, 15)
+    assert row2.ends_with("12/256")
+    assert !row2.ends_with("12/256+")
+}
+
+test "footer list position handles empty history and other tabs" {
+    let s = test_scene(false)
+    let a = test_app(40, 8)
+    a.history.more = true
+    let g = terminal.new_grid(40, 8)
+    footer(mut g, a, s, footer_rect(40, 8))
+    assert row_text(g, 7).ends_with("0/0")
+    let b = test_app(40, 8)
+    b.tab = .Refs
+    b.refs.refs.push(phig.domain.Ref {
+        full: test_path("refs/heads/main"),
+        short: test_path("main"),
+        kind: .Local,
+        target: test_oid(),
+        peeled: .None,
+        upstream: .None,
+        subject: "tip",
+        time: .None,
+        is_head: true
+    })
+    b.refs.cursor.at = 0
+    let g2 = terminal.new_grid(40, 8)
+    footer(mut g2, b, s, footer_rect(40, 8))
+    assert row_text(g2, 7).ends_with("1/1")
+}
+
+test "footer drops whole hint pairs from the right" {
+    let s = test_scene(false)
+    let g = terminal.new_grid(40, 2)
+    let hints: [(str, str); 4] = [("j", "down"), ("k", "up"), ("g", "top"), ("Enter", "open")]
+    let used = draw_hint_line(mut g, s.theme, 0, 0, 20, hints, "?")
+    assert used == 20
+    let row = row_text(g, 0)
+    assert row.starts_with("j down  k up  ? help")
+    assert terminal.cell_text(g, 20, 0) == " "
+    let g2 = terminal.new_grid(40, 2)
+    let used2 = draw_hint_line(mut g2, s.theme, 0, 0, 19, hints, "?")
+    assert used2 == 14
+    let row2 = row_text(g2, 0)
+    assert row2.starts_with("j down  ? help")
+    assert terminal.cell_text(g2, 14, 0) == " "
+    let g3 = terminal.new_grid(10, 2)
+    let used3 = draw_hint_line(mut g3, s.theme, 0, 0, 5, hints, "?")
+    assert used3 == 5
+    assert row_text(g3, 0).contains("?")
+}
+
+test "footer search draws the cursor and warns about misses" {
+    let a = test_app(80, 24)
+    a.search.missed = true
+    a.overlay = .Search { draft: "foo", before: phig.app.Cursor {} }
+    a.notice = "ignored notice"
+    let s = test_scene(false)
+    let g = terminal.new_grid(80, 24)
+    footer(mut g, a, s, footer_rect(80, 24))
+    let row = row_text(g, 23)
+    assert row.starts_with("/foo  no match")
+    assert row.ends_with("0/0")
+    assert !row.contains("ignored notice")
+    assert g.cursor_visible && g.cursor_col == 4 && g.cursor_row == 23
+    assert terminal.cell_style(g, 6, 23).fg == s.theme.warning.fg
+    a.search.missed = false
+    let g2 = terminal.new_grid(80, 24)
+    footer(mut g2, a, s, footer_rect(80, 24))
+    assert !row_text(g2, 23).contains("no match")
+    assert g2.cursor_visible && g2.cursor_col == 4
+    a.overlay = .None
+    a.notice = "Copied abc123"
+    let g3 = terminal.new_grid(80, 24)
+    footer(mut g3, a, s, footer_rect(80, 24))
+    let row3 = row_text(g3, 23)
+    assert row3.starts_with("Copied abc123")
+    assert row3.ends_with("0/0")
+    assert terminal.cell_style(g3, 0, 23).fg == s.theme.accent.fg
+    assert !g3.cursor_visible
+}
+
+test "footer reports document file and percentage" {
+    let a = test_app(80, 24)
+    a.focus = .Doc
+    a.docs.push(test_doc())
+    let s = test_scene(false)
+    let g = terminal.new_grid(80, 24)
+    footer(mut g, a, s, footer_rect(80, 24))
+    let row = row_text(g, 23)
+    assert row.ends_with("file 2/4  38%")
+    assert terminal.cell_style(g, 79, 23).fg == s.theme.strong.fg
+}
+
+test "blank centres title and wraps detail only" {
+    let s = test_scene(false)
+    let g = terminal.new_grid(30, 8)
+    let r = phig.layout.Rect { x: 0, y: 0, w: 30, h: 8 }
+    blank(mut g, s, r, "Empty", "one two three four five six seven eight nine ten")
+    assert row_text(g, 0) == " ".repeat(30)
+    assert row_text(g, 1) == " ".repeat(30)
+    assert row_text(g, 2).starts_with("            Empty")
+    let title = terminal.cell_style(g, 12, 2)
+    assert title.fg == s.theme.muted.fg
+    assert terminal.attr_has(title.attr, terminal.ATTR_BOLD)
+    assert row_text(g, 3).starts_with(" one two three four five six ")
+    assert row_text(g, 4).starts_with("     seven eight nine ten   ")
+    assert row_text(g, 5) == " ".repeat(30)
+    assert row_text(g, 7) == " ".repeat(30)
+    let detail = terminal.cell_style(g, 1, 3)
+    assert detail.fg == s.theme.muted.fg
+    assert !terminal.attr_has(detail.attr, terminal.ATTR_BOLD)
+}
+
+test "blank handles narrow widths and long words without overflow" {
+    let s = test_scene(false)
+    for w in 1..21 {
+        let g = terminal.new_grid(w, 6)
+        let r = phig.layout.Rect { x: 0, y: 0, w, h: 6 }
+        blank(mut g, s, r, "A very long title", "abcdefghijklmnop short")
+        for y in 0..6 {
+            assert std.text.str_width(row_text(g, y)) == w
+        }
+    }
+}
+
+test "ascii header and footer are entirely one-column ascii" {
+    let s = test_scene(true)
+    let a = test_app(80, 24)
+    a.changes.status = .Some(test_status(4, 2, 1))
+    a.history.feed.loading = true
+    let g = terminal.new_grid(80, 24)
+    header(mut g, a, s, header_rect(80))
+    footer(mut g, a, s, footer_rect(80, 24))
+    let header_row = row_text(g, 0)
+    let footer_row = row_text(g, 23)
+    assert header_row.contains("+2 -1")
+    assert terminal.cell_text(g, 79, 0) == spinner_glyph(s)
+    for c in header_row.chars() { assert c < 128 }
+    for c in footer_row.chars() { assert c < 128 }
+}
+
+test "mono header and footer keep meaning in attributes" {
+    let s = test_scene_depth(.Mono, true, false)
+    let a = test_app(80, 24)
+    a.tab = .History
+    let g = terminal.new_grid(80, 24)
+    header(mut g, a, s, header_rect(80))
+    footer(mut g, a, s, footer_rect(80, 24))
+    let active = terminal.cell_style(g, 0, 0)
+    assert active.fg is .Default && active.bg is .Default
+    assert terminal.attr_has(active.attr, terminal.ATTR_BOLD)
+    assert terminal.attr_has(active.attr, terminal.ATTR_UNDERLINE)
+    let key = terminal.cell_style(g, 0, 23)
+    assert key.fg is .Default && key.bg is .Default
+    assert terminal.attr_has(key.attr, terminal.ATTR_BOLD)
+    let word = terminal.cell_style(g, 2, 23)
+    assert word.fg is .Default
+    assert terminal.attr_has(word.attr, terminal.ATTR_DIM)
+}
+
+priv fn check_sweep(s: phig.view.paint.Scene) {
+    for w in 1..201 {
+        let a = test_app(w, 2)
+        a.tab = .Changes
+        a.changes.status = .Some(test_status(4, 2, 1))
+        a.history.label = "all refs"
+        a.history.feed.loading = true
+        let g = terminal.new_grid(w, 2)
+        header(mut g, a, s, header_rect(w))
+        footer(mut g, a, s, footer_rect(w, 2))
+        let hrow = row_text(g, 0)
+        let frow = row_text(g, 1)
+        assert std.text.str_width(hrow) == w
+        assert std.text.str_width(frow) == w
+        if w >= 11 {
+            assert hrow.contains("3 Changes 4")
+        } else {
+            assert hrow.contains("3")
+        }
+        if w >= 12 {
+            assert frow.starts_with("? help")
+            assert frow.ends_with("1/4")
+        }
+    }
+}
+
+test "header and footer fit every width from 1 to 200 in every mode" {
+    check_sweep(test_scene(false))
+    check_sweep(test_scene(true))
+    check_sweep(test_scene_depth(.Mono, true, false))
+}
+
+test "standard sizes read back cleanly in every mode" {
+    let scenes: [phig.view.paint.Scene; 3] = [
+        test_scene(false), test_scene(true), test_scene_depth(.Mono, true, false)
+    ]
+    let sizes: [(u64, u64); 4] = [(60, 16), (80, 24), (120, 40), (30, 12)]
+    for s in scenes {
+        for sz in sizes {
+            let w = sz.0
+            let h = sz.1
+            let a = test_app(w, h)
+            a.tab = .Changes
+            a.changes.status = .Some(test_status(4, 2, 1))
+            let g = terminal.new_grid(w, h)
+            header(mut g, a, s, header_rect(w))
+            footer(mut g, a, s, footer_rect(w, h))
+            let hrow = row_text(g, 0)
+            let frow = row_text(g, h - 1)
+            assert std.text.str_width(hrow) == w
+            assert std.text.str_width(frow) == w
+            assert hrow.contains("3 Changes 4")
+            assert hrow.contains("phig")
+            assert hrow.contains("main")
+            assert frow.ends_with("1/4")
+            for c in hrow.chars() {
+                if s.theme.ascii { assert c < 128 }
+            }
+            for c in frow.chars() {
+                if s.theme.ascii { assert c < 128 }
+            }
+        }
+    }
+}
+
+test "repository name takes the last path component" {
+    let s = test_scene(false)
+    let a = test_app(80, 24)
+    a.repo.root = test_path("/tmp/project/")
+    let g = terminal.new_grid(80, 24)
+    header(mut g, a, s, header_rect(80))
+    let row = row_text(g, 0)
+    assert row.contains("project")
+    assert !row.contains("/tmp/project")
+    a.repo.root = test_path("/")
+    let g2 = terminal.new_grid(80, 24)
+    header(mut g2, a, s, header_rect(80))
+    assert std.text.str_width(row_text(g2, 0)) == 80
+}
