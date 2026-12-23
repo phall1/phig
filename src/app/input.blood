@@ -190,6 +190,7 @@ priv fn App.mouse_picker(mut a: App, move p: Picker, kind: MouseKind, x: u64, y:
         a.overlay = .Picker { picker: move p }
         return
     }
+    let inside = phig.view.overlay.picker_contains(a.cols, a.rows, p, x, y)
     a.overlay = .Picker { picker: move p }
     let hit = phig.view.overlay.picker_row_at(a, x, y)
     match move std.mem.replace(mut a.overlay, .None) {
@@ -197,6 +198,8 @@ priv fn App.mouse_picker(mut a: App, move p: Picker, kind: MouseKind, x: u64, y:
             let chosen = picker
             chosen.cursor.at = i
             a.choose(move chosen)
+        } else if inside {
+            a.overlay = .Picker { picker }
         }
         _ => {}
     }

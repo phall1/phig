@@ -773,3 +773,15 @@ test "backspace in an empty search keeps the prompt open and escape closes it" {
     a.press(phig.keys.Key { code: terminal.KEY_ESCAPE })
     assert a.overlay is .None
 }
+
+test "clicking inside a picker off the choices keeps it open; a click outside dismisses" {
+    let a = test_app(60, 16)
+    a.act(.Palette)
+    assert a.overlay is .Picker { .. }
+    a.mouse(.Click, 10, 3)
+    assert a.overlay is .Picker { .. }
+    a.mouse(.Click, 2, 1)
+    assert a.overlay is .Picker { .. }
+    a.mouse(.Click, 0, 0)
+    assert a.overlay is .None
+}
