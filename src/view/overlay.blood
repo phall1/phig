@@ -1,5 +1,684 @@
 /// Help, pickers, search and errors.
 namespace phig.view.overlay
 
+priv const HELP_HINT: str = "Any key runs it · Esc closes"
+priv const MAX_HELP_COLS: u64 = 3
+priv const HELP_GAP: u64 = 3
+priv const KEY_GAP: u64 = 2
+priv const PICKER_MAX_W: u64 = 90
+priv const PICKER_MAX_CHOICES: u64 = 12
+priv const PICKER_MIN_CHOICES: u64 = 2
+
+@derive(Copy)
+priv struct HelpRow {
+    /// 0 blank, 1 section title, 2 command.
+    pub kind: u8
+    pub value: u64
+}
+
+priv struct HelpPlan {
+    pub cols: u64
+    pub key_w: u64
+    pub label_w: u64
+    pub col_w: u64
+    pub col_gap: u64
+    pub content_w: u64
+    pub height: u64
+    pub hint_row: u64
+    pub rows: u64
+    pub columns: Vec<Vec<HelpRow>>
+}
+
+priv struct Surface {
+    pub box: phig.layout.Rect
+    pub content: phig.layout.Rect
+    pub framed: bool
+}
+
+priv struct PickerLayout {
+    pub surface: Surface
+    pub visible: u64
+    pub top: u64
+}
+
 /// Draws whichever overlay is open over the finished frame.
-pub fn draw(mut g: terminal.Grid, a: phig.app.App, s: phig.view.paint.Scene) {}
+pub fn draw(mut g: terminal.Grid, a: phig.app.App, s: phig.view.paint.Scene) {
+    match a.overlay {
+        .Help { top } => draw_help(mut g, a, s, top),
+        .Picker { picker } => draw_picker(mut g, s, picker),
+        .None => ()
+        .Search { .. } => ()
+    }
+}
+
+/// The full scrollable row count of the help sheet at `cols` columns.
+pub fn help_rows(a: phig.app.App, cols: u64) -> u64 { help_plan(a, cols).rows }
+
+/// How many picker choices fit at `cols` by `rows`, for paging and mouse hits.
+pub fn picker_rows(cols: u64, rows: u64, total: u64) -> u64 {
+    if cols < 4 || rows < 2 { return 0 }
+    let want = std.num.clamp(total, PICKER_MIN_CHOICES, PICKER_MAX_CHOICES)
+    if cols >= 10 && rows >= 9 { std.num.min(want, rows - 7) } else { std.num.min(want, rows - 1) }
+}
+
+/// The choice index under `(x, y)`, or `None` outside the picker's list rows.
+pub fn picker_row_at(a: phig.app.App, x: u64, y: u64) -> Option<u64> {
+    match a.overlay {
+        .Picker { picker } => picker_hit(a.cols, a.rows, picker, x, y)
+        _ => .None
+    }
+}
+
+priv fn picker_hit(cols: u64, rows: u64, picker: phig.app.Picker, x: u64, y: u64) -> Option<u64> {
+    let .Some(layout) = picker_layout(cols, rows, picker) else { return .None }
+    if !phig.layout.Rect.contains(layout.surface.content, x, y) { return .None }
+    let first = layout.surface.content.y + 1
+    if y < first || y >= first + layout.visible { return .None }
+    let idx = layout.top + (y - first)
+    if idx < picker.choices.len() { .Some(idx) } else { .None }
+}
+
+priv fn group_index(g: phig.actions.Group) -> u64 {
+    match g {
+        .Move => 0
+        .Open => 1
+        .Views => 2
+        .Diff => 3
+        .Find => 4
+        .Compare => 5
+        .Other => 6
+    }
+}
+
+priv fn group_title(index: u64) -> str {
+    match index {
+        0 => "Move"
+        1 => "Open"
+        2 => "Views"
+        3 => "Diff"
+        4 => "Find"
+        5 => "Compare"
+        _ => "Other"
+    }
+}
+
+/// The first two effective key labels, or `·` when the command has no key.
+priv fn help_keys(a: phig.app.App, cmd: phig.actions.Command) -> (str, bool) {
+    let primary = a.bindings.label(cmd.action)
+    if primary.is_empty() { return ("·", false) }
+    let extra: str = ""
+    for raw in cmd.keys {
+        let .Some(key) = phig.keys.parse(raw) else { continue }
+        let .Some(act) = a.bindings.action(key) else { continue }
+        if act != cmd.action { continue }
+        let label = key.label()
+        if label.is_empty() || label == primary { continue }
+        extra = label
+        break
+    }
+    if extra.is_empty() { return (primary, true) }
+    primary.push(" ")
+    primary.push(extra)
+    (primary, true)
+}
+
+priv fn help_available(cols: u64) -> u64 {
+    if cols >= 10 { cols - 8 } else if cols >= 4 { cols } else { 0 }
+}
+
+priv fn help_measure(a: phig.app.App) -> (u64, u64) {
+    let key_w: u64 = 1
+    let label_w: u64 = 0
+    for i in 0..a.commands.len() {
+        let cmd = a.commands[i]
+        let pair = help_keys(a, cmd)
+        let kw = phig.view.paint.width(pair.0)
+        if kw > key_w { key_w = kw }
+        let lw = phig.view.paint.width(cmd.label)
+        if lw > label_w { label_w = lw }
+    }
+    (key_w, label_w)
+}
+
+priv fn help_geometry(cols: u64, key_w: u64, label_w: u64, empty: bool) -> HelpPlan {
+    let avail = help_available(cols)
+    let natural_raw = key_w + KEY_GAP + label_w
+    let natural = std.num.max(natural_raw, phig.view.paint.width(HELP_HINT))
+    let count: u64 = MAX_HELP_COLS
+    if empty { count = 1 }
+    while count > 1 && count * natural + (count - 1) * HELP_GAP > avail { count -= 1 }
+    if count == 1 {
+        let col_w = std.num.min(natural, avail)
+        let key_eff = if col_w > key_w + KEY_GAP { key_w } else { std.num.min(key_w, col_w) }
+        let label_eff = if col_w > key_eff + KEY_GAP { std.num.min(label_w, col_w - key_eff - KEY_GAP) } else { 0 }
+        HelpPlan {
+            cols: 1, key_w: key_eff, label_w: label_eff, col_w, col_gap: HELP_GAP, content_w: col_w,
+            height: 0, hint_row: 0, rows: 0, columns: []
+        }
+    } else {
+        let content_w = count * natural + (count - 1) * HELP_GAP
+        HelpPlan {
+            cols: count, key_w, label_w, col_w: natural, col_gap: HELP_GAP, content_w,
+            height: 0, hint_row: 0, rows: 0, columns: []
+        }
+    }
+}
+
+priv fn shortest_column(heights: [u64; 3], count: u64) -> u64 {
+    let best: u64 = 0
+    let best_h: u64 = heights[0]
+    for j in 1..count {
+        if heights[j] < best_h {
+            best = j
+            best_h = heights[j]
+        }
+    }
+    best
+}
+
+priv fn tallest_column(heights: [u64; 3], count: u64) -> u64 {
+    let top: u64 = 0
+    for j in 0..count {
+        if heights[j] > top { top = heights[j] }
+    }
+    top
+}
+
+priv fn fill_help_columns(
+    mut columns: Vec<Vec<HelpRow>>,
+    heights: [u64; 3],
+    groups: Vec<Vec<u64>>,
+) -> [u64; 3] {
+    let hs: [u64; 3] = [heights[0], heights[1], heights[2]]
+    for g in 0..7 {
+        if groups[g].is_empty() { continue }
+        let target = shortest_column(hs, columns.len())
+        if hs[target] > 0 {
+            columns[target].push(HelpRow { kind: 0, value: 0 })
+            hs[target] += 1
+        }
+        columns[target].push(HelpRow { kind: 1, value: g })
+        hs[target] += 1
+        for idx in groups[g] {
+            columns[target].push(HelpRow { kind: 2, value: idx })
+            hs[target] += 1
+        }
+    }
+    hs
+}
+
+priv fn help_plan(a: phig.app.App, cols: u64) -> HelpPlan {
+    let measured = help_measure(a)
+    let plan = help_geometry(cols, measured.0, measured.1, a.commands.len() == 0)
+    let groups: Vec<Vec<u64>> = []
+    for _ in 0..7 { groups.push([]) }
+    for i in 0..a.commands.len() {
+        let g = group_index(a.commands[i].group)
+        groups[g].push(i)
+    }
+    let columns: Vec<Vec<HelpRow>> = []
+    for _ in 0..plan.cols { columns.push([]) }
+    let heights: [u64; 3] = [0; 3]
+    let filled_heights = fill_help_columns(mut columns, heights, groups)
+    let height = tallest_column(filled_heights, plan.cols)
+    plan.columns = columns
+    plan.height = height
+    if height == 0 {
+        plan.rows = 1
+        plan.hint_row = 0
+    } else {
+        plan.rows = height + 2
+        plan.hint_row = height + 1
+    }
+    plan
+}
+
+priv fn draw_help(mut g: terminal.Grid, a: phig.app.App, s: phig.view.paint.Scene, top: u64) {
+    let cols = g.cols
+    let rows = g.rows
+    let plan = help_plan(a, cols)
+    if cols >= 10 && rows >= 9 {
+        let box_w = plan.content_w + 4
+        let max_h = rows - 2
+        let box_h = std.num.min(plan.rows + 4, max_h)
+        let x = (cols - box_w) / 2
+        let y = (rows - box_h) / 2
+        let surf = Surface {
+            box: phig.layout.Rect { x, y, w: box_w, h: box_h },
+            content: phig.layout.Rect { x: x + 2, y: y + 2, w: box_w - 4, h: box_h - 4 },
+            framed: true,
+        }
+        paint_surface(mut g, s, surf)
+        draw_help_rows(mut g, a, s, plan, surf.content, top)
+    } else if cols >= 4 && rows >= 2 {
+        let surf = Surface {
+            box: phig.layout.Rect { x: 0, y: 0, w: cols, h: rows },
+            content: phig.layout.Rect { x: 0, y: 0, w: cols, h: rows },
+            framed: false,
+        }
+        paint_surface(mut g, s, surf)
+        draw_help_rows(mut g, a, s, plan, surf.content, top)
+    }
+}
+
+priv fn draw_help_rows(
+    mut g: terminal.Grid,
+    a: phig.app.App,
+    s: phig.view.paint.Scene,
+    plan: HelpPlan,
+    r: phig.layout.Rect,
+    requested: u64,
+) {
+    if r.h == 0 || r.w == 0 { return }
+    let max_top = if plan.rows > r.h { plan.rows - r.h } else { 0 }
+    let top = std.num.min(requested, max_top)
+    draw_help_columns(mut g, a, s, plan, r, top)
+    let hint_row = plan.hint_row
+    if top <= hint_row && hint_row < top + r.h {
+        let y = r.y + (hint_row - top)
+        let muted = phig.view.paint.on(s.theme.muted, s.theme.overlay_bg)
+        let _ = phig.view.paint.put(mut g, s.theme, r.x, y, r.w, HELP_HINT, muted)
+    }
+}
+
+priv fn draw_help_columns(
+    mut g: terminal.Grid,
+    a: phig.app.App,
+    s: phig.view.paint.Scene,
+    plan: HelpPlan,
+    r: phig.layout.Rect,
+    top: u64,
+) {
+    let bg = s.theme.overlay_bg
+    let title_st = phig.view.paint.on(s.theme.accent, bg)
+    let key_st = phig.view.paint.on(s.theme.strong, bg)
+    let text_st = phig.view.paint.on(s.theme.text, bg)
+    let muted_st = phig.view.paint.on(s.theme.muted, bg)
+    for c in 0..plan.cols {
+        let cx = r.x + c * (plan.col_w + plan.col_gap)
+        if cx >= r.x + r.w { break }
+        let col_max = std.num.min(plan.col_w, r.x + r.w - cx)
+        let col_rows = plan.columns[c]
+        for i in 0..r.h {
+            let row_idx = top + i
+            if row_idx >= col_rows.len() { break }
+            let row = col_rows[row_idx]
+            if row.kind == 0 { continue }
+            let y = r.y + i
+            if row.kind == 1 {
+                let _ = phig.view.paint.put(mut g, s.theme, cx, y, col_max, group_title(row.value), title_st)
+                continue
+            }
+            draw_help_command(mut g, a, s, plan, r, cx, y, col_max, row.value, key_st, text_st, muted_st)
+        }
+    }
+}
+
+priv fn draw_help_command(
+    mut g: terminal.Grid,
+    a: phig.app.App,
+    s: phig.view.paint.Scene,
+    plan: HelpPlan,
+    r: phig.layout.Rect,
+    cx: u64,
+    y: u64,
+    col_max: u64,
+    index: u64,
+    key_st: terminal.Style,
+    text_st: terminal.Style,
+    muted_st: terminal.Style,
+) {
+    let cmd = a.commands[index]
+    let pair = help_keys(a, cmd)
+    let keys = pair.0
+    let bound = pair.1
+    let kw = std.num.min(plan.key_w, col_max)
+    if kw > 0 {
+        let st = if bound { key_st } else { muted_st }
+        let _ = phig.view.paint.put(mut g, s.theme, cx, y, kw, keys, st)
+    }
+    if plan.label_w == 0 || col_max <= plan.key_w + KEY_GAP { return }
+    let lx = cx + plan.key_w + KEY_GAP
+    let lmax = std.num.min(plan.label_w, col_max - plan.key_w - KEY_GAP)
+    if lmax == 0 || lx >= r.x + r.w { return }
+    let st = if bound { text_st } else { muted_st }
+    let _ = phig.view.paint.put(mut g, s.theme, lx, y, lmax, cmd.label, st)
+}
+
+priv fn paint_surface(mut g: terminal.Grid, s: phig.view.paint.Scene, surf: Surface) {
+    let bg = s.theme.overlay_bg
+    let fill = terminal.Style { fg: .Default, bg, attr: terminal.ATTR_NONE }
+    let b = surf.box
+    if surf.framed {
+        if b.w < 2 || b.h < 2 { return }
+        terminal.clear_rect(mut g, terminal.rect(b.x + 1, b.y + 1, b.w - 2, b.h - 2), fill)
+        draw_frame(mut g, s, b)
+    } else {
+        if b.w == 0 || b.h == 0 { return }
+        terminal.clear_rect(mut g, terminal.rect(b.x, b.y, b.w, b.h), fill)
+    }
+}
+
+priv fn draw_frame(mut g: terminal.Grid, s: phig.view.paint.Scene, r: phig.layout.Rect) {
+    if r.w < 2 || r.h < 2 { return }
+    let style = phig.view.paint.on(s.theme.faint, s.theme.overlay_bg)
+    if !s.theme.ascii {
+        terminal.draw_box(mut g, terminal.rect(r.x, r.y, r.w, r.h), .Rounded, style)
+        return
+    }
+    let x1 = r.x + r.w - 1
+    let y1 = r.y + r.h - 1
+    phig.view.paint.glyph(mut g, r.x, r.y, '+', style)
+    phig.view.paint.glyph(mut g, x1, r.y, '+', style)
+    phig.view.paint.glyph(mut g, r.x, y1, '+', style)
+    phig.view.paint.glyph(mut g, x1, y1, '+', style)
+    for x in r.x + 1..x1 {
+        phig.view.paint.glyph(mut g, x, r.y, '-', style)
+        phig.view.paint.glyph(mut g, x, y1, '-', style)
+    }
+    for y in r.y + 1..y1 {
+        phig.view.paint.glyph(mut g, r.x, y, '|', style)
+        phig.view.paint.glyph(mut g, x1, y, '|', style)
+    }
+}
+
+priv fn picker_top(picker: phig.app.Picker, visible: u64) -> u64 {
+    if visible == 0 { return 0 }
+    let max_top = if picker.choices.len() > visible { picker.choices.len() - visible } else { 0 }
+    std.num.min(picker.cursor.top, max_top)
+}
+
+priv fn picker_layout(cols: u64, rows: u64, picker: phig.app.Picker) -> Option<PickerLayout> {
+    if cols < 4 || rows < 2 { return .None }
+    if cols >= 10 && rows >= 9 {
+        let want = std.num.clamp(picker.total, PICKER_MIN_CHOICES, PICKER_MAX_CHOICES)
+        let box_w = std.num.min(cols - 4, PICKER_MAX_W)
+        let max_h = rows - 2
+        let box_h = std.num.min(5 + want, max_h)
+        let x = (cols - box_w) / 2
+        let max_y = rows - box_h - 1
+        let y = std.num.min(rows / 3, max_y)
+        let visible = box_h - 5
+        let top = picker_top(picker, visible)
+        .Some(PickerLayout {
+            surface: Surface {
+                box: phig.layout.Rect { x, y, w: box_w, h: box_h },
+                content: phig.layout.Rect { x: x + 2, y: y + 2, w: box_w - 4, h: box_h - 4 },
+                framed: true,
+            },
+            visible, top,
+        })
+    } else {
+        let want = std.num.clamp(picker.total, PICKER_MIN_CHOICES, PICKER_MAX_CHOICES)
+        let visible = std.num.min(want, rows - 1)
+        let top = picker_top(picker, visible)
+        .Some(PickerLayout {
+            surface: Surface {
+                box: phig.layout.Rect { x: 0, y: 0, w: cols, h: rows },
+                content: phig.layout.Rect { x: 0, y: 0, w: cols, h: rows },
+                framed: false,
+            },
+            visible, top,
+        })
+    }
+}
+
+priv fn draw_picker(mut g: terminal.Grid, s: phig.view.paint.Scene, picker: phig.app.Picker) {
+    let .Some(layout) = picker_layout(g.cols, g.rows, picker) else { return }
+    paint_surface(mut g, s, layout.surface)
+    draw_prompt(mut g, s, picker, layout)
+    if picker.choices.is_empty() {
+        draw_picker_empty(mut g, s, picker, layout)
+    } else {
+        draw_choices(mut g, s, picker, layout)
+    }
+}
+
+priv fn prompt_count_cap(width: u64, count_text: str) -> u64 {
+    if width < 8 { return 0 }
+    std.num.min(phig.view.paint.width(count_text), width / 3)
+}
+
+priv fn draw_prompt(mut g: terminal.Grid, s: phig.view.paint.Scene, picker: phig.app.Picker, layout: PickerLayout) {
+    let r = layout.surface.content
+    if r.w == 0 || r.h == 0 { return }
+    let bg = s.theme.overlay_bg
+    let y = r.y
+    let accent = phig.view.paint.on(s.theme.accent, bg)
+    let _ = phig.view.paint.put(mut g, s.theme, r.x, y, 1, ">", accent)
+    let count_text = "${picker.choices.len()} of ${picker.total}"
+    let count_cap = prompt_count_cap(r.w, count_text)
+    let qx = r.x + 2
+    let query_limit = if count_cap > 0 { r.x + r.w - count_cap - 1 } else { r.x + r.w }
+    let qmax = if query_limit > qx { query_limit - qx } else { 0 }
+    draw_query(mut g, s, picker, r, qx, qmax)
+    if count_cap > 0 {
+        let muted = phig.view.paint.on(s.theme.muted, bg)
+        let cx = r.x + r.w - count_cap
+        let _ = phig.view.paint.put(mut g, s.theme, cx, y, count_cap, count_text, muted)
+    }
+}
+
+priv fn draw_query(
+    mut g: terminal.Grid,
+    s: phig.view.paint.Scene,
+    picker: phig.app.Picker,
+    r: phig.layout.Rect,
+    qx: u64,
+    qmax: u64,
+) {
+    let bg = s.theme.overlay_bg
+    let y = r.y
+    if picker.query.is_empty() {
+        let placeholder = match picker.kind {
+            .Commands => "Type a command"
+            .Files => "Type part of a path"
+            .CompareWith => "Compare with which branch, tag or commit?"
+        }
+        if qmax > 0 {
+            let muted = phig.view.paint.on(s.theme.muted, bg)
+            let _ = phig.view.paint.put(mut g, s.theme, qx, y, qmax, placeholder, muted)
+        }
+        set_query_cursor(mut g, r, qx, y)
+        return
+    }
+    let start = suffix_start(picker.query, qmax)
+    let tail: view str = picker.query[start..]
+    let tw = phig.view.paint.width(tail)
+    if qmax > 0 {
+        let text_st = phig.view.paint.on(s.theme.text, bg)
+        let _ = phig.view.paint.put(mut g, s.theme, qx, y, qmax, tail, text_st)
+    }
+    set_query_cursor(mut g, r, qx + std.num.min(tw, qmax), y)
+}
+
+priv fn set_query_cursor(mut g: terminal.Grid, r: phig.layout.Rect, col: u64, y: u64) {
+    if r.w == 0 || r.h == 0 { return }
+    let cx = std.num.min(col, r.x + r.w - 1)
+    terminal.set_cursor(mut g, cx, y, true)
+}
+
+priv fn draw_picker_empty(mut g: terminal.Grid, s: phig.view.paint.Scene, picker: phig.app.Picker, layout: PickerLayout) {
+    let r = layout.surface.content
+    if r.h < 2 || r.w == 0 { return }
+    let bg = s.theme.overlay_bg
+    let y = r.y + 1
+    let text_st = phig.view.paint.on(s.theme.text, bg)
+    let msg = if picker.query.is_empty() { "Nothing matches" } else { "Nothing matches “${picker.query}”" }
+    let _ = phig.view.paint.put(mut g, s.theme, r.x, y, r.w, msg, text_st)
+    if r.h >= 3 && layout.visible >= 2 {
+        let muted = phig.view.paint.on(s.theme.muted, bg)
+        let _ = phig.view.paint.put(mut g, s.theme, r.x, y + 1, r.w, "Ctrl+U clears", muted)
+    }
+}
+
+priv fn draw_choices(mut g: terminal.Grid, s: phig.view.paint.Scene, picker: phig.app.Picker, layout: PickerLayout) {
+    let r = layout.surface.content
+    if r.h < 2 || r.w == 0 { return }
+    let first_y = r.y + 1
+    for i in 0..layout.visible {
+        let idx = layout.top + i
+        if idx >= picker.choices.len() { break }
+        let y = first_y + i
+        if y >= r.y + r.h { break }
+        let selected = idx == picker.cursor.at
+        draw_choice(mut g, s, picker.kind, picker.choices[idx], selected, r.x, y, r.w)
+    }
+}
+
+priv fn row_bg(s: phig.view.paint.Scene, selected: bool) -> terminal.Color {
+    if !selected { return s.theme.overlay_bg }
+    if s.theme.cursor_bg is .Default { s.theme.overlay_bg } else { s.theme.cursor_bg }
+}
+
+priv fn found_style(s: phig.view.paint.Scene, bg: terminal.Color) -> terminal.Style {
+    let found = s.theme.found
+    terminal.Style { fg: found.fg, bg, attr: terminal.attr_with(found.attr, terminal.ATTR_BOLD) }
+}
+
+priv fn draw_choice(
+    mut g: terminal.Grid,
+    s: phig.view.paint.Scene,
+    kind: phig.app.PickerKind,
+    choice: phig.app.Choice,
+    selected: bool,
+    x: u64,
+    y: u64,
+    w: u64,
+) {
+    let bg = row_bg(s, selected)
+    if selected && bg != s.theme.overlay_bg {
+        let fill = terminal.Style { fg: .Default, bg, attr: terminal.ATTR_NONE }
+        terminal.clear_rect(mut g, terminal.rect(x, y, w, 1), fill)
+    }
+    if w == 0 { return }
+    if selected {
+        let st = phig.view.paint.on(s.theme.accent, bg)
+        phig.view.paint.glyph(mut g, x, y, s.theme.glyphs.cursor, st)
+    }
+    if w <= 2 { return }
+    let avail = w - 2
+    let detail_text = choice.detail
+    let raw_detail = phig.view.paint.width(detail_text)
+    let detail_w = std.num.min(raw_detail, avail / 3)
+    let gap: u64 = if detail_w > 0 { 1 } else { 0 }
+    let label_max = avail - detail_w - gap
+    let lx = x + 2
+    if label_max > 0 {
+        let base = phig.view.paint.on(s.theme.text, bg)
+        let mark = found_style(s, bg)
+        let cut_front = kind is .Files
+        draw_marked(mut g, s, lx, y, label_max, choice.label, choice.spans, base, mark, cut_front)
+    }
+    if detail_w > 0 {
+        let muted = phig.view.paint.on(s.theme.muted, bg)
+        let dx = x + w - detail_w
+        let _ = phig.view.paint.put(mut g, s.theme, dx, y, detail_w, detail_text, muted)
+    }
+}
+
+priv fn ellipsis_width(glyph: u32) -> u64 {
+    let ch = std.text.Char.check(glyph) ?? std.text.Char(63)
+    let w = std.text.char_width(ch)
+    if w == 0 { 1 } else { w }
+}
+
+priv fn prefix_end(s: str, max: u64) -> u64 {
+    let at: u64 = 0
+    let used: u64 = 0
+    while at < s.len() {
+        let next = std.text.next_grapheme(s, at)
+        let w = std.text.grapheme_width(s[at..next])
+        if w > max - used { break }
+        used += w
+        at = next
+    }
+    at
+}
+
+priv fn suffix_start(s: str, max: u64) -> u64 {
+    let at: u64 = s.len()
+    let used: u64 = 0
+    while at > 0 {
+        let prev = std.text.prev_grapheme(s, at)
+        let w = std.text.grapheme_width(s[prev..at])
+        if w > max - used { break }
+        used += w
+        at = prev
+    }
+    at
+}
+
+priv fn draw_marked(
+    mut g: terminal.Grid,
+    s: phig.view.paint.Scene,
+    x: u64,
+    y: u64,
+    max_w: u64,
+    text: str,
+    spans: Vec<(u64, u64)>,
+    base: terminal.Style,
+    mark: terminal.Style,
+    cut_front: bool,
+) {
+    if max_w == 0 || text.is_empty() { return }
+    let total = phig.view.paint.width(text)
+    if total <= max_w {
+        let _ = paint_marked(mut g, x, y, max_w, text, 0, text.len(), spans, base, mark)
+        return
+    }
+    let glyph = s.theme.glyphs.ellipsis
+    let gw = ellipsis_width(glyph)
+    if gw > max_w { return }
+    let budget = max_w - gw
+    if cut_front {
+        let start = suffix_start(text, budget)
+        phig.view.paint.glyph(mut g, x, y, glyph, base)
+        let _ = paint_marked(mut g, x + gw, y, budget, text, start, text.len(), spans, base, mark)
+    } else {
+        let end = prefix_end(text, budget)
+        let col = paint_marked(mut g, x, y, max_w, text, 0, end, spans, base, mark)
+        phig.view.paint.glyph(mut g, col, y, glyph, base)
+    }
+}
+
+priv fn span_hits(spans: Vec<(u64, u64)>, from: u64, to: u64) -> bool {
+    for sp in spans {
+        if sp.0 < sp.1 && sp.0 < to && sp.1 > from { return true }
+    }
+    false
+}
+
+priv fn paint_marked(
+    mut g: terminal.Grid,
+    x: u64,
+    y: u64,
+    max_w: u64,
+    text: str,
+    from: u64,
+    to: u64,
+    spans: Vec<(u64, u64)>,
+    base: terminal.Style,
+    mark: terminal.Style,
+) -> u64 {
+    if from >= to { return x }
+    let col = x
+    let i = from
+    while i < to {
+        let e = std.num.min(std.text.next_grapheme(text, i), to)
+        let hit = span_hits(spans, i, e)
+        let j = e
+        while j < to {
+            let n = std.num.min(std.text.next_grapheme(text, j), to)
+            if span_hits(spans, j, n) != hit { break }
+            j = n
+        }
+        if col < x + max_w {
+            let rem = x + max_w - col
+            let st = if hit { mark } else { base }
+            col = terminal.put_str_clipped(mut g, col, y, rem, text[i..j], st)
+        }
+        i = j
+    }
+    col
+}
