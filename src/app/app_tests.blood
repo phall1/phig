@@ -302,6 +302,11 @@ test "the all-files picker reuses cached paths for the same revision" {
     }
     assert filled
     a.press(phig.keys.Key { code: terminal.KEY_ESCAPE })
+    a.act(.Refresh)
+    let _ = a.take_jobs()
+    a.act(.FilePicker)
+    assert a.take_jobs().len() == 1
+    a.press(phig.keys.Key { code: terminal.KEY_ESCAPE })
     a.files.rev = "HEAD~1"
     a.act(.FilePicker)
     let jobs = a.take_jobs()
@@ -445,4 +450,14 @@ test "any order of actions at any size leaves the cursors in range" (seed: u64) 
         assert rows == 0 || a.list_cursor().at < rows
         assert a.list_cursor().top <= a.list_cursor().at
     }
+}
+
+test "help never scrolls past its end, so the way back up starts at once" {
+    let a = test_app(80, 20)
+    a.act(.Help)
+    for _ in 0..40 { a.press(phig.keys.Key { code: terminal.KEY_PAGE_DOWN }) }
+    let end = phig.view.overlay.help_end(a, 80, 20)
+    assert end > 0 && a.overlay is .Help { top } && top == end
+    a.press(phig.keys.Key { code: 'g' })
+    assert a.overlay is .Help { top } && top == 0
 }

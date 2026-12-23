@@ -51,8 +51,15 @@ pub fn draw(mut g: terminal.Grid, a: phig.app.App, s: phig.view.paint.Scene) {
     }
 }
 
-/// The full scrollable row count of the help sheet at `cols` columns.
-pub fn help_rows(a: phig.app.App, cols: u64) -> u64 { help_plan(a, cols).rows }
+priv fn help_rows(a: phig.app.App, cols: u64) -> u64 { help_plan(a, cols).rows }
+
+/// The last row the help sheet can scroll to the top at `cols` by `rows`.
+pub fn help_end(a: phig.app.App, cols: u64, rows: u64) -> u64 {
+    let total = help_rows(a, cols)
+    let frame: u64 = if cols >= 10 && rows >= 9 { 6 } else { 0 }
+    let height = if rows > frame { std.num.min(rows - frame, total) } else { 0 }
+    total - height
+}
 
 /// How many picker choices fit at `cols` by `rows`, for paging and mouse hits.
 pub fn picker_rows(cols: u64, rows: u64, total: u64) -> u64 {

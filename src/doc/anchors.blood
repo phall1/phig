@@ -1,0 +1,403 @@
+/// Cursor anchors: capture, resolve and find the same row after relayout or refill.
+namespace phig.doc
+
+// ---------------------------------------------------------------------------------------------
+// Cursor anchoring across relayout and refill
+
+priv struct Anchor {
+    kind: RowKind = .Blank
+    a: u32 = 0
+    b: u32 = 0
+    file_index: u32 = NONE
+    path: Option<phig.domain.Path> = .None
+    raw_a: u32 = NONE
+    raw_b: u32 = NONE
+    line_no: u32 = 0
+    line_old: bool = false
+    line_kind: u8 = KIND_OTHER
+    hunk_old: u32 = 0
+    hunk_new: u32 = 0
+    hunk_ord: u64 = 0
+    hidden_ord: u64 = 0
+    hidden_first_raw: u32 = NONE
+    meta_id: u32 = 0
+    body_at: u32 = 0
+    source_line: u64 = 0
+    blame_line: u64 = 0
+    note_text: str = ""
+}
+priv fn capture_anchor(d: Doc) -> Option<Anchor> {
+    if d.rows.is_empty() { return .None }
+    let idx = std.num.min(d.cursor, d.rows.len() - 1)
+    let r = d.rows[idx]
+    let a = Anchor { kind: r.kind, a: r.a, b: r.b }
+    match r.kind {
+        .File | .FileStat => anchor_for_file(d, mut a, r.a),
+        .Hunk => capture_hunk(d, mut a, r.a),
+        .Line => capture_line(d, mut a, idx, r.a),
+        .Pair => capture_pair(d, mut a, idx, r),
+        .Note => capture_note(d, mut a, idx, r.a),
+        .Hidden => capture_hidden(d, mut a, idx),
+        .Meta => a.meta_id = r.a,
+        .Body => a.body_at = r.a,
+        .Source => a.source_line = r.a.to_u64(),
+        .Blame => capture_blame(d, mut a, r.a),
+        .Title => {}
+        .Stat => {}
+        .Blank => {}
+    }
+    .Some(a)
+}
+
+priv fn capture_hunk(d: Doc, mut a: Anchor, hi: u32) {
+    if hi.to_u64() >= d.diff.hunks.len() { return }
+    let hunk = d.diff.hunks[hi.to_u64()]
+    a.file_index = hunk.file
+    a.path = file_path_owned(d, hunk.file)
+    a.hunk_old = hunk.old_start
+    a.hunk_new = hunk.new_start
+    a.raw_a = hunk.header
+    if hunk.file.to_u64() < d.diff.files.len() {
+        let f = d.diff.files[hunk.file.to_u64()]
+        a.hunk_ord = hi.to_u64().saturating_sub(f.first_hunk.to_u64())
+    }
+}
+
+priv fn capture_line(d: Doc, mut a: Anchor, idx: u64, raw: u32) {
+    let fi = file_row_before(d, idx)
+    anchor_with_file(d, mut a, fi)
+    a.raw_a = raw
+    fill_line_identity(d, mut a, raw, false)
+}
+
+priv fn capture_pair(d: Doc, mut a: Anchor, idx: u64, r: Row) {
+    let fi = file_row_before(d, idx)
+    anchor_with_file(d, mut a, fi)
+    a.raw_a = r.a
+    a.raw_b = r.b
+    if r.b != NONE && r.b.to_u64() < d.diff.lines.len() {
+        fill_line_identity(d, mut a, r.b, false)
+    } else if r.a != NONE && r.a.to_u64() < d.diff.lines.len() {
+        fill_line_identity(d, mut a, r.a, true)
+    }
+}
+
+priv fn capture_note(d: Doc, mut a: Anchor, idx: u64, raw: u32) {
+    let fi = file_row_before(d, idx)
+    anchor_with_file(d, mut a, fi)
+    a.raw_a = raw
+    a.note_text = raw_line_text(d, raw)
+}
+
+priv fn capture_hidden(d: Doc, mut a: Anchor, idx: u64) {
+    let fi = file_row_before(d, idx)
+    anchor_with_file(d, mut a, fi)
+    let file_row = file_row_before(d, idx)
+    let count: u64 = 0
+    match file_row {
+        .Some(start) => {
+            for j in start..=idx {
+                if d.rows[j].kind is .Hidden { count += 1 }
+            }
+        }
+        .None => count = 1
+    }
+    if count > 0 {
+        a.hidden_ord = count - 1
+        a.hidden_first_raw = first_context_raw(d, a.file_index, a.hidden_ord)
+    }
+}
+
+priv fn capture_blame(d: Doc, mut a: Anchor, raw_idx: u32) {
+    a.a = raw_idx
+    if raw_idx.to_u64() < d.blame.len() {
+        let fl = d.blame[raw_idx.to_u64()].final_line
+        a.blame_line = if fl > 0 { fl } else { raw_idx.to_u64() + 1 }
+    } else {
+        a.blame_line = raw_idx.to_u64() + 1
+    }
+}
+
+priv fn anchor_for_file(d: Doc, mut a: Anchor, fi: u32) {
+    a.file_index = fi
+    a.path = file_path_owned(d, fi)
+}
+
+priv fn anchor_with_file(d: Doc, mut a: Anchor, fi: Option<u64>) {
+    match fi {
+        .Some(row) => {
+            let file_idx = d.rows[row].a
+            anchor_for_file(d, mut a, file_idx)
+        }
+        .None => {}
+    }
+}
+
+/// Fills line coordinates on `a` from patch line `raw`; `force_old` picks the old side.
+priv fn fill_line_identity(d: Doc, mut a: Anchor, raw: u32, force_old: bool) {
+    if raw.to_u64() >= d.diff.lines.len() { return }
+    let line = d.diff.lines[raw.to_u64()]
+    a.line_kind = line_kind_code(line.kind)
+    if force_old || line.kind is .Removed {
+        a.line_old = true
+        a.line_no = line.old_no
+    } else {
+        a.line_old = false
+        a.line_no = line.new_no
+    }
+}
+
+priv fn file_row_before(d: Doc, idx: u64) -> Option<u64> {
+    let i = idx
+    loop {
+        if d.rows[i].kind is .File { return .Some(i) }
+        if i == 0 { return .None }
+        i -= 1
+    }
+}
+
+priv fn file_path_owned(d: Doc, fi: u32) -> Option<phig.domain.Path> {
+    if fi.to_u64() >= d.diff.files.len() { return .None }
+    match d.diff.files[fi.to_u64()].path() {
+        .Some(p) => .Some(p.to_owned())
+        .None => .None
+    }
+}
+
+priv fn first_context_raw(d: Doc, fi: u32, ord: u64) -> u32 {
+    if fi.to_u64() >= d.diff.files.len() { return NONE }
+    let f = d.diff.files[fi.to_u64()]
+    let lines_len = d.diff.lines.len()
+    let end = std.num.min(f.end.to_u64(), lines_len)
+    let header = f.header.to_u64()
+    if header >= end { return NONE }
+    let run: u64 = 0
+    let i = header + 1
+    while i < end {
+        if d.diff.lines[i].kind is .Context {
+            let start = i
+            while i < end && d.diff.lines[i].kind is .Context { i += 1 }
+            if run == ord { return start.to_u32() }
+            run += 1
+        } else {
+            i += 1
+        }
+    }
+    NONE
+}
+
+priv fn resolve_anchor(d: Doc, anchor: Anchor) -> u64 {
+    match find_exact(d, anchor) {
+        .Some(i) => {
+            if restable(d.rows[i]) { return i }
+            return normalize_restable(d, i, 1)
+        }
+        .None => {}
+    }
+    if (anchor.kind is .Line || anchor.kind is .Pair) && anchor.line_kind == KIND_CONTEXT
+        && anchor.raw_a != NONE {
+        match find_hidden_for_context(d, anchor) {
+            .Some(i) => return i
+            .None => {}
+        }
+    }
+    let found = find_predecessor(d, anchor)
+    if found < d.rows.len() {
+        if restable(d.rows[found]) { return found }
+        return normalize_restable(d, found, -1)
+    }
+    0
+}
+
+priv fn path_matches_file(d: Doc, anchor: Anchor, fi: u32) -> bool {
+    if fi.to_u64() >= d.diff.files.len() { return false }
+    match anchor.path {
+        .Some(ap) => match d.diff.files[fi.to_u64()].path() {
+            .Some(vp) => std.bytes.eq(vp.bytes, ap.bytes)
+            .None => false
+        }
+        .None => fi == anchor.file_index
+    }
+}
+
+priv fn row_references_raw(row: Row, raw: u32) -> bool {
+    if raw == NONE { return false }
+    if row.kind is .Line { return row.a == raw }
+    if row.kind is .Pair {
+        return (row.a != NONE && row.a == raw) || (row.b != NONE && row.b == raw)
+    }
+    false
+}
+
+priv fn line_matches_identity(d: Doc, raw: u32, anchor: Anchor) -> bool {
+    if raw.to_u64() >= d.diff.lines.len() || anchor.line_no == 0 { return false }
+    let line = d.diff.lines[raw.to_u64()]
+    let is_old = line.kind is .Removed
+    if is_old != anchor.line_old { return false }
+    let no = if is_old { line.old_no } else { line.new_no }
+    no == anchor.line_no
+}
+
+priv fn row_matches_line_identity(d: Doc, row: Row, anchor: Anchor) -> bool {
+    if row.kind is .Line {
+        return line_matches_identity(d, row.a, anchor)
+    }
+    if row.kind is .Pair {
+        if row.a != NONE && line_matches_identity(d, row.a, anchor) { return true }
+        if row.b != NONE && row.b != row.a && line_matches_identity(d, row.b, anchor) { return true }
+    }
+    false
+}
+
+priv fn find_exact(d: Doc, anchor: Anchor) -> Option<u64> {
+    match anchor.kind {
+        .Title => find_first_kind(d, .Title),
+        .Stat => find_first_kind(d, .Stat),
+        .Meta => find_first_meta(d, anchor.meta_id),
+        .File => find_file_row_path(d, anchor),
+        .FileStat => find_filestat_row_path(d, anchor),
+        .Hunk => find_hunk_row_exact(d, anchor),
+        .Note => find_note_exact(d, anchor),
+        .Line | .Pair => find_line_exact(d, anchor),
+        .Hidden => find_hidden_exact(d, anchor),
+        .Source => find_source_exact(d, anchor),
+        .Blame => find_blame_exact(d, anchor),
+        .Body => find_body_exact(d, anchor),
+        .Blank => .None
+    }
+}
+
+priv fn find_first_kind(d: Doc, kind: RowKind) -> Option<u64> {
+    for i in 0..d.rows.len() {
+        if d.rows[i].kind == kind { return .Some(i) }
+    }
+    .None
+}
+
+priv fn find_first_meta(d: Doc, id: u32) -> Option<u64> {
+    for i in 0..d.rows.len() {
+        if d.rows[i].kind is .Meta && d.rows[i].a == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn find_file_row_path(d: Doc, anchor: Anchor) -> Option<u64> {
+    for i in 0..d.rows.len() {
+        let row = d.rows[i]
+        if row.kind is .File && path_matches_file(d, anchor, row.a) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn find_filestat_row_path(d: Doc, anchor: Anchor) -> Option<u64> {
+    for i in 0..d.rows.len() {
+        let row = d.rows[i]
+        if row.kind is .FileStat && path_matches_file(d, anchor, row.a) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn find_hunk_row_exact(d: Doc, anchor: Anchor) -> Option<u64> {
+    let primary: Option<u64> = .None
+    for i in 0..d.rows.len() {
+        let row = d.rows[i]
+        if !(row.kind is .Hunk) || row.a.to_u64() >= d.diff.hunks.len() { continue }
+        let hunk = d.diff.hunks[row.a.to_u64()]
+        if hunk.file.to_u64() >= d.diff.files.len() { continue }
+        if hunk.old_start != anchor.hunk_old || hunk.new_start != anchor.hunk_new { continue }
+        if !path_matches_file(d, anchor, hunk.file) { continue }
+        let f = d.diff.files[hunk.file.to_u64()]
+        let ord = row.a.to_u64().saturating_sub(f.first_hunk.to_u64())
+        if ord == anchor.hunk_ord { return .Some(i) }
+        if primary.is_none() { primary = .Some(i) }
+    }
+    primary
+}
+
+priv fn find_note_exact(d: Doc, anchor: Anchor) -> Option<u64> {
+    let cur_file: u32 = NONE
+    let secondary: Option<u64> = .None
+    for i in 0..d.rows.len() {
+        let row = d.rows[i]
+        if row.kind is .File { cur_file = row.a }
+        if !(row.kind is .Note) || !path_matches_file(d, anchor, cur_file) { continue }
+        if raw_line_text(d, row.a) != anchor.note_text { continue }
+        if row.a == anchor.raw_a { return .Some(i) }
+        if secondary.is_none() { secondary = .Some(i) }
+    }
+    secondary
+}
+
+priv fn find_line_exact(d: Doc, anchor: Anchor) -> Option<u64> {
+    let cur_file: u32 = NONE
+    let secondary: Option<u64> = .None
+    for i in 0..d.rows.len() {
+        let row = d.rows[i]
+        if row.kind is .File { cur_file = row.a }
+        if !(row.kind is .Line || row.kind is .Pair) { continue }
+        if !path_matches_file(d, anchor, cur_file) { continue }
+        if row_matches_line_identity(d, row, anchor) { return .Some(i) }
+        if secondary.is_none() && anchor.line_no == 0 {
+            if row_references_raw(row, anchor.raw_a)
+                || (anchor.kind is .Pair && row_references_raw(row, anchor.raw_b)) {
+                secondary = .Some(i)
+            }
+        }
+    }
+    secondary
+}
+
+priv fn find_hidden_exact(d: Doc, anchor: Anchor) -> Option<u64> {
+    let cur_file: u32 = NONE
+    let hidden_seen: u64 = 0
+    let primary: Option<u64> = .None
+    let secondary: Option<u64> = .None
+    for i in 0..d.rows.len() {
+        let row = d.rows[i]
+        if row.kind is .File { cur_file = row.a }
+        if !path_matches_file(d, anchor, cur_file) { continue }
+        if row.kind is .Hidden {
+            if hidden_seen == anchor.hidden_ord && primary.is_none() { primary = .Some(i) }
+            hidden_seen += 1
+        } else if secondary.is_none() && (row.kind is .Line || row.kind is .Pair)
+            && row_references_raw(row, anchor.hidden_first_raw) {
+            secondary = .Some(i)
+        }
+    }
+    match primary { .Some(v) => .Some(v), .None => secondary }
+}
+
+priv fn find_source_exact(d: Doc, anchor: Anchor) -> Option<u64> {
+    let primary: Option<u64> = .None
+    for i in 0..d.rows.len() {
+        let row = d.rows[i]
+        if !(row.kind is .Source) { continue }
+        if row.a.to_u64() == anchor.source_line { return .Some(i) }
+        if row.a.to_u64() <= anchor.source_line { primary = .Some(i) }
+    }
+    primary
+}
+
+priv fn find_blame_exact(d: Doc, anchor: Anchor) -> Option<u64> {
+    let primary: Option<u64> = .None
+    for i in 0..d.rows.len() {
+        let row = d.rows[i]
+        if !(row.kind is .Blame) { continue }
+        let line_no = if row.a.to_u64() < d.blame.len() {
+            let fl = d.blame[row.a.to_u64()].final_line
+            if fl > 0 { fl } else { row.a.to_u64() + 1 }
+        } else { row.a.to_u64() + 1 }
+        if row.a == anchor.a || line_no == anchor.blame_line { return .Some(i) }
+        if line_no <= anchor.blame_line { primary = .Some(i) }
+    }
+    primary
+}
+
+priv fn find_body_exact(d: Doc, anchor: Anchor) -> Option<u64> {
+    let primary: Option<u64> = .None
+    for i in 0..d.rows.len() {
+        let row = d.rows[i]
+        if row.kind is .Body && row.a <= anchor.body_at { primary = .Some(i) }
+    }
+    primary
+}

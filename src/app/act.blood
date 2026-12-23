@@ -383,6 +383,7 @@ priv fn copy_from_doc(d: phig.doc.Doc) -> Option<str> {
 /// Reloads what is on screen, keeping every cursor where it is.
 pub fn App.refresh(mut a: App) {
     a.load_tab(a.tab, true)
+    a.finder.feed.loaded = false
     if !(a.tab is .Changes) && !a.repo.bare && a.select is .None { a.want(.Status, .Status { ignored: false }) }
     if !a.docs.is_empty() { a.want(.Doc, a.docs[a.docs.len() - 1].query(a.paths)) }
     a.notice = "Reloading"

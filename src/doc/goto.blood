@@ -1,0 +1,224 @@
+/// Applying a pending goto path or line after layout.
+namespace phig.doc
+
+// ---------------------------------------------------------------------------------------------
+// Goto handling in layout
+
+priv fn apply_goto(mut d: Doc) {
+    let has_line = d.goto_line > 0
+    let path_opt: Option<phig.domain.Path> = match d.goto_path {
+        .Some(p) => .Some(p.clone())
+        .None => .None
+    }
+    let has_path = path_opt.is_some()
+    if !has_line && !has_path {
+        clear_goto(mut d)
+        return
+    }
+    let target: Option<u64> = .None
+    let target_file: Option<u32> = .None
+    if has_path {
+        let p = path_opt ?? phig.domain.Path.of(b"")
+        let (found, file_idx) = goto_path_target(d, p)
+        target = found
+        target_file = file_idx
+    }
+    if has_line {
+        match goto_line_target(d, target_file) {
+            .Some(row) => target = .Some(row)
+            .None => {}
+        }
+    }
+    match target {
+        .Some(row) => {
+            if row < d.rows.len() {
+                d.cursor = normalize_restable(d, row, 1)
+                d.top = d.cursor
+            }
+        }
+        .None => {}
+    }
+    clear_goto(mut d)
+}
+
+priv fn goto_path_target(d: Doc, p: phig.domain.Path) -> (Option<u64>, Option<u32>) {
+    for j in 0..d.diff.files.len() {
+        if file_path_matches(d, j.to_u32(), p) {
+            let fi = j.to_u32()
+            return (find_file_row(d, fi), .Some(fi))
+        }
+    }
+    match d.subject {
+        .File { path, .. } | .Blame { path, .. } => {
+            if path_matches(path, p) { return (.Some(0), .None) }
+        }
+        _ => {}
+    }
+    (.None, .None)
+}
+
+priv fn goto_line_target(d: Doc, target_file: Option<u32>) -> Option<u64> {
+    match d.subject {
+        .File { .. } => {
+            let n = d.source.len()
+            if n == 0 { return .None }
+            let idx = std.num.min(d.goto_line - 1, n - 1)
+            find_row_kind_a(d, .Source, idx.to_u32())
+        }
+        .Blame { .. } => blame_goto_row(d, d.goto_line),
+        _ => find_diff_line_row(d, d.goto_line, target_file)
+    }
+}
+
+priv fn blame_goto_row(d: Doc, line: u64) -> Option<u64> {
+    match find_blame_line_row(d, line) {
+        .Some(r) => return .Some(r)
+        .None => {}
+    }
+    let n = d.blame.len()
+    if n == 0 { return .None }
+    let idx = std.num.min(line - 1, n - 1)
+    find_row_kind_a(d, .Blame, idx.to_u32())
+}
+
+priv fn file_path_matches(d: Doc, fi: u32, path: phig.domain.Path) -> bool {
+    if fi.to_u64() >= d.diff.files.len() { return false }
+    let f = d.diff.files[fi.to_u64()]
+    match f.new_path {
+        .Some(p) => if path_matches(p, path) { return true }
+        .None => {}
+    }
+    match f.old_path {
+        .Some(p) => path_matches(p, path)
+        .None => false
+    }
+}
+
+priv fn path_matches(a: view phig.domain.Path, b: phig.domain.Path) -> bool {
+    std.bytes.eq(a.bytes, b.bytes)
+}
+
+priv fn find_row_kind_a(d: Doc, kind: RowKind, a: u32) -> Option<u64> {
+    for i in 0..d.rows.len() {
+        if d.rows[i].kind == kind && d.rows[i].a == a && d.rows[i].seg == 0 { return .Some(i) }
+    }
+    .None
+}
+
+priv fn find_blame_line_row(d: Doc, line: u64) -> Option<u64> {
+    for i in 0..d.rows.len() {
+        let row = d.rows[i]
+        if row.kind is .Blame && row.seg == 0 && row.a.to_u64() < d.blame.len() {
+            let fl = d.blame[row.a.to_u64()].final_line
+            if fl == line || (fl == 0 && row.a.to_u64() + 1 == line) { return .Some(i) }
+        }
+    }
+    .None
+}
+
+priv fn find_diff_line_row(d: Doc, line: u64, wanted_file: Option<u32>) -> Option<u64> {
+    let cur_file: u32 = NONE
+    for i in 0..d.rows.len() {
+        let row = d.rows[i]
+        if row.kind is .File { cur_file = row.a }
+        match wanted_file {
+            .Some(fi) => if cur_file != fi && !(row.kind is .File) { continue }
+            .None => {}
+        }
+        if row.kind is .Line || row.kind is .Pair {
+            if row_matches_new_line(d, row, line) { return .Some(i) }
+        }
+    }
+    cur_file = NONE
+    for i in 0..d.rows.len() {
+        let row = d.rows[i]
+        if row.kind is .File { cur_file = row.a }
+        match wanted_file {
+            .Some(fi) => if cur_file != fi && !(row.kind is .File) { continue }
+            .None => {}
+        }
+        if row.kind is .Line || row.kind is .Pair {
+            if row_matches_old_line(d, row, line) { return .Some(i) }
+        }
+    }
+    find_goto_line_fallback(d, line, wanted_file)
+}
+
+priv fn find_goto_line_fallback(d: Doc, line: u64, wanted_file: Option<u32>) -> Option<u64> {
+    for fi in 0..d.diff.files.len() {
+        match wanted_file {
+            .Some(w) => if fi.to_u32() != w { continue }
+            .None => {}
+        }
+        match file_goto_fallback(d, fi, line) {
+            .Some(row) => return .Some(row)
+            .None => {}
+        }
+    }
+    .None
+}
+
+priv fn file_goto_fallback(d: Doc, fi: u64, line: u64) -> Option<u64> {
+    let f = d.diff.files[fi]
+    let end = std.num.min(f.end.to_u64(), d.diff.lines.len())
+    let header = f.header.to_u64()
+    if header >= end { return .None }
+    let run: u64 = 0
+    let i = header + 1
+    while i < end {
+        let kind = d.diff.lines[i].kind
+        if kind is .Context {
+            let hit = false
+            while i < end && d.diff.lines[i].kind is .Context {
+                let l = d.diff.lines[i]
+                if l.new_no.to_u64() == line || l.old_no.to_u64() == line { hit = true }
+                i += 1
+            }
+            if hit {
+                match find_hidden_row(d, fi.to_u32(), run) {
+                    .Some(r) => return .Some(r)
+                    .None => {}
+                }
+                return find_file_row(d, fi.to_u32())
+            }
+            run += 1
+        } else {
+            let l = d.diff.lines[i]
+            let hit = if kind is .Removed { l.old_no.to_u64() == line }
+                else if kind is .Added { l.new_no.to_u64() == line } else { false }
+            if hit { return find_file_row(d, fi.to_u32()) }
+            i += 1
+        }
+    }
+    .None
+}
+
+priv fn row_matches_new_line(d: Doc, row: Row, line: u64) -> bool {
+    if row.kind is .Line && row.a.to_u64() < d.diff.lines.len() {
+        let l = d.diff.lines[row.a.to_u64()]
+        if !(l.kind is .Removed) && l.new_no.to_u64() == line { return true }
+    }
+    if row.kind is .Pair {
+        if row.b != NONE && row.b.to_u64() < d.diff.lines.len() {
+            let l = d.diff.lines[row.b.to_u64()]
+            if !(l.kind is .Removed) && l.new_no.to_u64() == line { return true }
+        }
+        if row.a != NONE && row.a.to_u64() < d.diff.lines.len() {
+            let l = d.diff.lines[row.a.to_u64()]
+            if l.kind is .Context && l.new_no.to_u64() == line { return true }
+        }
+    }
+    false
+}
+
+priv fn row_matches_old_line(d: Doc, row: Row, line: u64) -> bool {
+    if row.kind is .Line && row.a.to_u64() < d.diff.lines.len() {
+        let l = d.diff.lines[row.a.to_u64()]
+        if l.kind is .Removed && l.old_no.to_u64() == line { return true }
+    }
+    if row.kind is .Pair && row.a != NONE && row.a.to_u64() < d.diff.lines.len() {
+        let l = d.diff.lines[row.a.to_u64()]
+        if l.kind is .Removed && l.old_no.to_u64() == line { return true }
+    }
+    false
+}

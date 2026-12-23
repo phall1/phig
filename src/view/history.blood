@@ -400,7 +400,7 @@ priv fn draw_text_area(mut g: terminal.Grid, a: phig.app.App, s: phig.view.paint
         let labels = build_refs(commit.decorations, s.theme.ascii)
         return draw_refs(mut g, s.theme, x, y, room, labels, a.search.query, bg)
     }
-    match inherited_label(a, commit, index, cursor, height) {
+    match inherited_label(a, commit, index, height) {
         .Some(name) => {
             let label = [RefLabel { text: "(${name})", kind: .Inherited }]
             draw_refs(mut g, s.theme, x, y, room, label, a.search.query, bg)
@@ -409,10 +409,9 @@ priv fn draw_text_area(mut g: terminal.Grid, a: phig.app.App, s: phig.view.paint
     }
 }
 
-priv fn inherited_label(a: phig.app.App, commit: phig.domain.Commit, index: u64, cursor: bool, height: u64) -> Option<str> {
+priv fn inherited_label(a: phig.app.App, commit: phig.domain.Commit, index: u64, height: u64) -> Option<str> {
     if commit.decorations.len() > 0 { return .None }
     let .Some(color) = graph_color(a, index) else { return .None }
-    if cursor { return lane_name_of(a, color) }
     if !first_visible_of_color(a, index, height) { return .None }
     if any_named_visible(a, color, height) { return .None }
     lane_name_of(a, color)

@@ -334,6 +334,121 @@ test "wrap_span splits ASCII and Unicode by display width" {
     assert seg2 == (4, 5)
 }
 
+test "wrap_span breaks after the row's last space or tab when 60% is filled" {
+    assert wrap_span("one two", 6, 0) == (0, 4)
+    assert wrap_span("one two", 6, 1) == (4, 7)
+    assert wrap_span("alpha beta gamma", 10, 0) == (0, 6)
+    assert wrap_span("alpha beta gamma", 10, 1) == (6, 16)
+    // Exactly 60% fills enough; 50% does not.
+    assert wrap_span("12345 67890", 10, 0) == (0, 6)
+    assert wrap_span("12345 67890", 10, 1) == (6, 11)
+    assert wrap_span("1234 567890", 10, 0) == (0, 10)
+    assert wrap_span("1234 567890", 10, 1) == (10, 11)
+    // Tabs count as whitespace and stay on the row they follow.
+    assert wrap_span("a\tbcd", 1, 0) == (0, 2)
+    assert wrap_span("a\tbcd", 1, 1) == (2, 3)
+    // Unicode whitespace and wide characters break between grapheme clusters.
+    assert wrap_span("界 界界", 5, 0) == (0, 4)
+    assert wrap_span("界 界界", 5, 1) == (4, 10)
+}
+
+priv fn wrap_fits_or_single_cluster(text: str, s: u64, e: u64, cols: u64) -> bool {
+    let part: view str = text[s..e]
+    if std.text.str_width(part) <= cols { return true }
+    e > s && std.text.next_grapheme(text, s) == e
+}
+
+priv fn check_wrap_span(text: str, cols: u64) {
+    let joined = ""
+    let at: u64 = 0
+    let seg: u64 = 0
+    let count: u64 = 0
+    loop {
+        let (s, e) = wrap_span(text, cols, seg)
+        assert s == at
+        assert e >= s && e <= text.len()
+        assert wrap_fits_or_single_cluster(text, s, e, cols)
+        let part: view str = text[s..e]
+        joined.push(part)
+        count += 1
+        if e >= text.len() { break }
+        assert e > s
+        at = e
+        seg += 1
+    }
+    assert joined == text
+    let bytes: [u8] = text
+    assert display_wrap_count(bytes, cols, true) == count
+    assert display_wrap_count(bytes, cols, false) == 1
+}
+
+test "wrap_span property: random text segments fill rows and match layout count" (seed: u64) {
+    let st = seed + 0x517c_c1b7_2722_0a95
+    for _ in 0..16 {
+        st = rng_next(st)
+        let unicode = st % 2 == 0
+        let len = (st >> 8) % 48
+        let text = ""
+        let tokens = ["a", "b", "c", " ", "界", "é", "😀", "-"]
+        let alphabet = "abc de-fghijklmnopqrstuvwxyz0123456789.,;:!?/()[]{}"
+        for _ in 0..len {
+            st = rng_next(st)
+            if unicode {
+                text.push(tokens[st % tokens.len()])
+            } else {
+                let k = st % alphabet.len()
+                text.push_byte(alphabet.byte(k) & 127u8)
+            }
+        }
+        for width in 1..=120 {
+            check_wrap_span(text, width)
+        }
+    }
+}
+
+test "wrapped diff rows match wrap_span segment counts" {
+    let text: Vec<u8> = []
+    let lines: Vec<phig.domain.DiffLine> = []
+    let hunks: Vec<phig.domain.Hunk> = []
+    let files: Vec<phig.domain.DiffFile> = []
+    add_line(mut text, mut lines, .FileHeader, "diff --git a/a b/a", 0, 0)
+    hunks.push(phig.domain.Hunk { header: 1, file: 0, old_start: 1, old_lines: 1, new_start: 1, new_lines: 1 })
+    add_line(mut text, mut lines, .HunkHeader, "@@ -1,1 +1,1 @@", 0, 0)
+    add_line(mut text, mut lines, .Context, " alpha beta gamma 界 delta", 1, 1)
+    files.push(phig.domain.DiffFile {
+        header: 0, end: 3, old_path: .Some(path("a")), new_path: .Some(path("a")),
+        change: .Modified, binary: false, added: 0, removed: 0, first_hunk: 0, end_hunk: 1
+    })
+    let doc = Doc.open(.Commit { rev: "HEAD", parent: 0, title: "" })
+    let loaded = phig.git.Loaded.Commit {
+        detail: phig.domain.CommitDetail {
+            commit: state(), diff: phig.domain.Diff { text, lines, files, hunks, truncated: false }, parent: .None
+        }
+    }
+    doc.fill(move loaded)
+    let shown = "alpha beta gamma 界 delta"
+    for width in [12u64, 16, 20, 24, 30, 40, 60, 80, 100, 120] {
+        doc.layout(width, Look { wrap: true })
+        let cols = doc.text_cols()
+        let seg: u64 = 0
+        loop {
+            let span = wrap_span(shown, cols, seg)
+            if span.1 >= shown.len() { break }
+            seg += 1
+            if seg > 64 { assert false }
+        }
+        let expected = seg + 1
+        let got: u64 = 0
+        for row in doc.rows {
+            if row.kind == .Line && row.a == 2 {
+                assert row.seg.to_u64() == got
+                got += 1
+            }
+        }
+        assert got == expected
+    }
+}
+
 test "wrapped lines get continuation rows and text_cols respects the gutter" {
     let doc = Doc.open(.Commit { rev: "HEAD", parent: 0, title: "" })
     let loaded = phig.git.Loaded.Commit {

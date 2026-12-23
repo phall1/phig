@@ -511,7 +511,7 @@ test "graph glyph rows cover merge octopus crossing two roots and ascii" {
     }
 }
 
-test "selected and first-visible unordered lanes repeat the tip name quietly" {
+test "the first visible row of a lane repeats its tip name once the tip scrolls away" {
     let c1 = mk(1, [2], "tip")
     c1.decorations = strs(["HEAD -> refs/heads/main"])
     let c2 = mk(2, [], "middle")
@@ -520,14 +520,14 @@ test "selected and first-visible unordered lanes repeat the tip name quietly" {
     let sc = scene(.Relative, false, 1_700_000_000 + 3 * 3600, 0)
     let g = terminal.new_grid(80, 5)
     phig.view.history.draw(mut g, a, sc, phig.layout.Rect { x: 0, y: 0, w: 80, h: 5 }, true)
-    assert row_text(g, 1, 80).starts_with("> ◌ (main) middle") == true
-    assert terminal.cell_style(g, 4, 1).fg == sc.theme.muted.fg
+    assert row_text(g, 1, 80).starts_with("> ◌ middle")
     // Scrolled past the decorated tip, the first visible lane row repeats it again.
     a.history.cursor.top = 1
     a.history.cursor.at = 0
     let g2 = terminal.new_grid(80, 5)
     phig.view.history.draw(mut g2, a, sc, phig.layout.Rect { x: 0, y: 0, w: 80, h: 5 }, true)
-    assert row_text(g2, 0, 80).starts_with("  ◌ (main) middle") == true
+    assert row_text(g2, 0, 80).starts_with("  ◌ (main) middle")
+    assert terminal.cell_style(g2, 4, 0).fg == sc.theme.muted.fg
 }
 
 test "empty states choose loading failed filtered and fresh notices" {

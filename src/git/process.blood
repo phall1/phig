@@ -288,11 +288,20 @@ priv fn exit_code(exit: std.sys.Exit) -> i32 {
     }
 }
 
+/// What Git printed, fit for a one-line message: lines joined by spaces, controls escaped.
+priv fn one_line(bytes: [u8]) -> str {
+    let flat: Vec<u8> = Vec.with_capacity(bytes.len())
+    for b in bytes {
+        if b != '\n' && b != '\r' { flat.push(b) } else if flat.len() > 0 && flat[flat.len() - 1] != ' ' { flat.push(' ') }
+    }
+    phig.text.visible(flat).trim()
+}
+
 priv fn finish_output(move out: std.bytes.Bytes, move tail: Vec<u8>, code: i32, truncated: bool) -> Output {
     let tail_raw: Vec<u8> = tail_bytes(move tail)
     Output {
         stdout: std.bytes.Bytes.into_vec(move out),
-        stderr: phig.text.visible(tail_raw),
+        stderr: one_line(tail_raw),
         code,
         truncated,
     }

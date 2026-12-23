@@ -1,0 +1,374 @@
+/// Shared painting primitives: styles, search hits, syntax spans and text runs.
+namespace phig.view.document
+
+/// Where one text run sits and the byte range it paints.
+@derive(Copy)
+struct Run {
+    x: u64
+    y: u64
+    max_cols: u64
+    begin: u64
+    end: u64
+}
+
+/// The style layers of a text run: base, optional syntax and changed-word marks.
+@derive(Copy)
+struct Ink {
+    base: terminal.Style
+    syntax: bool
+    word_bg: terminal.Color
+}
+
+/// A piece of one row: its left column, its row, its right edge and its background.
+@derive(Copy)
+struct Slot {
+    x: u64
+    y: u64
+    right: u64
+    bg: terminal.Color
+}
+
+/// A position and width for one inline piece.
+@derive(Copy)
+struct At {
+    x: u64
+    y: u64
+    cols: u64
+}
+
+priv fn row_slot(r: phig.layout.Rect, y: u64, bg: terminal.Color) -> Slot {
+    Slot { x: r.x + 2, y, right: r.x + r.w, bg }
+}
+
+priv fn slot_at(slot: Slot, x: u64) -> Slot {
+    Slot { x, y: slot.y, right: slot.right, bg: slot.bg }
+}
+
+priv fn bg_default(c: terminal.Color) -> bool { c is .Default }
+
+priv fn on(style: terminal.Style, bg: terminal.Color) -> terminal.Style {
+    phig.view.paint.on(style, bg)
+}
+
+priv fn add_bold_underline(style: terminal.Style) -> terminal.Style {
+    terminal.Style {
+        fg: style.fg
+        bg: style.bg
+        attr: terminal.Attr { bits: style.attr.bits | terminal.ATTR_BOLD.bits | terminal.ATTR_UNDERLINE.bits }
+    }
+}
+
+priv fn underlines(style: terminal.Style) -> terminal.Style {
+    terminal.Style {
+        fg: style.fg
+        bg: style.bg
+        attr: terminal.Attr { bits: style.attr.bits | terminal.ATTR_UNDERLINE.bits }
+    }
+}
+
+priv fn overlay_found(base: terminal.Style, found: terminal.Style) -> terminal.Style {
+    terminal.Style {
+        fg: if found.fg is .Default { base.fg } else { found.fg }
+        bg: if found.bg is .Default { base.bg } else { found.bg }
+        attr: if found.attr.bits == 0 { base.attr } else { found.attr }
+    }
+}
+
+priv fn glyph_text(c: u32) -> str { std.text.from_scalar(c) }
+priv fn arrow_text(t: phig.theme.Theme) -> str { glyph_text(t.glyphs.arrow) }
+
+priv fn fill_bg(mut g: terminal.Grid, x: u64, y: u64, w: u64, bg: terminal.Color) {
+    if w == 0 || bg_default(bg) { return }
+    terminal.clear_rect(mut g, terminal.rect(x, y, w, 1), terminal.Style { fg: .Default, bg, attr: terminal.ATTR_NONE })
+}
+
+priv fn clear_row(mut g: terminal.Grid, r: phig.layout.Rect, y: u64) {
+    terminal.clear_rect(mut g, terminal.rect(r.x, y, r.w, 1), terminal.default_style())
+}
+
+priv fn put_blank(mut g: terminal.Grid, x: u64, y: u64, n: u64, style: terminal.Style) {
+    for i in 0..n { terminal.put_char(mut g, x + i, y, std.text.Char(32), style) }
+}
+
+priv fn put_number(mut g: terminal.Grid, x: u64, y: u64, width: u64, value: u64, style: terminal.Style) {
+    if value == 0 {
+        put_blank(mut g, x, y, width, style)
+    } else {
+        let _ = terminal.put_u64(mut g, x, y, width, value, style)
+    }
+}
+
+priv fn decimal_digits(n: u64) -> u64 { std.text.decimal_len(n) }
+
+priv fn sub_clamped(a: u64, b: u64) -> u64 {
+    if b > a { 0 } else { a - b }
+}
+
+priv fn ascii_fold(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+priv fn match_at(text: str, at: u64, query: str, limit: u64) -> bool {
+    if query.len() == 0 || at + query.len() > limit { return false }
+    for i in 0..query.len() {
+        if ascii_fold(text.byte(at + i)) != ascii_fold(query.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn find_hit(text: str, from: u64, end: u64, query: str) -> Option<(u64, u64)> {
+    let q = query.len()
+    if q == 0 || end < q { return .None }
+    let last = end - q
+    if from > last { return .None }
+    let i = from
+    while i <= last {
+        if match_at(text, i, query, end) { return .Some((i, i + q)) }
+        i += 1
+    }
+    .None
+}
+
+/// End byte of the longest prefix of `text[from..to]` that fits `cols` terminal cells.
+priv fn clip_end(text: str, from: u64, to: u64, cols: u64) -> u64 {
+    if from >= to || cols == 0 { return from }
+    let at = from
+    let used: u64 = 0
+    while at < to {
+        let b = text.byte(at)
+        if b >= ' ' && b < 127 {
+            if used >= cols { break }
+            used += 1
+            at += 1
+            continue
+        }
+        let next = std.num.min(std.text.next_grapheme(text, at), to)
+        let w = std.text.str_width_range(text, at, next)
+        if used > 0 && used + w > cols { break }
+        used += w
+        at = next
+        if used >= cols { break }
+    }
+    at
+}
+
+priv fn initial_hit(text: str, begin: u64, stop: u64, query: str) -> (u64, u64) {
+    if query.len() == 0 || stop <= begin { return (NO_ROW, NO_ROW) }
+    let back = std.num.min(begin, query.len() - 1)
+    let scan: u64 = begin - back
+    let searching = true
+    while searching {
+        let found = find_hit(text, scan, stop, query)
+        if found is .Some(pair) {
+            if pair.1 > begin { return pair }
+            scan = pair.1
+        } else {
+            searching = false
+        }
+    }
+    (NO_ROW, NO_ROW)
+}
+
+priv fn hit_from(text: str, from: u64, stop: u64, query: str) -> (u64, u64) {
+    if find_hit(text, from, stop, query) is .Some(pair) { pair } else { (NO_ROW, NO_ROW) }
+}
+
+priv fn syntax_style_at(
+    t: phig.theme.Theme,
+    bg: terminal.Color,
+    spans: [syntax.Span],
+    mut sp_i: u64,
+    p: u64,
+    base: terminal.Style,
+    syntax_on: bool,
+) -> (terminal.Style, u64) {
+    if !syntax_on { return (base, sp_i) }
+    while sp_i < spans.len && spans[sp_i].end <= p { sp_i += 1 }
+    if sp_i < spans.len && spans[sp_i].start <= p {
+        return (on(t.tone(spans[sp_i].tone), bg), sp_i)
+    }
+    (on(t.tone(.Plain), bg), sp_i)
+}
+
+priv fn syntax_bound(spans: [syntax.Span], sp_i: u64, p: u64, stop: u64) -> u64 {
+    let q = stop
+    if sp_i < spans.len {
+        let bound = if spans[sp_i].start > p { spans[sp_i].start } else { spans[sp_i].end }
+        if bound > p && bound < q { q = bound }
+    }
+    q
+}
+
+priv fn mark_state(words: [(u64, u64)], mut w_i: u64, p: u64, stop: u64) -> (u64, u64, bool) {
+    while w_i < words.len && words[w_i].1 <= p { w_i += 1 }
+    let q = stop
+    let marked = false
+    if w_i < words.len {
+        let r = words[w_i]
+        if p >= r.0 && p < r.1 {
+            marked = true
+            if r.1 < q { q = r.1 }
+        } else if r.0 > p && r.0 < q {
+            q = r.0
+        }
+    }
+    (q, w_i, marked)
+}
+
+priv fn advance_hit(text: str, p: u64, stop: u64, query: str, h_start: u64, h_end: u64) -> (u64, u64) {
+    if h_end != NO_ROW && p >= h_end { return hit_from(text, p, stop, query) }
+    (h_start, h_end)
+}
+
+priv fn apply_marks(style: terminal.Style, marked: bool, word_bg: terminal.Color) -> terminal.Style {
+    if !marked { return style }
+    if bg_default(word_bg) { add_bold_underline(style) } else { on(style, word_bg) }
+}
+
+priv fn span_style(
+    t: phig.theme.Theme,
+    ink: Ink,
+    spans: [syntax.Span],
+    sp_i: u64,
+    p: u64,
+    stop: u64,
+) -> (terminal.Style, u64, u64) {
+    let cursor = sp_i
+    let (styled, next_i) = syntax_style_at(t, ink.base.bg, spans, mut cursor, p, ink.base, ink.syntax)
+    let q = syntax_bound(spans, next_i, p, stop)
+    (styled, next_i, q)
+}
+
+priv fn hit_style(
+    style: terminal.Style,
+    found: terminal.Style,
+    p: u64,
+    h_start: u64,
+    h_end: u64,
+    q: u64,
+) -> (terminal.Style, u64) {
+    let in_hit = h_end != NO_ROW && p >= h_start && p < h_end
+    if in_hit {
+        if h_end < q { return (overlay_found(style, found), h_end) }
+        return (overlay_found(style, found), q)
+    }
+    if h_start != NO_ROW && h_start > p && h_start < q { return (style, h_start) }
+    (style, q)
+}
+
+/// Paints one run of `text`, clipped to its columns, with optional syntax tones, changed-word
+/// marks and search hits. Returns the column after the last painted cell.
+priv fn paint_text(
+    mut g: terminal.Grid,
+    t: phig.theme.Theme,
+    run: Run,
+    ink: Ink,
+    text: str,
+    spans: [syntax.Span],
+    words: [(u64, u64)],
+    query: str,
+) -> u64 {
+    let x = run.x
+    if run.max_cols == 0 || run.begin >= run.end || run.begin >= text.len() { return x }
+    let limit = x + run.max_cols
+    let stop = clip_end(text, run.begin, std.num.min(run.end, text.len()), run.max_cols)
+    if stop <= run.begin { return x }
+    let sp_i: u64 = 0
+    while sp_i < spans.len && spans[sp_i].end <= run.begin { sp_i += 1 }
+    let w_i: u64 = 0
+    while w_i < words.len && words[w_i].1 <= run.begin { w_i += 1 }
+    let (h_start, h_end) = initial_hit(text, run.begin, stop, query)
+    let p = run.begin
+    let col = x
+    while p < stop && col < limit {
+        let (hs, he) = advance_hit(text, p, stop, query, h_start, h_end)
+        h_start = hs
+        h_end = he
+        let (styled, next_i, q0) = span_style(t, ink, spans, sp_i, p, stop)
+        sp_i = next_i
+        let (q1, w_next, marked) = mark_state(words, mut w_i, p, q0)
+        w_i = w_next
+        let marked_style = apply_marks(styled, marked, ink.word_bg)
+        let (style, q) = hit_style(marked_style, t.found, p, h_start, h_end, q1)
+        if q <= p { break }
+        let next_col = terminal.put_str_range(mut g, col, run.y, limit - col, text, p, q, style)
+        if next_col <= col { break }
+        col = next_col
+        p = q
+    }
+    col
+}
+
+priv fn paint_plain(
+    mut g: terminal.Grid,
+    t: phig.theme.Theme,
+    run: Run,
+    text: str,
+    base: terminal.Style,
+    query: str,
+) -> u64 {
+    paint_text(mut g, t, run, Ink { base, syntax: false, word_bg: .Default }, text, [], [], query)
+}
+
+priv fn paint_all(
+    mut g: terminal.Grid,
+    t: phig.theme.Theme,
+    x: u64,
+    y: u64,
+    max_cols: u64,
+    text: str,
+    base: terminal.Style,
+    query: str,
+) -> u64 {
+    paint_plain(mut g, t, Run { x, y, max_cols, begin: 0, end: text.len() }, text, base, query)
+}
+
+/// Like `paint_all`, but ends with the theme ellipsis when `text` is wider than `max_cols`.
+priv fn put_fitted(
+    mut g: terminal.Grid,
+    t: phig.theme.Theme,
+    x: u64,
+    y: u64,
+    max_cols: u64,
+    text: str,
+    base: terminal.Style,
+    query: str,
+) -> u64 {
+    if max_cols == 0 { return x }
+    if std.text.str_width(text) <= max_cols {
+        return paint_all(mut g, t, x, y, max_cols, text, base, query)
+    }
+    let budget = max_cols - 1
+    let end = clip_end(text, 0, text.len(), budget)
+    let run = Run { x, y, max_cols: budget, begin: 0, end }
+    let _ = paint_plain(mut g, t, run, text, base, query)
+    phig.view.paint.glyph(mut g, x + max_cols - 1, y, t.glyphs.ellipsis, base)
+    x + max_cols
+}
+
+priv fn safe(s: str) -> str {
+    let b: [u8] = s
+    phig.text.visible(b)
+}
+priv fn segment_range(text: str, cols: u64, seg: u32, wrap: bool) -> (u64, u64) {
+    if wrap { return phig.doc.wrap_span(text, cols, seg.to_u64()) }
+    if seg == 0 { (0, text.len()) } else { (0, 0) }
+}
+
+priv fn glyph_width(c: u32) -> u64 {
+    let s = glyph_text(c)
+    std.text.grapheme_width(s)
+}
+
+priv fn put_arrow(
+    mut g: terminal.Grid,
+    t: phig.theme.Theme,
+    x: u64,
+    y: u64,
+    right: u64,
+    style: terminal.Style,
+) -> u64 {
+    if x >= right { return right }
+    phig.view.paint.glyph(mut g, x, y, t.glyphs.arrow, style)
+    std.num.min(x + glyph_width(t.glyphs.arrow), right)
+}

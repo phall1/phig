@@ -1,0 +1,120 @@
+/// ASCII case-insensitive search over rows.
+namespace phig.doc
+
+/// Finds `needle` (ASCII case-insensitive) from `from` in `dir`, wrapping; the row it is on.
+pub fn Doc.find(d: Doc, needle: str, from: u64, dir: i64) -> Option<u64> {
+    let n = d.rows.len()
+    if n == 0 || needle.is_empty() { return .None }
+    let start = from % n
+    let forward = dir >= 0
+    let step: u64 = 0
+    while step < n {
+        let idx = if forward {
+            (start + step) % n
+        } else if step == 0 {
+            start
+        } else {
+            let k = step % n
+            if start >= k { start - k } else { n - (k - start) }
+        }
+        let row = d.rows[idx]
+        if row.seg == 0 && row_contains_ci(d, idx, row.kind, needle) {
+            return .Some(idx)
+        }
+        step += 1
+    }
+    .None
+}
+
+priv fn row_contains_ci(d: Doc, idx: u64, kind: RowKind, needle: str) -> bool {
+    match kind {
+        .Blank | .Hidden => false
+        .Line => line_contains_ci(d, d.rows[idx].a, needle)
+        .Pair => pair_contains_ci(d, d.rows[idx], needle)
+        .Source => source_contains_ci(d, d.rows[idx].a, needle)
+        .Blame => blame_contains_ci(d, d.rows[idx].a, needle)
+        .Hunk | .Note => raw_line_contains_ci(d, d.rows[idx].a, needle)
+        _ => contains_ascii_ci(Doc.row_text(d, idx), needle)
+    }
+}
+
+priv fn line_contains_ci(d: Doc, raw: u32, needle: str) -> bool {
+    if raw.to_u64() >= d.diff.lines.len() { return false }
+    let kind = d.diff.lines[raw.to_u64()].kind
+    let bytes = phig.domain.Diff.line_text(d.diff, raw.to_u64())
+    let skip = sign_len(kind, bytes)
+    let code = bytes[skip..]
+    if printable_ascii(code) { return bytes_contains_ci(code, needle) }
+    contains_ascii_ci(phig.text.visible_tabs(code, TAB), needle)
+}
+
+priv fn pair_contains_ci(d: Doc, row: Row, needle: str) -> bool {
+    if row.a == row.b { return line_contains_ci(d, row.a, needle) }
+    if row.a != NONE && line_contains_ci(d, row.a, needle) { return true }
+    if row.b != NONE && line_contains_ci(d, row.b, needle) { return true }
+    if row.a != NONE && row.b != NONE {
+        return contains_ascii_ci(pair_text(d, row.a, row.b), needle)
+    }
+    false
+}
+
+priv fn raw_line_contains_ci(d: Doc, raw: u32, needle: str) -> bool {
+    if raw.to_u64() >= d.diff.lines.len() { return false }
+    let bytes = phig.domain.Diff.line_text(d.diff, raw.to_u64())
+    if printable_ascii(bytes) { return bytes_contains_ci(bytes, needle) }
+    contains_ascii_ci(raw_line_text(d, raw), needle)
+}
+
+priv fn source_contains_ci(d: Doc, idx: u32, needle: str) -> bool {
+    if idx.to_u64() >= d.source.len() { return false }
+    let span = d.source[idx.to_u64()]
+    match d.blob {
+        .Some(blob) => {
+            let s = span.start.to_u64()
+            let e = std.num.min(span.end.to_u64(), blob.bytes.len())
+            if s > e { return false }
+            let bytes = blob.bytes[s..e]
+            if printable_ascii(bytes) { return bytes_contains_ci(bytes, needle) }
+            contains_ascii_ci(source_text(d, idx), needle)
+        }
+        .None => false
+    }
+}
+
+priv fn blame_contains_ci(d: Doc, idx: u32, needle: str) -> bool {
+    if idx.to_u64() >= d.blame.len() { return false }
+    let bytes = d.blame[idx.to_u64()].content
+    if printable_ascii(bytes) { return bytes_contains_ci(bytes, needle) }
+    contains_ascii_ci(blame_text(d, idx), needle)
+}
+
+priv fn bytes_contains_ci(hay: [u8], needle: str) -> bool {
+    let nn = needle.len()
+    if nn == 0 { return true }
+    let hn = hay.len()
+    if nn > hn { return false }
+    let lim = hn - nn
+    let i: u64 = 0
+    while i <= lim {
+        let j: u64 = 0
+        let ok = true
+        while j < nn {
+            if lower_ascii(hay[i + j]) != lower_ascii(needle.byte(j)) {
+                ok = false
+                break
+            }
+            j += 1
+        }
+        if ok { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn contains_ascii_ci(hay: str, needle: str) -> bool {
+    bytes_contains_ci(hay, needle)
+}
+
+priv fn lower_ascii(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
