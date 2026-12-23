@@ -1,0 +1,345 @@
+/// Case-insensitive fuzzy ranking with match spans for picker labels.
+namespace phig.fuzzy_rank
+
+/// One ranked label: its input index and the merged matched byte ranges to highlight.
+pub struct Hit {
+    pub index: u64,
+    pub spans: Vec<(u64, u64)>,
+}
+
+@derive(Copy)
+priv struct Candidate {
+    index: u64,
+    tier: u8,
+    score: i64,
+    contiguous_mask: u64,
+    boundary_mask: u64,
+}
+
+@derive(Copy)
+priv struct Classified {
+    tier: u8,
+    score: i64,
+    contiguous_mask: u64,
+    boundary_mask: u64,
+}
+
+@derive(Copy)
+priv struct TermMatch {
+    contiguous: bool,
+    boundary: bool,
+    score: i64,
+}
+
+priv const TIER_EXACT: u8 = 0u8
+priv const TIER_PREFIX: u8 = 1u8
+priv const TIER_CONTIGUOUS: u8 = 2u8
+priv const TIER_SCATTERED: u8 = 3u8
+
+@inline
+priv fn is_space(b: u8) -> bool {
+    std.text.is_ascii_space(b)
+}
+
+/// Byte offsets of the non-empty ASCII-whitespace-separated words in `q`.
+priv fn word_ranges(q: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let n: u64 = q.len
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && is_space(q.byte(i)) { i += 1u64 }
+        let start: u64 = i
+        while i < n && !is_space(q.byte(i)) { i += 1u64 }
+        if i > start { out.push((start, i)) }
+    }
+    out
+}
+
+@inline
+priv fn word_char(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b >= 128u8
+}
+
+priv fn on_boundary(label: str, start: u64, end: u64) -> bool {
+    if start > 0u64 && word_char(label.byte(start - 1u64)) { return false }
+    if end < label.len && word_char(label.byte(end)) { return false }
+    true
+}
+
+priv fn positions_contiguous(positions: [u64]) -> bool {
+    if positions.len == 0u64 { return false }
+    for i in 1..positions.len {
+        if positions[i] != positions[i - 1u64] + 1u64 { return false }
+    }
+    true
+}
+
+@inline
+priv fn positions_boundary(label: str, positions: [u64]) -> bool {
+    positions.len > 0u64
+        && on_boundary(label, positions[0u64], positions[positions.len - 1u64] + 1u64)
+}
+
+/// Classifies one space-separated query word against a label.
+priv fn classify_term(
+    mut m: fuzzy.Matcher,
+    slot: fuzzy.AnchorSlot,
+    word: view str,
+    label: str,
+    mut positions: Vec<u64>,
+) -> Option<TermMatch> {
+    positions.clear()
+    let score_opt: Option<i64> = m.match_indices_folded_into(word, label, fuzzy.CaseFold.Fold, mut positions)
+    let score: i64 = if score_opt is .Some(sc) { sc } else { return .None }
+    let pos: [u64] = positions.view_of()
+    if positions_contiguous(pos) {
+        let boundary: bool = positions_boundary(label, pos)
+            || (m.anchored_span(slot, label, fuzzy.Anchor.Boundary) is .Some(_))
+        return .Some(TermMatch { contiguous: true, boundary, score })
+    }
+    if m.anchored_span(slot, label, fuzzy.Anchor.Exact) is .Some(span) {
+        let boundary: bool = on_boundary(label, span.start, span.end)
+            || (m.anchored_span(slot, label, fuzzy.Anchor.Boundary) is .Some(_))
+        return .Some(TermMatch { contiguous: true, boundary, score })
+    }
+    .Some(TermMatch { contiguous: false, boundary: false, score })
+}
+
+/// Exact and prefix matches come first, then every word contiguous (boundary matches count
+/// higher), then scattered subsequences scored by the underlying fuzzy matcher.
+priv fn classify_and_score(
+    mut m: fuzzy.Matcher,
+    full_slot: fuzzy.AnchorSlot,
+    term_slots: [fuzzy.AnchorSlot],
+    q: str,
+    words: [(u64, u64)],
+    label: str,
+    mut positions: Vec<u64>,
+) -> Option<Classified> {
+    if m.anchored_span(full_slot, label, fuzzy.Anchor.Whole) is .Some(_) {
+        return .Some(Classified { tier: TIER_EXACT, score: 0i64, contiguous_mask: 0u64, boundary_mask: 0u64 })
+    }
+    if m.anchored_span(full_slot, label, fuzzy.Anchor.Prefix) is .Some(_) {
+        return .Some(Classified { tier: TIER_PREFIX, score: 0i64, contiguous_mask: 0u64, boundary_mask: 0u64 })
+    }
+    let all_contiguous: bool = true
+    let boundary_count: i64 = 0i64
+    let fuzzy_total: i64 = 0i64
+    let contiguous_mask: u64 = 0u64
+    let boundary_mask: u64 = 0u64
+    for k in 0..words.len {
+        let r: (u64, u64) = words[k]
+        let word: view str = q[r.0..r.1]
+        let tm: TermMatch = if classify_term(mut m, term_slots[k], word, label, mut positions) is .Some(value) {
+            value
+        } else {
+            return .None
+        }
+        fuzzy_total += tm.score
+        if tm.contiguous {
+            if k < 64u64 {
+                let bit: u64 = 1u64 << k
+                contiguous_mask |= bit
+                if tm.boundary { boundary_mask |= bit }
+            }
+            if tm.boundary { boundary_count += 1i64 }
+        } else {
+            all_contiguous = false
+        }
+    }
+    if all_contiguous {
+        .Some(Classified { tier: TIER_CONTIGUOUS, score: boundary_count, contiguous_mask, boundary_mask })
+    } else {
+        .Some(Classified { tier: TIER_SCATTERED, score: fuzzy_total, contiguous_mask, boundary_mask })
+    }
+}
+
+priv fn push_position_runs(mut raw: Vec<(u64, u64)>, positions: [u64]) {
+    if positions.len == 0u64 { return }
+    let start: u64 = positions[0u64]
+    let end: u64 = start + 1u64
+    for i in 1..positions.len {
+        let p: u64 = positions[i]
+        if p == end {
+            end = p + 1u64
+        } else {
+            raw.push((start, end))
+            start = p
+            end = p + 1u64
+        }
+    }
+    raw.push((start, end))
+}
+
+priv fn collect_term_spans(
+    mut raw: Vec<(u64, u64)>,
+    mut m: fuzzy.Matcher,
+    slot: fuzzy.AnchorSlot,
+    word: view str,
+    label: str,
+    mut positions: Vec<u64>,
+) {
+    if m.anchored_span(slot, label, fuzzy.Anchor.Boundary) is .Some(span) {
+        raw.push((span.start, span.end))
+        return
+    }
+    if m.anchored_span(slot, label, fuzzy.Anchor.Exact) is .Some(span) {
+        raw.push((span.start, span.end))
+        return
+    }
+    positions.clear()
+    if m.match_indices_folded_into(word, label, fuzzy.CaseFold.Fold, mut positions) is .Some(_) {
+        push_position_runs(mut raw, positions.view_of())
+    }
+}
+
+priv fn floor_boundary(label: str, at: u64) -> u64 {
+    let v: u64 = if at > label.len { label.len } else { at }
+    while v > 0u64 && !std.text.is_char_boundary(label, v) { v -= 1u64 }
+    v
+}
+
+priv fn ceil_boundary(label: str, at: u64) -> u64 {
+    let v: u64 = if at > label.len { label.len } else { at }
+    while v < label.len && !std.text.is_char_boundary(label, v) { v += 1u64 }
+    v
+}
+
+priv fn merge_spans(mut raw: Vec<(u64, u64)>, label: str) -> Vec<(u64, u64)> {
+    raw.sort_by(|a: (u64, u64), b: (u64, u64)| -> std.Ordering {
+        a.0.cmp(b.0).then(a.1.cmp(b.1))
+    })
+    let out: Vec<(u64, u64)> = []
+    for r in raw.view_of() {
+        let start: u64 = floor_boundary(label, r.0)
+        let end: u64 = ceil_boundary(label, r.1)
+        if start >= end { continue }
+        if out.len() > 0u64 {
+            let last: u64 = out.len() - 1u64
+            let prev: (u64, u64) = out[last]
+            if start <= prev.1 {
+                if end > prev.1 { out[last] = (prev.0, end) }
+                continue
+            }
+        }
+        out.push((start, end))
+    }
+    out
+}
+
+priv fn build_spans(
+    mut m: fuzzy.Matcher,
+    term_slots: [fuzzy.AnchorSlot],
+    q: str,
+    words: [(u64, u64)],
+    label: str,
+    contiguous_mask: u64,
+    boundary_mask: u64,
+    mut positions: Vec<u64>,
+) -> Vec<(u64, u64)> {
+    let raw: Vec<(u64, u64)> = Vec.with_capacity(words.len() * 4u64 + 1u64)
+    for k in 0..words.len() {
+        let r: (u64, u64) = words[k]
+        let word: view str = q[r.0..r.1]
+        if k >= 64u64 {
+            collect_term_spans(mut raw, mut m, term_slots[k], word, label, mut positions)
+            continue
+        }
+        let bit: u64 = 1u64 << k
+        if (boundary_mask & bit) != 0u64 {
+            if m.anchored_span(term_slots[k], label, fuzzy.Anchor.Boundary) is .Some(span) {
+                raw.push((span.start, span.end))
+                continue
+            }
+        } else if (contiguous_mask & bit) != 0u64 {
+            if m.anchored_span(term_slots[k], label, fuzzy.Anchor.Exact) is .Some(span) {
+                raw.push((span.start, span.end))
+                continue
+            }
+        }
+        positions.clear()
+        if m.match_indices_folded_into(word, label, fuzzy.CaseFold.Fold, mut positions) is .Some(_) {
+            push_position_runs(mut raw, positions.view_of())
+        }
+    }
+    merge_spans(mut raw, label)
+}
+
+priv fn selected_spans(
+    mut m: fuzzy.Matcher,
+    full_slot: fuzzy.AnchorSlot,
+    term_slots: [fuzzy.AnchorSlot],
+    q: str,
+    words: [(u64, u64)],
+    label: str,
+    tier: u8,
+    contiguous_mask: u64,
+    boundary_mask: u64,
+    mut positions: Vec<u64>,
+) -> Vec<(u64, u64)> {
+    if tier == TIER_EXACT {
+        let whole: Vec<(u64, u64)> = []
+        if label.len > 0u64 { whole.push((0u64, label.len)) }
+        return whole
+    }
+    if tier == TIER_PREFIX {
+        let spans: Vec<(u64, u64)> = []
+        if m.anchored_span(full_slot, label, fuzzy.Anchor.Prefix) is .Some(span) {
+            spans.push((span.start, span.end))
+        }
+        return spans
+    }
+    build_spans(mut m, term_slots, q, words, label, contiguous_mask, boundary_mask, mut positions)
+}
+
+priv fn take_count(total: u64, limit: u64) -> u64 {
+    if limit == 0u64 || limit > total { total } else { limit }
+}
+
+/// Ranks `labels` for `query`: exact, prefix, contiguous (word/path boundary favoured), then
+/// scattered; ties keep input order. Every whitespace-separated query word must match in any
+/// order, case-insensitively. `limit == 0` keeps every match; an empty query keeps input order.
+pub fn rank(query: str, labels: [str], limit: u64) -> Vec<Hit> {
+    let q: view str = std.text.trim_view(query)
+    let words: Vec<(u64, u64)> = word_ranges(q)
+    let out: Vec<Hit> = []
+    if words.len() == 0u64 {
+        for i in 0..take_count(labels.len, limit) {
+            out.push(Hit { index: i, spans: [] })
+        }
+        return out
+    }
+    let matcher: fuzzy.Matcher = fuzzy.Matcher.new(fuzzy.CaseMode.Insensitive)
+    let full_slot: fuzzy.AnchorSlot = fuzzy.AnchorSlot.new(q, fuzzy.CaseFold.Fold)
+    let term_slots: Vec<fuzzy.AnchorSlot> = Vec.with_capacity(words.len())
+    for r in words.view_of() {
+        let word: view str = q[r.0..r.1]
+        term_slots.push(fuzzy.AnchorSlot.new(word, fuzzy.CaseFold.Fold))
+    }
+    let wv: [(u64, u64)] = words.view_of()
+    let tv: [fuzzy.AnchorSlot] = term_slots.view_of()
+    let cands: Vec<Candidate> = Vec.with_capacity(labels.len)
+    let positions: Vec<u64> = Vec.with_capacity(64u64)
+    for i in 0..labels.len {
+        let label: str = labels[i]
+        if classify_and_score(mut matcher, full_slot, tv, q, wv, label, mut positions) is .Some(c) {
+            cands.push(Candidate {
+                index: i, tier: c.tier, score: c.score,
+                contiguous_mask: c.contiguous_mask, boundary_mask: c.boundary_mask,
+            })
+        }
+    }
+    cands.sort_by(|a: Candidate, b: Candidate| -> std.Ordering {
+        a.tier.cmp(b.tier).then(b.score.cmp(a.score)).then(a.index.cmp(b.index))
+    })
+    for ci in 0..take_count(cands.len(), limit) {
+        let cand: Candidate = cands[ci]
+        let label: str = labels[cand.index]
+        let spans: Vec<(u64, u64)> = selected_spans(
+            mut matcher, full_slot, tv, q, wv, label, cand.tier,
+            cand.contiguous_mask, cand.boundary_mask, mut positions,
+        )
+        out.push(Hit { index: cand.index, spans })
+    }
+    out
+}

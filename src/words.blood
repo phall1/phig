@@ -1,6 +1,247 @@
 /// Which words changed between two versions of a line.
 namespace phig.words
 
+priv const MAX_LINE_BYTES: u64 = 2000
+priv const MAX_CELLS: u64 = 250_000
+priv const NO_TOKEN: u64 = std.u64.MAX
+
+@derive(Copy)
+priv struct Token {
+    start: u64,
+    end: u64,
+}
+
+@inline
+priv fn is_space_byte(b: u8) -> bool {
+    std.text.is_ascii_space(b)
+}
+
+@inline
+priv fn is_word_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_' || b >= 128u8
+}
+
+priv fn scan_run(s: str, from: u64, word: bool) -> u64 {
+    let i: u64 = from
+    let n: u64 = s.len
+    while i < n {
+        let b: u8 = s.byte(i)
+        let inside: bool = if word { is_word_byte(b) } else { is_space_byte(b) }
+        if !inside { break }
+        i += 1u64
+    }
+    i
+}
+
+/// Word characters (including all non-ASCII bytes, never splitting UTF-8), whitespace runs and
+/// single punctuation bytes.
+priv fn tokenize(s: str) -> Vec<Token> {
+    let out: Vec<Token> = Vec.with_capacity(s.len / 2u64 + 1u64)
+    let n: u64 = s.len
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = s.byte(i)
+        if is_space_byte(b) {
+            let end: u64 = scan_run(s, i, false)
+            out.push(Token { start: i, end })
+            i = end
+        } else if is_word_byte(b) {
+            let end: u64 = scan_run(s, i, true)
+            out.push(Token { start: i, end })
+            i = end
+        } else {
+            out.push(Token { start: i, end: i + 1u64 })
+            i += 1u64
+        }
+    }
+    out
+}
+
+@inline
+priv fn token_eq(old: str, a: Token, new: str, b: Token) -> bool {
+    let len: u64 = a.end - a.start
+    if len != b.end - b.start { return false }
+    let k: u64 = 0u64
+    while k < len {
+        if old.byte(a.start + k) != new.byte(b.start + k) { return false }
+        k += 1u64
+    }
+    true
+}
+
+@inline
+priv fn token_nonspace_len(s: str, t: Token) -> u64 {
+    if is_space_byte(s.byte(t.start)) { 0u64 } else { t.end - t.start }
+}
+
+priv fn count_nonspace(tokens: [Token], s: str) -> u64 {
+    let total: u64 = 0u64
+    for t in tokens { total += token_nonspace_len(s, t) }
+    total
+}
+
+priv fn count_shared(old: str, old_tokens: [Token], from: u64, to: u64) -> u64 {
+    let total: u64 = 0u64
+    for i in from..to { total += token_nonspace_len(old, old_tokens[i]) }
+    total
+}
+
+@inline
+priv fn is_all_space_gap(line: str, tokens: [Token], from: u64, to: u64) -> bool {
+    for i in from..to {
+        let t: Token = tokens[i]
+        if !is_space_byte(line.byte(t.start)) { return false }
+    }
+    true
+}
+
+priv fn should_merge(line: str, tokens: [Token], previous: u64, current: u64) -> bool {
+    if current == previous + 1u64 { return true }
+    if is_all_space_gap(line, tokens, previous + 1u64, current) { return true }
+    if current == previous + 2u64 {
+        let gap: Token = tokens[previous + 1u64]
+        return gap.end - gap.start <= 2u64
+    }
+    false
+}
+
+priv fn note_change(
+    mut ranges: Vec<(u64, u64)>, previous: u64, current: u64, line: str, tokens: [Token],
+) -> u64 {
+    let t: Token = tokens[current]
+    if previous != NO_TOKEN && should_merge(line, tokens, previous, current) {
+        let last: u64 = ranges.len() - 1u64
+        let pair: (u64, u64) = ranges[last]
+        ranges[last] = (pair.0, t.end)
+    } else {
+        ranges.push((t.start, t.end))
+    }
+    current
+}
+
+priv fn fill_lcs_table(
+    old: str, old_tokens: [Token], old_from: u64,
+    new: str, new_tokens: [Token], new_from: u64,
+    a: u64, b: u64,
+) -> Vec<u32> {
+    let stride: u64 = b + 1u64
+    let dp: Vec<u32> = Vec.filled((a + 1u64) * stride, 0u32)
+    let i: u64 = a
+    while i > 0u64 {
+        i -= 1u64
+        let j: u64 = b
+        while j > 0u64 {
+            j -= 1u64
+            let here: u64 = i * stride + j
+            if token_eq(old, old_tokens[old_from + i], new, new_tokens[new_from + j]) {
+                dp[here] = dp[(i + 1u64) * stride + j + 1u64] + 1u32
+            } else {
+                let below: u32 = dp[(i + 1u64) * stride + j]
+                let right: u32 = dp[i * stride + j + 1u64]
+                dp[here] = if below >= right { below } else { right }
+            }
+        }
+    }
+    dp
+}
+
+priv fn common_prefix(old: str, ov: [Token], new: str, nv: [Token]) -> u64 {
+    let n: u64 = if ov.len < nv.len { ov.len } else { nv.len }
+    let i: u64 = 0u64
+    while i < n && token_eq(old, ov[i], new, nv[i]) { i += 1u64 }
+    i
+}
+
+priv fn common_suffix(old: str, ov: [Token], new: str, nv: [Token], prefix: u64) -> u64 {
+    let on: u64 = ov.len - prefix
+    let nn: u64 = nv.len - prefix
+    let n: u64 = if on < nn { on } else { nn }
+    let s: u64 = 0u64
+    while s < n && token_eq(old, ov[ov.len - 1u64 - s], new, nv[nv.len - 1u64 - s]) { s += 1u64 }
+    s
+}
+
+/// Walks the LCS table, recording changed token ranges on both sides and returning the number
+/// of shared non-space bytes inside the middle.
+priv fn collect_changes(
+    old: str, ov: [Token], new: str, nv: [Token],
+    prefix: u64, a: u64, b: u64, dp: [u32],
+    mut old_ranges: Vec<(u64, u64)>, mut new_ranges: Vec<(u64, u64)>,
+) -> u64 {
+    let stride: u64 = b + 1u64
+    let middle_shared: u64 = 0u64
+    let i: u64 = 0u64
+    let j: u64 = 0u64
+    let prev_old: u64 = NO_TOKEN
+    let prev_new: u64 = NO_TOKEN
+    while i < a && j < b {
+        if token_eq(old, ov[prefix + i], new, nv[prefix + j]) {
+            middle_shared += token_nonspace_len(old, ov[prefix + i])
+            i += 1u64
+            j += 1u64
+        } else {
+            let below: u32 = dp[(i + 1u64) * stride + j]
+            let right: u32 = dp[i * stride + j + 1u64]
+            if below >= right {
+                prev_old = note_change(mut old_ranges, prev_old, prefix + i, old, ov)
+                i += 1u64
+            } else {
+                prev_new = note_change(mut new_ranges, prev_new, prefix + j, new, nv)
+                j += 1u64
+            }
+        }
+    }
+    while i < a {
+        prev_old = note_change(mut old_ranges, prev_old, prefix + i, old, ov)
+        i += 1u64
+    }
+    while j < b {
+        prev_new = note_change(mut new_ranges, prev_new, prefix + j, new, nv)
+        j += 1u64
+    }
+    middle_shared
+}
+
+/// True when fewer than 30% of the total non-space bytes are shared (similarity is
+/// `2 * shared / total`).
+priv fn too_little_shared(shared: u64, total: u64) -> bool {
+    if total == 0u64 { return false }
+    shared * 100u64 < total * 15u64
+}
+
 /// Changed byte ranges of `old` and `new`, sorted, merged and on word boundaries. Both are empty
 /// when the lines are too different (or too long) for the marks to help.
-pub fn changed(old: str, new: str) -> (Vec<(u64, u64)>, Vec<(u64, u64)>) { ([], []) }
+pub fn changed(old: str, new: str) -> (Vec<(u64, u64)>, Vec<(u64, u64)>) {
+    if old == new { return ([], []) }
+    if old.len > MAX_LINE_BYTES || new.len > MAX_LINE_BYTES { return ([], []) }
+    let old_tokens: Vec<Token> = tokenize(old)
+    let new_tokens: Vec<Token> = tokenize(new)
+    let ov: [Token] = old_tokens.view_of()
+    let nv: [Token] = new_tokens.view_of()
+    let prefix: u64 = common_prefix(old, ov, new, nv)
+    let suffix: u64 = common_suffix(old, ov, new, nv, prefix)
+    let a: u64 = ov.len - prefix - suffix
+    let b: u64 = nv.len - prefix - suffix
+    if a > 0u64 && b > MAX_CELLS / a { return ([], []) }
+    let old_ranges: Vec<(u64, u64)> = []
+    let new_ranges: Vec<(u64, u64)> = []
+    let middle_shared: u64 = if a > 0u64 && b > 0u64 {
+        let dp: Vec<u32> = fill_lcs_table(old, ov, prefix, new, nv, prefix, a, b)
+        collect_changes(old, ov, new, nv, prefix, a, b, dp.view_of(), mut old_ranges, mut new_ranges)
+    } else {
+        if a > 0u64 {
+            let prev: u64 = NO_TOKEN
+            for i in 0..a { prev = note_change(mut old_ranges, prev, prefix + i, old, ov) }
+        } else if b > 0u64 {
+            let prev: u64 = NO_TOKEN
+            for j in 0..b { prev = note_change(mut new_ranges, prev, prefix + j, new, nv) }
+        }
+        0u64
+    }
+    let shared: u64 = count_shared(old, ov, 0u64, prefix)
+        + count_shared(old, ov, ov.len - suffix, ov.len)
+        + middle_shared
+    let total: u64 = count_nonspace(ov, old) + count_nonspace(nv, new)
+    if too_little_shared(shared, total) { return ([], []) }
+    (old_ranges, new_ranges)
+}

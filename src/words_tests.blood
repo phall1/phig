@@ -1,0 +1,230 @@
+/// Tests for word-level line changes.
+namespace phig.words
+
+priv fn marked_text(line: str, ranges: [(u64, u64)]) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in ranges {
+        let part: view str = line[r.0..r.1]
+        out.push(part.to_owned())
+    }
+    out
+}
+
+priv fn strip_ranges(line: str, ranges: [(u64, u64)]) -> str {
+    let out: str = std.text.with_capacity(line.len)
+    let at: u64 = 0u64
+    for r in ranges {
+        if r.0 > at {
+            let chunk: view str = line[at..r.0]
+            out.push(chunk)
+        }
+        at = r.1
+    }
+    if at < line.len {
+        let tail: view str = line[at..line.len]
+        out.push(tail)
+    }
+    out
+}
+
+priv fn assert_valid_ranges(line: str, ranges: [(u64, u64)]) {
+    let prev_end: u64 = 0u64
+    for i in 0..ranges.len {
+        let r: (u64, u64) = ranges[i]
+        assert r.0 < r.1
+        assert r.1 <= line.len
+        if i > 0u64 { assert r.0 > prev_end }
+        assert std.text.is_char_boundary(line, r.0)
+        assert std.text.is_char_boundary(line, r.1)
+        prev_end = r.1
+    }
+}
+
+/// Remaining matched token text with whitespace and absorbed tiny (<= 2 byte) tokens ignored.
+priv fn remaining_signature(line: str, ranges: [(u64, u64)]) -> str {
+    let tokens: Vec<Token> = tokenize(line)
+    let sig: str = ""
+    let ri: u64 = 0u64
+    for t in tokens.view_of() {
+        while ri < ranges.len && ranges[ri].1 <= t.start { ri += 1u64 }
+        let covered: bool = ri < ranges.len && ranges[ri].0 <= t.start && t.end <= ranges[ri].1
+        if !covered && !is_space_byte(line.byte(t.start)) && t.end - t.start > 2u64 {
+            let chunk: view str = line[t.start..t.end]
+            sig.push(chunk)
+            sig.push("\u{1f}")
+        }
+    }
+    sig
+}
+
+test "equal lines and overlong lines mark nothing" {
+    assert changed("same line", "same line") == ([], [])
+    let long: str = "x".repeat(2001u64)
+    assert changed(long, "other") == ([], [])
+    assert changed("other", long) == ([], [])
+}
+
+test "words are marked independently on both sides" {
+    let old: str = "let café = 100; // old value"
+    let new: str = "let café = 250; // new value"
+    let (or, nr) = changed(old, new)
+    assert marked_text(old, or) == ["100", "old"]
+    assert marked_text(new, nr) == ["250", "new"]
+    assert_valid_ranges(old, or)
+    assert_valid_ranges(new, nr)
+}
+
+test "changes separated only by whitespace or one tiny token merge" {
+    let (or, nr) = changed("keep a b", "keep x y")
+    assert or == [(5u64, 8u64)]
+    assert nr == [(5u64, 8u64)]
+    let (or2, nr2) = changed("keep a.b", "keep x.y")
+    assert or2 == [(5u64, 8u64)]
+    assert nr2 == [(5u64, 8u64)]
+    let (or3, nr3) = changed("keep a foo b", "keep x foo y")
+    assert or3 == [(5u64, 6u64), (11u64, 12u64)]
+    assert nr3 == [(5u64, 6u64), (11u64, 12u64)]
+}
+
+test "leading indentation changes mark the indentation" {
+    let (or, nr) = changed("   foo", "    foo")
+    assert or == [(0u64, 3u64)]
+    assert nr == [(0u64, 4u64)]
+    let (or2, nr2) = changed("\tfoo", "  foo")
+    assert or2 == [(0u64, 1u64)]
+    assert nr2 == [(0u64, 2u64)]
+}
+
+test "unicode ranges stay on scalar boundaries" {
+    let (or, nr) = changed("a é b", "a è b")
+    assert or == [(2u64, 4u64)]
+    assert nr == [(2u64, 4u64)]
+    let (or2, nr2) = changed("café x", "café y")
+    assert or2 == [(6u64, 7u64)]
+    assert nr2 == [(6u64, 7u64)]
+}
+
+test "noise threshold and token-work bound return empty" {
+    assert changed("common aaaaaaaaaa", "common bbbbbbbbbb cccccccccc") == ([], [])
+    let (or, nr) = changed("common aaaa", "common bbbb cccc")
+    assert marked_text("common aaaa", or) == ["aaaa"]
+    assert marked_text("common bbbb cccc", nr) == ["bbbb cccc"]
+    let w: str = "w".repeat(1000u64)
+    let bangs: str = "!".repeat(501u64)
+    let quests: str = "?".repeat(501u64)
+    let a: str = "${w}${bangs}"
+    let b: str = "${w}${quests}"
+    assert changed(a, b) == ([], [])
+}
+
+@overflow(wrap)
+priv fn next_rng(x: u64) -> u64 {
+    x * 6364136223846793005u64 + 1442695040888963407u64
+}
+
+@overflow(wrap)
+priv fn mix_rng(a: u64, b: u64) -> u64 {
+    a + b
+}
+
+@overflow(wrap)
+priv fn seed_rng(seed: u64, mul: u64, add: u64) -> u64 {
+    seed * mul + add
+}
+
+@overflow(wrap)
+priv fn pick_token(rng: u64) -> str {
+    let k: u64 = (rng >> 32u64) % 17u64
+    match k {
+        0u64 => "let"
+        1u64 => "x"
+        2u64 => "foo"
+        3u64 => "café"
+        4u64 => "λ"
+        5u64 => "="
+        6u64 => "+"
+        7u64 => "."
+        8u64 => "("
+        9u64 => " "
+        10u64 => "  "
+        11u64 => "\t"
+        12u64 => "a1_2"
+        13u64 => ";"
+        14u64 => "bar"
+        15u64 => "界"
+        _ => " "
+    }
+}
+
+
+@overflow(wrap)
+priv fn pick_word(rng: u64) -> str {
+    match ((rng >> 32u64) % 8u64) {
+        0u64 => "alpha"
+        1u64 => "beta"
+        2u64 => "café"
+        3u64 => "gamma"
+        4u64 => "delta"
+        5u64 => "lambda"
+        6u64 => "界"
+        _ => "x1"
+    }
+}
+
+priv fn word_run(rng: u64, count: u64) -> (str, u64) {
+    let out: str = ""
+    let r: u64 = rng
+    for _ in 0..count {
+        r = next_rng(r)
+        out.push(pick_word(r))
+    }
+    (out, r)
+}
+
+priv fn push_tokens(rng: u64, count: u64) -> (str, u64) {
+    let out: str = ""
+    let r: u64 = rng
+    for _ in 0..count {
+        r = next_rng(r)
+        out.push(pick_token(r))
+    }
+    (out, r)
+}
+
+test "seeded property: marked ranges are valid and removing them leaves equal token text" (seed: u64) {
+    let rng: u64 = seed_rng(seed, 0x9e3779b97f4a7c15u64, 1u64)
+    for i in 0..160u64 {
+        let (prefix_words, r1) = word_run(mix_rng(rng, i * 2u64), 2u64 + (i % 3u64))
+        let (middle_old, r2) = push_tokens(r1, i % 4u64)
+        let (middle_new, r3) = push_tokens(r2, (i / 2u64) % 4u64)
+        let (suffix_words, _) = word_run(r3, 2u64 + ((i + 1u64) % 3u64))
+        let old: str = " ${prefix_words} ${middle_old} ${suffix_words} "
+        let new: str = " ${prefix_words} ${middle_new} ${suffix_words} "
+        let (or, nr) = changed(old, new)
+        if old == new {
+            assert or.len() == 0u64 && nr.len() == 0u64
+        } else {
+            assert or.len() > 0u64 || nr.len() > 0u64
+        }
+        assert_valid_ranges(old, or)
+        assert_valid_ranges(new, nr)
+        if or.len() > 0u64 || nr.len() > 0u64 {
+            assert remaining_signature(old, or) == remaining_signature(new, nr)
+        }
+    }
+}
+
+test "seeded property: arbitrary random lines keep invariant and bounds" (seed: u64) {
+    let rng: u64 = seed_rng(seed, 0x2545f4914f6cdd1du64, 7u64)
+    for i in 0..80u64 {
+        let (old, r1) = push_tokens(mix_rng(rng, i * 3u64), (i % 11u64) + 1u64)
+        let (new, _) = push_tokens(r1, ((i / 3u64) % 11u64) + 1u64)
+        let (or, nr) = changed(old, new)
+        assert_valid_ranges(old, or)
+        assert_valid_ranges(new, nr)
+        if or.len() > 0u64 || nr.len() > 0u64 {
+            assert remaining_signature(old, or) == remaining_signature(new, nr)
+        }
+        if old == new { assert or.len() == 0u64 && nr.len() == 0u64 }
+    }
+}
