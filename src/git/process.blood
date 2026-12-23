@@ -11,8 +11,406 @@ pub struct Output {
     pub truncated: bool
 }
 
+priv const READ_SLICE_NS: u64 = 5_000_000
+priv const STDERR_TAIL: u64 = 65_536
+priv const STDERR_COMPACT: u64 = 131_072
+priv const GLOBAL_CONFIG: [str; 12] = [
+    "color.ui=false",
+    "core.pager=cat",
+    "core.fsmonitor=false",
+    "core.quotePath=false",
+    "diff.mnemonicPrefix=false",
+    "diff.noprefix=false",
+    "diff.srcPrefix=a/",
+    "diff.dstPrefix=b/",
+    "diff.external=",
+    "diff.trustExitCode=false",
+    "log.showSignature=false",
+    "fetch.writeCommitGraph=false",
+]
+
 /// `what` finishes "could not …". Fails for spawn errors, deadline and cancellation; a non-zero
 /// exit is the caller's to judge from `code`.
 pub fn run(c: phig.git.Client, cwd: str, args: [std.bytes.Bytes], limit: u64, what: str, stop: () -> bool) -> Output needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { phig.git.Failure } {
-    fail phig.git.Failure { kind: .Io, what: what.clone(), detail: "not implemented" }
+    if stop() {
+        fail phig.git.Failure { kind: .Cancelled, what: what.clone(), detail: "Git was not started because the request was cancelled" }
+    }
+    for i in 0..args.len() {
+        if has_nul(args[i].view_of()) {
+            fail phig.git.Failure { kind: .Io, what: what.clone(), detail: "Git argument contains a NUL byte" }
+        }
+    }
+    if c.timeout_ns == 0 {
+        fail phig.git.Failure { kind: .TimedOut, what: what.clone(), detail: timeout_detail(0) }
+    }
+    let child: std.sys.IoChild = spawn_git(c, cwd, args, what)?
+    supervise(move child, limit, what, c.timeout_ns, stop)?
+}
+
+priv fn has_nul(bytes: [u8]) -> bool {
+    for i in 0..bytes.len() {
+        if bytes[i] == 0u8 { return true }
+    }
+    false
+}
+
+priv fn spawn_git(c: phig.git.Client, cwd: str, args: [std.bytes.Bytes], what: str) -> std.sys.IoChild needs { std.sys.Process, std.sys.Env } fails { phig.git.Failure } {
+    match first_non_utf8(args) {
+        Option.Some { value: at } => spawn_raw(c, cwd, args, at, what)?,
+        Option.None => spawn_text(c, cwd, args, what)?,
+    }
+}
+
+priv fn first_non_utf8(args: [std.bytes.Bytes]) -> Option<u64> {
+    for i in 0..args.len() {
+        if !std.bytes.is_valid_utf8(args[i].view_of()) {
+            return Option.Some { value: i }
+        }
+    }
+    Option.None
+}
+
+priv fn spawn_text(c: phig.git.Client, cwd: str, args: [std.bytes.Bytes], what: str) -> std.sys.IoChild needs { std.sys.Process, std.sys.Env } fails { phig.git.Failure } {
+    let cmd: std.sys.Command = std.sys.command(c.program)
+    append_global(mut cmd, cwd)
+    for i in 0..args.len() {
+        std.sys.arg(mut cmd, arg_text(args[i]))
+    }
+    std.sys.timeout(mut cmd, c.timeout_ns)
+    cmd.env = .Some(child_env())
+    let opts: std.sys.SpawnOptions = std.sys.SpawnOptions.piped()
+    opts.stdin = std.sys.StdinMode.Null
+    try {
+        std.sys.spawn_io(cmd, opts)?
+    } catch {
+        e => fail spawn_failure(what, e),
+    }
+}
+
+/// Non-UTF-8 arguments travel through `xargs -0`, which rebuilds a raw argv and runs the
+/// command directly while `IoChild` keeps streaming, the deadline and group cleanup.
+priv fn spawn_raw(c: phig.git.Client, cwd: str, args: [std.bytes.Bytes], at: u64, what: str) -> std.sys.IoChild needs { std.sys.Process, std.sys.Env } fails { phig.git.Failure } {
+    let cmd: std.sys.Command = std.sys.command("xargs")
+    std.sys.arg(mut cmd, "-0")
+    std.sys.arg(mut cmd, "--")
+    std.sys.arg(mut cmd, c.program)
+    append_global(mut cmd, cwd)
+    for i in 0..at {
+        std.sys.arg(mut cmd, arg_text(args[i]))
+    }
+    std.sys.timeout(mut cmd, c.timeout_ns)
+    cmd.env = .Some(child_env())
+    let opts: std.sys.SpawnOptions = std.sys.SpawnOptions.piped()
+    let child: std.sys.IoChild = try {
+        std.sys.spawn_io(cmd, opts)?
+    } catch {
+        e => fail spawn_failure(what, e),
+    }
+    let payload: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in at..args.len() {
+        payload.push_bytes(args[i].view_of())
+        payload.push_byte(0)
+    }
+    let write_err: Option<std.sys.IoError> = try {
+        child.write_all(payload.view_of())?
+        Option.None
+    } catch {
+        e => Option.Some { value: e },
+    }
+    match write_err {
+        Option.Some { value: e } => if e.kind is std.sys.IoKind.BrokenPipe {
+            ()
+        } else {
+            std.sys.IoChild.abort(move child)
+            fail sys_failure(.Io, what, e)
+        },
+        Option.None => (),
+    }
+    child.close_stdin()
+    child
+}
+
+priv fn append_global(mut cmd: std.sys.Command, cwd: str) {
+    if cwd.len > 0 {
+        std.sys.arg(mut cmd, "-C")
+        std.sys.arg(mut cmd, cwd)
+    }
+    std.sys.arg(mut cmd, "--no-pager")
+    std.sys.arg(mut cmd, "--literal-pathspecs")
+    for entry in GLOBAL_CONFIG {
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, entry)
+    }
+}
+
+priv fn arg_text(arg: std.bytes.Bytes) -> str {
+    std.bytes.to_str(arg.view_of()) ?? ""
+}
+
+priv fn env_removed(name: str) -> bool {
+    name == "GIT_GLOB_PATHSPECS" || name == "GIT_NOGLOB_PATHSPECS" || name == "GIT_ICASE_PATHSPECS"
+        || name == "GIT_DIR" || name == "GIT_WORK_TREE" || name == "GIT_INDEX_FILE"
+        || name == "GIT_OBJECT_DIRECTORY" || name == "GIT_ALTERNATE_OBJECT_DIRECTORIES"
+        || name == "GIT_CONFIG_COUNT" || name == "GIT_CONFIG_KEY_0" || name == "GIT_CONFIG_VALUE_0"
+}
+
+priv fn env_overridden(name: str) -> bool {
+    name == "GIT_PAGER" || name == "PAGER" || name == "GIT_TERMINAL_PROMPT" || name == "GIT_OPTIONAL_LOCKS"
+        || name == "GIT_NO_LAZY_FETCH" || name == "GIT_LITERAL_PATHSPECS"
+        || name == "GIT_NO_REPLACE_OBJECTS" || name == "GIT_EXTERNAL_DIFF" || name == "LC_ALL"
+}
+
+priv fn child_env() -> std.Vec<str> needs { std.sys.Env } {
+    let vars: Vec<(str, str)> = std.sys.Env.vars()
+    let out: Vec<str> = Vec.with_capacity(vars.len() + 9)
+    for i in 0..vars.len() {
+        let name: str = vars[i].0
+        if env_removed(name) || env_overridden(name) { continue }
+        let entry: str = name.clone()
+        entry.push("=")
+        entry.push(vars[i].1)
+        out.push(move entry)
+    }
+    out.push("GIT_PAGER=cat")
+    out.push("PAGER=cat")
+    out.push("GIT_TERMINAL_PROMPT=0")
+    out.push("GIT_OPTIONAL_LOCKS=0")
+    out.push("GIT_NO_LAZY_FETCH=1")
+    out.push("GIT_LITERAL_PATHSPECS=1")
+    out.push("GIT_NO_REPLACE_OBJECTS=1")
+    out.push("GIT_EXTERNAL_DIFF=")
+    out.push("LC_ALL=C")
+    out
+}
+
+priv fn spawn_failure(what: str, e: std.sys.IoError) -> phig.git.Failure {
+    phig.git.Failure { kind: .Io, what: what.clone(), detail: io_detail(e) }
+}
+
+priv fn io_detail(e: std.sys.IoError) -> str {
+    let message: str = std.sys.IoKind.message(e.kind)
+    if e.path.is_empty() {
+        return message
+    }
+    let path: str = phig.text.visible(std.bytes.of_str(e.path))
+    "$path: $message"
+}
+
+priv fn sys_failure(kind: phig.git.FailKind, what: str, e: std.sys.IoError) -> phig.git.Failure {
+    phig.git.Failure { kind, what: what.clone(), detail: io_detail(e) }
+}
+
+priv fn abort_failure(move child: std.sys.IoChild, kind: phig.git.FailKind, what: str, detail: str) -> phig.git.Failure needs { std.sys.Process } {
+    std.sys.IoChild.abort(move child)
+    phig.git.Failure { kind, what: what.clone(), detail: detail.clone() }
+}
+
+priv fn timeout_detail(timeout_ns: u64) -> str {
+    let ms: u64 = timeout_ns / 1_000_000
+    "Git did not finish within $ms ms"
+}
+
+@derive(Copy, Eq)
+priv enum ChunkState { Data, Eof, Timeout }
+
+@derive(Copy)
+priv struct ReadOutcome {
+    state: ChunkState,
+    overflow: bool,
+}
+
+priv fn append_output(mut out: std.bytes.Bytes, data: [u8], limit: u64) -> bool {
+    let room: u64 = if out.len() >= limit { 0 } else { limit - out.len() }
+    if data.len() > room {
+        if room > 0 {
+            out.push_bytes(data[0..room])
+        }
+        return true
+    }
+    out.push_bytes(data)
+    false
+}
+
+priv fn append_tail(mut tail: Vec<u8>, data: [u8]) {
+    if data.len() >= STDERR_TAIL {
+        tail.clear()
+        tail.push_bytes(data[data.len() - STDERR_TAIL..])
+        return
+    }
+    tail.push_bytes(data)
+    if tail.len() > STDERR_COMPACT {
+        std.Vec.consume(mut tail, tail.len() - STDERR_TAIL)
+    }
+}
+
+priv fn tail_bytes(move tail: Vec<u8>) -> Vec<u8> {
+    if tail.len() > STDERR_TAIL {
+        return tail[tail.len() - STDERR_TAIL..].to_vec()
+    }
+    tail
+}
+
+priv fn read_into(mut child: std.sys.IoChild, mut chunk: std.bytes.Bytes, mut out: std.bytes.Bytes, mut tail: Vec<u8>, limit: u64, stderr: bool, timeout_ns: u64) -> std.Result<ReadOutcome, std.sys.IoError> {
+    chunk.clear()
+    let result: std.Result<u64, std.sys.IoError> = try {
+        let n: u64 = if stderr {
+            child.read_stderr_within(mut chunk, timeout_ns)?
+        } else {
+            child.read_stdout_within(mut chunk, timeout_ns)?
+        }
+        std.Result.Ok(n)
+    } catch {
+        e => std.Result.Err(e),
+    }
+    match result {
+        std.Result.Ok(n) => if n == 0u64 {
+            std.Result.Ok(ReadOutcome { state: ChunkState.Eof, overflow: false })
+        } else if stderr {
+            append_tail(mut tail, chunk.view_of())
+            std.Result.Ok(ReadOutcome { state: ChunkState.Data, overflow: false })
+        } else {
+            let overflow: bool = append_output(mut out, chunk.view_of(), limit)
+            std.Result.Ok(ReadOutcome { state: ChunkState.Data, overflow })
+        },
+        std.Result.Err(e) => if e.kind is std.sys.IoKind.TimedOut {
+            std.Result.Ok(ReadOutcome { state: ChunkState.Timeout, overflow: false })
+        } else {
+            std.Result.Err(e)
+        },
+    }
+}
+
+priv fn exit_code(exit: std.sys.Exit) -> i32 {
+    match exit {
+        std.sys.Exit.Code { code } => code.to_i32(),
+        std.sys.Exit.Signal { number } => 128i32 + number.to_i32(),
+        std.sys.Exit.Unknown => -1i32,
+    }
+}
+
+priv fn finish_output(move out: std.bytes.Bytes, move tail: Vec<u8>, code: i32, truncated: bool) -> Output {
+    let tail_raw: Vec<u8> = tail_bytes(move tail)
+    Output {
+        stdout: std.bytes.Bytes.into_vec(move out),
+        stderr: phig.text.visible(tail_raw),
+        code,
+        truncated,
+    }
+}
+
+priv fn probe_timeout(mut child: std.sys.IoChild) -> std.Result<Option<std.sys.Exit>, std.sys.IoError> {
+    try {
+        std.Result.Ok(child.wait_within(0)?)
+    } catch {
+        e => std.Result.Err(e),
+    }
+}
+
+priv fn supervise(move child: std.sys.IoChild, limit: u64, what: str, timeout_ns: u64, stop: () -> bool) -> Output needs { std.sys.Process } fails { phig.git.Failure } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let tail: Vec<u8> = []
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.new()
+    let out_done: bool = false
+    let err_done: bool = false
+    let truncated: bool = false
+    let exit_opt: Option<std.sys.Exit> = Option.None
+    loop {
+        let exited: bool = exit_opt is .Some(_)
+        if !exited {
+            if stop() {
+                fail abort_failure(move child, .Cancelled, what, "Git was cancelled")
+            }
+            let waited: std.Result<Option<std.sys.Exit>, std.sys.IoError> = try {
+                std.Result.Ok(child.try_wait()?)
+            } catch {
+                e => std.Result.Err(e),
+            }
+            match waited {
+                std.Result.Ok(value) => match value {
+                    Option.Some { value: status } => exit_opt = Option.Some { value: status },
+                    Option.None => (),
+                },
+                std.Result.Err(e) => fail abort_failure(move child, .Io, what, io_detail(e)),
+            }
+        }
+        let progress: bool = false
+        if !out_done {
+            match read_into(mut child, mut chunk, mut out, mut tail, limit, false, 0) {
+                std.Result.Ok(r) => match r.state {
+                    ChunkState.Data => {
+                        progress = true
+                        if r.overflow { truncated = true }
+                    },
+                    ChunkState.Eof => out_done = true,
+                    ChunkState.Timeout => (),
+                },
+                std.Result.Err(e) => fail abort_failure(move child, .Io, what, io_detail(e)),
+            }
+        }
+        if !err_done {
+            match read_into(mut child, mut chunk, mut out, mut tail, limit, true, 0) {
+                std.Result.Ok(r) => match r.state {
+                    ChunkState.Data => progress = true,
+                    ChunkState.Eof => err_done = true,
+                    ChunkState.Timeout => (),
+                },
+                std.Result.Err(e) => fail abort_failure(move child, .Io, what, io_detail(e)),
+            }
+        }
+        if truncated {
+            let code: i32 = match exit_opt {
+                Option.Some { value: status } => exit_code(status),
+                Option.None => 137i32,
+            }
+            std.sys.IoChild.abort(move child)
+            return finish_output(move out, move tail, code, true)
+        }
+        match exit_opt {
+            Option.Some { value: status } => {
+                if !(out_done && err_done) && progress { continue }
+                std.sys.IoChild.abort(move child)
+                return finish_output(move out, move tail, exit_code(status), false)
+            },
+            Option.None => (),
+        }
+        if out_done && err_done {
+            let waited: std.Result<Option<std.sys.Exit>, std.sys.IoError> = try {
+                std.Result.Ok(child.wait_within(READ_SLICE_NS)?)
+            } catch {
+                e => std.Result.Err(e),
+            }
+            match waited {
+                std.Result.Ok(value) => match value {
+                    Option.Some { value: status } => exit_opt = Option.Some { value: status },
+                    Option.None => (),
+                },
+                std.Result.Err(e) => if e.kind is std.sys.IoKind.TimedOut {
+                    fail abort_failure(move child, .TimedOut, what, timeout_detail(timeout_ns))
+                } else {
+                    fail abort_failure(move child, .Io, what, io_detail(e))
+                },
+            }
+            continue
+        }
+        if progress { continue }
+        let stderr: bool = out_done
+        match read_into(mut child, mut chunk, mut out, mut tail, limit, stderr, READ_SLICE_NS) {
+            std.Result.Ok(r) => match r.state {
+                ChunkState.Data => if r.overflow { truncated = true },
+                ChunkState.Eof => if stderr { err_done = true } else { out_done = true },
+                ChunkState.Timeout => match probe_timeout(mut child) {
+                    std.Result.Ok(value) => match value {
+                        Option.Some { value: status } => exit_opt = Option.Some { value: status },
+                        Option.None => (),
+                    },
+                    std.Result.Err(e) => if e.kind is std.sys.IoKind.TimedOut {
+                        fail abort_failure(move child, .TimedOut, what, timeout_detail(timeout_ns))
+                    } else {
+                        fail abort_failure(move child, .Io, what, io_detail(e))
+                    },
+                },
+            },
+            std.Result.Err(e) => fail abort_failure(move child, .Io, what, io_detail(e)),
+        }
+    }
 }

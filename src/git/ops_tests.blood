@@ -1,0 +1,705 @@
+/// Tests for Git argument construction, discovery, query loading, and failure mapping.
+namespace phig.git.ops
+
+priv fn arg_text(b: std.bytes.Bytes) -> str {
+    std.bytes.to_str(b.view_of()) ?? "<raw>"
+}
+
+priv fn flat_args(args: Vec<std.bytes.Bytes>) -> str {
+    let out: str = ""
+    for i in 0..args.len() {
+        if i > 0u64 { out.push("|") }
+        out.push(arg_text(args[i]))
+    }
+    out
+}
+
+priv fn chmod_x(path: str) -> bool needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command("/bin/chmod")
+    std.sys.arg(mut cmd, "755")
+    std.sys.arg(mut cmd, path)
+    try {
+        let _ = std.sys.Process.run(cmd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+        std.sys.Nonzero { .. } => false,
+    }
+}
+
+priv fn git_ok(dir: str, argv: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command("git")
+    std.sys.in_dir(mut cmd, dir)
+    for a in argv {
+        std.sys.arg(mut cmd, a)
+    }
+    try {
+        let _ = std.sys.Process.run(cmd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+        std.sys.Nonzero { .. } => false,
+    }
+}
+
+priv fn init_repo(dir: str) needs { std.sys.Process, std.sys.Fs } {
+    let made: bool = try { std.sys.Fs.make_dir_all(dir)?; true } catch { std.sys.IoError { .. } => false }
+    assert made
+    assert git_ok(dir, ["init", "-q", "-b", "main"])
+    assert git_ok(dir, ["config", "user.name", "Phig Test"])
+    assert git_ok(dir, ["config", "user.email", "phig@example.invalid"])
+    assert git_ok(dir, ["config", "commit.gpgsign", "false"])
+}
+
+priv fn write_file(path: str, text: str) needs { std.sys.Fs } {
+    let ok: bool = try { std.sys.write_text(path, text)?; true } catch { std.sys.IoError { .. } => false }
+    assert ok
+}
+
+priv fn commit_all(dir: str, message: str) needs { std.sys.Process } {
+    assert git_ok(dir, ["add", "--all"])
+    assert git_ok(dir, ["commit", "-q", "-m", message.clone()])
+}
+
+priv fn make_script(path: str, body: str) needs { std.sys.Process, std.sys.Fs } {
+    write_file(path, body)
+    assert chmod_x(path)
+}
+
+priv fn symlink(target: str, link: str) needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command("/bin/ln")
+    std.sys.arg(mut cmd, "-s")
+    std.sys.arg(mut cmd, target)
+    std.sys.arg(mut cmd, link)
+    let ok: bool = try {
+        let _ = std.sys.Process.run(cmd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+        std.sys.Nonzero { .. } => false,
+    }
+    assert ok
+}
+
+test "argument builders match Git's CLI contract" {
+    let path = phig.domain.Path.of(std.bytes.of_str("dir/a b.rs").view_of())
+    let range = phig.domain.Range {
+        rev: Option.Some { value: "feat/x" },
+        scope: phig.domain.RefScope { all: true, branches: false, remotes: true, tags: true },
+        paths: [path.clone()],
+    }
+    let h = history_args(range, 7u64, 5000u64)
+    assert flat_args(h) == "log|-z|--decorate=full|--format=${phig.git.parse.LOG_FORMAT}|--max-count=4097|--skip=7|--topo-order|--all|--remotes|--tags|--end-of-options|feat/x|--|dir/a b.rs"
+
+    let scoped = phig.domain.Range {
+        rev: Option.None,
+        scope: phig.domain.RefScope { branches: true },
+        paths: [],
+    }
+    let h2 = history_args(scoped, 0u64, 0u64)
+    assert flat_args(h2) == "log|-z|--decorate=full|--format=${phig.git.parse.LOG_FORMAT}|--max-count=2|--skip=0|--topo-order|--branches|--end-of-options|--"
+
+    let client = phig.git.Client { context: 1200u64, algorithm: "patience", whitespace: "ignore-all" }
+    let id = phig.domain.Oid.parse(std.bytes.of_str("0123456789012345678901234567890123456789").view_of()) ?? phig.domain.Oid { len: 0u8, raw: [0u8; 32] }
+    let parent = phig.domain.Oid.parse(std.bytes.of_str("1111111111111111111111111111111111111111").view_of()) ?? phig.domain.Oid { len: 0u8, raw: [0u8; 32] }
+    let paths: Vec<phig.domain.Path> = [path.clone()]
+    let d = commit_diff_args(client, id, Option.Some { value: parent }, paths)
+    assert flat_args(d) == "diff|--no-ext-diff|--no-textconv|--color=never|--find-renames|--patch|--unified=999|--diff-algorithm=patience|--ignore-all-space|--end-of-options|1111111111111111111111111111111111111111|0123456789012345678901234567890123456789|--|dir/a b.rs"
+    let root = commit_diff_args(phig.git.Client {}, id, Option.None, paths)
+    assert flat_args(root) == "diff-tree|--root|--no-commit-id|-r|--no-ext-diff|--no-textconv|--color=never|--find-renames|--patch|--unified=3|--diff-algorithm=histogram|--end-of-options|0123456789012345678901234567890123456789|--|dir/a b.rs"
+    let meta = commit_metadata_args("HEAD^{commit}")
+    assert flat_args(meta) == "show|-s|-z|--decorate=full|--format=${phig.git.parse.COMMIT_FORMAT}|--end-of-options|HEAD^{commit}|--"
+
+    assert flat_args(merge_base_args(parent, id)) == "merge-base|--all|--end-of-options|1111111111111111111111111111111111111111|0123456789012345678901234567890123456789"
+    assert flat_args(ahead_behind_args(parent, id)) == "rev-list|--left-right|--count|--end-of-options|1111111111111111111111111111111111111111...0123456789012345678901234567890123456789"
+    let cmp = compare_diff_args(phig.git.Client { whitespace: "ignore-eol" }, parent, id, paths)
+    assert flat_args(cmp) == "diff|--no-ext-diff|--no-textconv|--color=never|--find-renames|--patch|--unified=3|--diff-algorithm=histogram|--ignore-space-at-eol|--end-of-options|1111111111111111111111111111111111111111|0123456789012345678901234567890123456789|--|dir/a b.rs"
+
+    assert flat_args(refs_args()) == "for-each-ref|--format=${phig.git.parse.REF_FORMAT}|refs/heads|refs/remotes|refs/tags|refs/stash"
+    assert flat_args(status_args(false)) == "status|--porcelain=v2|-z|--branch|--untracked-files=all"
+    assert flat_args(status_args(true)) == "status|--porcelain=v2|-z|--branch|--untracked-files=all|--ignored=matching"
+    assert flat_args(tree_args(id, Option.Some { value: path.clone() })) == "ls-tree|-z|-l|--end-of-options|0123456789012345678901234567890123456789:dir/a b.rs"
+    assert flat_args(tree_args(id, Option.None)) == "ls-tree|-z|-l|--end-of-options|0123456789012345678901234567890123456789"
+    assert flat_args(blame_args(parent, path)) == "blame|--line-porcelain|--root|--no-textconv|1111111111111111111111111111111111111111|--|dir/a b.rs"
+    assert flat_args(stashes_args()) == "stash|list|-z|--format=${phig.git.parse.STASH_FORMAT}"
+    assert flat_args(resolve_args("HEAD")) == "rev-parse|--verify|--end-of-options|HEAD^{commit}"
+    assert flat_args(cat_file_size_args(id)) == "cat-file|-s|--end-of-options|0123456789012345678901234567890123456789"
+    assert flat_args(cat_file_blob_args(id)) == "cat-file|blob|--end-of-options|0123456789012345678901234567890123456789"
+}
+
+test "working and untracked argument builders cover every side and unborn tree" {
+    let repo = phig.domain.Repository {
+        root: phig.domain.Path.of(std.bytes.of_str("/repo").view_of()),
+        git_dir: phig.domain.Path.of(std.bytes.of_str("/repo/.git").view_of()),
+        bare: false,
+        format: phig.domain.ObjectFormat.Sha1,
+        git_version: "2.45.1",
+        head: Option.Some { value: phig.domain.Oid.parse(std.bytes.of_str("0123456789012345678901234567890123456789").view_of()) ?? phig.domain.Oid { len: 0u8, raw: [0u8; 32] } },
+        branch: Option.Some { value: "main" },
+    }
+    let path = phig.domain.Path.of(std.bytes.of_str("file.txt").view_of())
+    let c = phig.git.Client {}
+    let unstaged = working_args(c, repo, Option.Some { value: path.clone() }, phig.git.Side.Unstaged)
+    assert flat_args(unstaged) == "diff|--no-ext-diff|--no-textconv|--color=never|--find-renames|--patch|--unified=3|--diff-algorithm=histogram|--|file.txt"
+    let staged = working_args(c, repo, Option.Some { value: path.clone() }, phig.git.Side.Staged)
+    assert flat_args(staged) == "diff|--no-ext-diff|--no-textconv|--color=never|--find-renames|--patch|--unified=3|--diff-algorithm=histogram|--cached|--|file.txt"
+    let all = working_args(c, repo, Option.Some { value: path.clone() }, phig.git.Side.All)
+    assert flat_args(all) == "diff|--no-ext-diff|--no-textconv|--color=never|--find-renames|--patch|--unified=3|--diff-algorithm=histogram|--end-of-options|0123456789012345678901234567890123456789|--|file.txt"
+    assert flat_args(working_args(c, repo, Option.None, phig.git.Side.Unstaged)) == "diff|--no-ext-diff|--no-textconv|--color=never|--find-renames|--patch|--unified=3|--diff-algorithm=histogram|--"
+    assert flat_args(working_args(c, repo, Option.None, phig.git.Side.Staged)) == "diff|--no-ext-diff|--no-textconv|--color=never|--find-renames|--patch|--unified=3|--diff-algorithm=histogram|--cached|--"
+
+    let unborn = phig.domain.Repository {
+        root: repo.root.clone(),
+        git_dir: repo.git_dir.clone(),
+        bare: false,
+        format: phig.domain.ObjectFormat.Sha1,
+        git_version: "2.45.1",
+        head: Option.None,
+        branch: Option.Some { value: "main" },
+    }
+    let staged_unborn = working_args(c, unborn, Option.None, phig.git.Side.Staged)
+    assert flat_args(staged_unborn) == "diff|--no-ext-diff|--no-textconv|--color=never|--find-renames|--patch|--unified=3|--diff-algorithm=histogram|--cached|4b825dc642cb6eb9a060e54bf8d69288fbee4904|--"
+    let all_unborn = working_args(c, unborn, Option.None, phig.git.Side.All)
+    assert flat_args(all_unborn) == "diff|--no-ext-diff|--no-textconv|--color=never|--find-renames|--patch|--unified=3|--diff-algorithm=histogram|--end-of-options|4b825dc642cb6eb9a060e54bf8d69288fbee4904|--"
+    let sha256 = phig.domain.Repository {
+        root: repo.root.clone(),
+        git_dir: repo.git_dir.clone(),
+        bare: false,
+        format: phig.domain.ObjectFormat.Sha256,
+        git_version: "2.45.1",
+        head: Option.None,
+        branch: Option.Some { value: "main" },
+    }
+    assert flat_args(working_args(c, sha256, Option.None, phig.git.Side.Staged)) == "diff|--no-ext-diff|--no-textconv|--color=never|--find-renames|--patch|--unified=3|--diff-algorithm=histogram|--cached|6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321|--"
+
+    assert flat_args(untracked_list_args(Option.None)) == "ls-files|--others|--exclude-standard|-z"
+    assert flat_args(untracked_list_args(Option.Some { value: path.clone() })) == "ls-files|--others|--exclude-standard|-z|--|file.txt"
+    let raw_path: [u8] = [100u8, 47u8, 120u8, 0xffu8]
+    let ud = untracked_diff_args(c, raw_path)
+    assert flat_args(ud) == "diff|--no-ext-diff|--no-textconv|--color=never|--find-renames|--patch|--unified=3|--diff-algorithm=histogram|--no-index|--|/dev/null|<raw>"
+    assert std.bytes.eq(ud[11].view_of(), raw_path)
+}
+
+test "strict count, size, and version parsers reject malformed input" {
+    assert !git_below_minimum("2.45.1")
+    assert git_below_minimum("2.45.0")
+    assert git_below_minimum("2.44.9")
+    assert !git_below_minimum("3.0.0.windows.1")
+    assert !git_below_minimum("2.45.1 (Apple Git-155)")
+    let pair = parse_count_pair(b"2\t3\n", "t") catch { _ => fail std.sys.io(std.sys.IoKind.Other { code: 1i32 }, "pair") }
+    assert pair == (2u64, 3u64)
+    assert (try parse_count_pair(b"2", "t")).is_err()
+    assert (try parse_count_pair(b"2\t3\t4\n", "t")).is_err()
+    assert (try parse_count_pair(b"x\t3\n", "t")).is_err()
+    assert (try parse_count_pair(b"+2\t3\n", "t")).is_err()
+    assert (try parse_count_pair(b"2\n3\n", "t")).is_err()
+    let size_plus: u64 = parse_single_size(b"  +12 \n", "s")?
+    assert size_plus == 12u64
+    let size_zero: u64 = parse_single_size(b"0\n", "s")?
+    assert size_zero == 0u64
+    assert (try parse_single_size(b"", "s")).is_err()
+    assert (try parse_single_size(b"1 2\n", "s")).is_err()
+    assert (try parse_single_size(b"-1\n", "s")).is_err()
+    assert (try parse_single_size(b"1x\n", "s")).is_err()
+}
+
+test "repository field parser preserves raw newline paths and rejects malformed records" {
+    let fields = parse_repository_fields(b"true\nsha256\n/a\n\xff\n\n") catch { _ => fail std.sys.io(std.sys.IoKind.Other { code: 1i32 }, "fields") }
+    assert fields.bare
+    assert fields.format == phig.domain.ObjectFormat.Sha256
+    let expected: [u8] = [47u8, 97u8, 10u8, 0xffu8, 10u8]
+    assert std.bytes.eq(fields.git_dir.bytes.view_of(), expected)
+    assert (try parse_repository_fields(b"maybe\nsha1\n/a\n")).is_err()
+    assert (try parse_repository_fields(b"false\nsha1\n")).is_err()
+}
+
+test "discover handles worktrees, bare, detached, unborn, sha256, and failures" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("phig-discover")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let repo_dir: str = std.r#test.TempDir.join(td, "repo")?
+        init_repo(repo_dir)
+        let c: phig.git.Client = phig.git.Client {}
+        let unborn: phig.domain.Repository = discover(c, repo_dir)?
+        assert unborn.branch is Option.Some { value: _ }
+        assert unborn.head is Option.None
+        assert !unborn.bare && unborn.format == phig.domain.ObjectFormat.Sha1
+
+        write_file(std.path.join(repo_dir, "file.txt"), "one\n")
+        commit_all(repo_dir, "one")
+        let repo: phig.domain.Repository = discover(c, repo_dir)?
+        assert repo.head is Option.Some { value: _ }
+        assert repo.git_version.starts_with("2.45") || repo.git_version.starts_with("2.5") || repo.git_version.starts_with("3.")
+        let root_text: str = root_cwd(repo)
+        assert root_text == repo_dir || root_text.ends_with("/repo")
+        assert repo.git_dir.bytes.len() > 0u64
+        let sub: str = std.path.join(repo_dir, "sub")
+        std.sys.Fs.make_dir_all(sub)?
+        assert git_ok(repo_dir, ["checkout", "-q", "--detach", "HEAD"])
+        let detached: phig.domain.Repository = discover(c, sub)?
+        assert detached.branch is Option.None
+        assert detached.head is Option.Some { value: _ }
+
+        let bare_dir: str = std.r#test.TempDir.join(td, "bare.git")?
+        assert git_ok(td.path(), ["clone", "-q", "--bare", repo_dir.clone(), bare_dir.clone()])
+        let bare: phig.domain.Repository = discover(c, bare_dir)?
+        assert bare.bare
+        assert bare.root.bytes.view_of() == bare.git_dir.bytes.view_of()
+
+        let sha_dir: str = std.r#test.TempDir.join(td, "sha256")?
+        std.sys.Fs.make_dir_all(sha_dir)?
+        assert git_ok(sha_dir, ["init", "-q", "--object-format=sha256", "-b", "main"])
+        assert git_ok(sha_dir, ["config", "user.name", "Phig Test"])
+        assert git_ok(sha_dir, ["config", "user.email", "phig@example.invalid"])
+        assert git_ok(sha_dir, ["config", "commit.gpgsign", "false"])
+        write_file(std.path.join(sha_dir, "f"), "sha\n")
+        commit_all(sha_dir, "sha")
+        let sha_repo: phig.domain.Repository = discover(c, sha_dir)?
+        assert sha_repo.format == phig.domain.ObjectFormat.Sha256
+        assert sha_repo.head is Option.Some { value: _ }
+
+        let empty_dir: str = std.r#test.TempDir.join(td, "empty")?
+        std.sys.Fs.make_dir_all(empty_dir)?
+        let not_repo: bool = try {
+            let _ = discover(c, empty_dir)?
+            false
+        } catch {
+            phig.git.Failure { kind, .. } => kind is .NotRepository,
+        }
+        assert not_repo
+
+        let corrupt_dir: str = std.r#test.TempDir.join(td, "corrupt")?
+        init_repo(corrupt_dir)
+        write_file(std.path.join(corrupt_dir, ".git/HEAD"), "not a valid head\n")
+        let corr_not_repo: bool = try {
+            let _ = discover(c, corrupt_dir)?
+            false
+        } catch {
+            phig.git.Failure { kind, .. } => kind is .NotRepository,
+        }
+        assert !corr_not_repo
+
+        let fake_old: str = std.r#test.TempDir.join(td, "old-git")?
+        make_script(fake_old, "#!/bin/sh\necho 'git version 2.44.0'\n")
+        let old_fail: bool = try {
+            let _ = discover(phig.git.Client { program: fake_old.clone() }, empty_dir)?
+            false
+        } catch {
+            phig.git.Failure { kind, detail, .. } => kind is .UnsupportedGit && detail.contains("2.44.0"),
+        }
+        assert old_fail
+
+        let fake_safe: str = std.r#test.TempDir.join(td, "safe-git")?
+        make_script(fake_safe, "#!/bin/sh\ncase \"$$*\" in *--version*) echo 'git version 2.53.0'; exit 0;; esac\necho 'fatal: detected dubious ownership in repository' >&2\nexit 128\n")
+        let safe_fail: bool = try {
+            let _ = discover(phig.git.Client { program: fake_safe.clone() }, empty_dir)?
+            false
+        } catch {
+            phig.git.Failure { kind, detail, .. } => kind is .Git && detail.contains("dubious ownership"),
+        }
+        assert safe_fail
+    }
+}
+
+test "resolve finds commits and rejects invalid revisions" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("phig-resolve")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let repo_dir: str = std.r#test.TempDir.join(td, "repo")?
+        init_repo(repo_dir)
+        write_file(std.path.join(repo_dir, "f"), "x\n")
+        commit_all(repo_dir, "one")
+        let c: phig.git.Client = phig.git.Client {}
+        let repo: phig.domain.Repository = discover(c, repo_dir)?
+        let head = repo.head ?? phig.domain.Oid { len: 0u8, raw: [0u8; 32] }
+        match resolve(c, repo, "HEAD") {
+            Option.Some { value: id } => assert id == head,
+            Option.None => assert false,
+        }
+        match resolve(c, repo, "definitely-not-a-ref") {
+            Option.None => (),
+            Option.Some { .. } => assert false,
+        }
+    }
+}
+
+test "working file reads are bounded, detect binaries, and refuse symlinks outside" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("phig-file")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let repo_dir: str = std.r#test.TempDir.join(td, "repo")?
+        init_repo(repo_dir)
+        write_file(std.path.join(repo_dir, "file.txt"), "hello\n")
+        write_file(std.path.join(repo_dir, "bin.dat"), "ab\x00cd")
+        write_file(std.path.join(repo_dir, "big.txt"), "abcdefghijklmnopqrstuvwxyz")
+        commit_all(repo_dir, "base")
+        let c: phig.git.Client = phig.git.Client {}
+        let repo: phig.domain.Repository = discover(c, repo_dir)?
+
+        let path = phig.domain.Path.of(std.bytes.of_str("file.txt").view_of())
+        let loaded_text: phig.git.Loaded = load(c, repo, phig.git.Query.File { rev: "", path: path.clone() }, { => false })?
+        match loaded_text {
+            phig.git.Loaded.File { blob } => {
+                assert blob.size == 6u64
+                assert blob.truncated == false
+                assert blob.binary is Option.Some { value: false }
+                assert std.bytes.eq(blob.bytes.view_of(), std.bytes.of_str("hello\n").view_of())
+                assert blob.id.len == 0u8
+            },
+            _ => fail std.sys.io(std.sys.IoKind.Other { code: 1i32 }, "expected file"),
+        }
+        let bin_path = phig.domain.Path.of(std.bytes.of_str("bin.dat").view_of())
+        match (load(c, repo, phig.git.Query.File { rev: "", path: bin_path }, { => false })?) {
+            phig.git.Loaded.File { blob } => assert blob.binary is Option.Some { value: true },
+            _ => fail std.sys.io(std.sys.IoKind.Other { code: 1i32 }, "expected file"),
+        }
+        let big_path = phig.domain.Path.of(std.bytes.of_str("big.txt").view_of())
+        let small = phig.git.Client { blob_bytes: 10u64 }
+        match (load(small, repo, phig.git.Query.File { rev: "", path: big_path }, { => false })?) {
+            phig.git.Loaded.File { blob } => {
+                assert blob.size == 26u64
+                assert blob.truncated
+                assert blob.bytes.len() == 10u64
+                assert blob.binary is Option.None
+            },
+            _ => fail std.sys.io(std.sys.IoKind.Other { code: 1i32 }, "expected file"),
+        }
+        let outside: str = std.r#test.TempDir.join(td, "outside.txt")?
+        write_file(outside, "secret\n")
+        symlink(outside, std.path.join(repo_dir, "leak.txt"))
+        let leak_path = phig.domain.Path.of(std.bytes.of_str("leak.txt").view_of())
+        let refused: bool = try {
+            let _ = load(c, repo, phig.git.Query.File { rev: "", path: leak_path }, { => false })?
+            false
+        } catch {
+            phig.git.Failure { kind, detail, .. } => kind is .Io && detail.contains("outside"),
+        }
+        assert refused
+        symlink("file.txt", std.path.join(repo_dir, "inside.txt"))
+        let inside_path = phig.domain.Path.of(std.bytes.of_str("inside.txt").view_of())
+        match (load(c, repo, phig.git.Query.File { rev: "", path: inside_path }, { => false })?) {
+            phig.git.Loaded.File { blob } => assert std.bytes.eq(blob.bytes.view_of(), std.bytes.of_str("hello\n").view_of()),
+            _ => fail std.sys.io(std.sys.IoKind.Other { code: 1i32 }, "expected file"),
+        }
+        let dir_path = phig.domain.Path.of(std.bytes.of_str(".git").view_of())
+        let dir_refused: bool = try {
+            let _ = load(c, repo, phig.git.Query.File { rev: "", path: dir_path }, { => false })?
+            false
+        } catch {
+            phig.git.Failure { kind, .. } => kind is .Io,
+        }
+        assert dir_refused
+    }
+}
+
+test "revision file blobs use bounded cat-file and keep binary and truncation flags" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("phig-blob")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let repo_dir: str = std.r#test.TempDir.join(td, "repo")?
+        init_repo(repo_dir)
+        std.sys.Fs.make_dir_all(std.path.join(repo_dir, "dir"))?
+        write_file(std.path.join(repo_dir, "dir/file.txt"), "hello\n")
+        write_file(std.path.join(repo_dir, "bin.dat"), "ab\x00cd")
+        write_file(std.path.join(repo_dir, "long.txt"), "0123456789abcdefghij")
+        commit_all(repo_dir, "base")
+        let c: phig.git.Client = phig.git.Client {}
+        let repo: phig.domain.Repository = discover(c, repo_dir)?
+        let path = phig.domain.Path.of(std.bytes.of_str("dir/file.txt").view_of())
+        match (load(c, repo, phig.git.Query.File { rev: "HEAD", path: path.clone() }, { => false })?) {
+            phig.git.Loaded.File { blob } => {
+                assert blob.id.len == 20u8
+                assert blob.size == 6u64
+                assert blob.truncated == false
+                assert blob.binary is Option.Some { value: false }
+                assert std.bytes.eq(blob.bytes.view_of(), std.bytes.of_str("hello\n").view_of())
+            },
+            _ => fail std.sys.io(std.sys.IoKind.Other { code: 1i32 }, "expected file"),
+        }
+        let bin_path = phig.domain.Path.of(std.bytes.of_str("bin.dat").view_of())
+        match (load(c, repo, phig.git.Query.File { rev: "HEAD", path: bin_path }, { => false })?) {
+            phig.git.Loaded.File { blob } => assert blob.binary is Option.Some { value: true },
+            _ => fail std.sys.io(std.sys.IoKind.Other { code: 1i32 }, "expected file"),
+        }
+        let long_path = phig.domain.Path.of(std.bytes.of_str("long.txt").view_of())
+        let tiny = phig.git.Client { blob_bytes: 5u64 }
+        match (load(tiny, repo, phig.git.Query.File { rev: "HEAD", path: long_path }, { => false })?) {
+            phig.git.Loaded.File { blob } => {
+                assert blob.size == 20u64
+                assert blob.truncated
+                assert blob.bytes.len() == 5u64
+                assert blob.binary is Option.None
+            },
+            _ => fail std.sys.io(std.sys.IoKind.Other { code: 1i32 }, "expected file"),
+        }
+        let missing = phig.domain.Path.of(std.bytes.of_str("missing.txt").view_of())
+        let missing_err: bool = try {
+            let _ = load(c, repo, phig.git.Query.File { rev: "HEAD", path: missing }, { => false })?
+            false
+        } catch {
+            phig.git.Failure { kind, .. } => kind is .Git,
+        }
+        assert missing_err
+    }
+}
+
+test "working tree untracked files are added as no-index patch commands" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("phig-work")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let repo_dir: str = std.r#test.TempDir.join(td, "repo")?
+        init_repo(repo_dir)
+        write_file(std.path.join(repo_dir, "tracked.txt"), "one\n")
+        commit_all(repo_dir, "base")
+        write_file(std.path.join(repo_dir, "tracked.txt"), "two\n")
+        write_file(std.path.join(repo_dir, "untracked.txt"), "new\n")
+        let log_path: str = std.r#test.TempDir.join(td, "calls.log")?
+        let wrapper: str = std.r#test.TempDir.join(td, "git-wrapper")?
+        make_script(wrapper, "#!/bin/sh\nprintf '%s\\n' \"$$*\" >> '$log_path'\nexec git \"$$@\"\n")
+        let c: phig.git.Client = phig.git.Client { program: wrapper.clone() }
+        let repo: phig.domain.Repository = discover(c, repo_dir)?
+        write_file(log_path, "")
+        match (load(c, repo, phig.git.Query.Working { path: Option.None, side: phig.git.Side.Unstaged }, { => false })?) {
+            phig.git.Loaded.Working { .. } => (),
+            _ => fail std.sys.io(std.sys.IoKind.Other { code: 1i32 }, "expected working"),
+        }
+        let calls: str = std.sys.Fs.read_text(log_path)?
+        assert calls.contains("ls-files --others --exclude-standard -z")
+        assert calls.contains("--no-index -- /dev/null untracked.txt")
+        assert calls.contains("diff --no-ext-diff --no-textconv")
+
+        write_file(log_path, "")
+        match (load(c, repo, phig.git.Query.Working { path: Option.None, side: phig.git.Side.Staged }, { => false })?) {
+            phig.git.Loaded.Working { .. } => (),
+            _ => fail std.sys.io(std.sys.IoKind.Other { code: 1i32 }, "expected working"),
+        }
+        let staged_calls: str = std.sys.Fs.read_text(log_path)?
+        assert staged_calls.contains("--cached --")
+        assert !staged_calls.contains("--no-index")
+        assert !staged_calls.contains("ls-files")
+    }
+}
+
+test "unborn working diffs compare with the empty tree" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("phig-unborn")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let repo_dir: str = std.r#test.TempDir.join(td, "repo")?
+        init_repo(repo_dir)
+        write_file(std.path.join(repo_dir, "staged.txt"), "staged\n")
+        assert git_ok(repo_dir, ["add", "staged.txt"])
+        write_file(std.path.join(repo_dir, "other.txt"), "other\n")
+        let c: phig.git.Client = phig.git.Client {}
+        let repo: phig.domain.Repository = discover(c, repo_dir)?
+        assert repo.head is Option.None
+        assert (try load(c, repo, phig.git.Query.Working { path: Option.None, side: phig.git.Side.Staged }, { => false })).is_ok()
+        assert (try load(c, repo, phig.git.Query.Working { path: Option.None, side: phig.git.Side.All }, { => false })).is_ok()
+        assert (try load(c, repo, phig.git.Query.Working { path: Option.None, side: phig.git.Side.Unstaged }, { => false })).is_ok()
+    }
+}
+
+test "structured output limits and Git failures map to typed failures" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("phig-fail")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let repo_dir: str = std.r#test.TempDir.join(td, "repo")?
+        init_repo(repo_dir)
+        write_file(std.path.join(repo_dir, "f"), "x\n")
+        commit_all(repo_dir, "one")
+        let c: phig.git.Client = phig.git.Client {}
+        let repo: phig.domain.Repository = discover(c, repo_dir)?
+
+        let noise: str = std.r#test.TempDir.join(td, "noise-git")?
+        make_script(noise, "#!/bin/sh\nprintf '01234567890123456789'\nexit 0\n")
+        let tiny = phig.git.Client { program: noise.clone(), output_bytes: 5u64 }
+        let too_large: bool = try {
+            let _ = load(tiny, repo, phig.git.Query.Refs, { => false })?
+            false
+        } catch {
+            phig.git.Failure { kind, .. } => kind is .TooLarge,
+        }
+        assert too_large
+
+        let failing: str = std.r#test.TempDir.join(td, "fail-git")?
+        make_script(failing, "#!/bin/sh\necho 'boom' >&2\nexit 128\n")
+        let failed: bool = try {
+            let _ = load(phig.git.Client { program: failing.clone() }, repo, phig.git.Query.Status { ignored: false }, { => false })?
+            false
+        } catch {
+            phig.git.Failure { kind, detail, .. } => kind is .Git && detail == "boom\\n",
+        }
+        assert failed
+
+        let slow: str = std.r#test.TempDir.join(td, "slow-git")?
+        make_script(slow, "#!/bin/sh\nsleep 30\n")
+        let timed: bool = try {
+            let _ = load(phig.git.Client { program: slow.clone(), timeout_ns: 100_000_000u64 }, repo, phig.git.Query.Refs, { => false })?
+            false
+        } catch {
+            phig.git.Failure { kind, .. } => kind is .TimedOut,
+        }
+        assert timed
+
+        let cancelled: bool = try {
+            let _ = load(phig.git.Client { program: slow.clone() }, repo, phig.git.Query.Refs, { => true })?
+            false
+        } catch {
+            phig.git.Failure { kind, .. } => kind is .Cancelled,
+        }
+        assert cancelled
+    }
+}
+
+test "compare resolves endpoints, merge base, and ahead/behind counts" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("phig-compare")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let repo_dir: str = std.r#test.TempDir.join(td, "repo")?
+        init_repo(repo_dir)
+        write_file(std.path.join(repo_dir, "a.txt"), "a\n")
+        commit_all(repo_dir, "base")
+        let main_oid = git_oid(repo_dir, "HEAD")?
+        assert git_ok(repo_dir, ["checkout", "-q", "-b", "feature"])
+        write_file(std.path.join(repo_dir, "b.txt"), "b\n")
+        commit_all(repo_dir, "feature")
+        let feature_oid = git_oid(repo_dir, "HEAD")?
+        assert git_ok(repo_dir, ["checkout", "-q", "main"])
+        write_file(std.path.join(repo_dir, "c.txt"), "c\n")
+        commit_all(repo_dir, "main two")
+        let main2_oid = git_oid(repo_dir, "HEAD")?
+
+        let c: phig.git.Client = phig.git.Client {}
+        let repo: phig.domain.Repository = discover(c, repo_dir)?
+        let mb: phig.git.Loaded = load(c, repo, phig.git.Query.Compare {
+            base: "main",
+            head: "feature",
+            mode: phig.domain.CompareMode.MergeBase,
+            paths: [],
+        }, { => false })?
+        match mb {
+            phig.git.Loaded.Compare { comparison, .. } => {
+                assert comparison.mode == phig.domain.CompareMode.MergeBase
+                assert comparison.requested_base == "main"
+                assert comparison.requested_head == "feature"
+                assert comparison.merge_base is Option.Some { value: _ }
+                assert comparison.base == main_oid
+                assert comparison.head == feature_oid
+                assert comparison.behind == 1u64
+                assert comparison.ahead == 1u64
+            },
+            _ => assert false,
+        }
+        let exact: phig.git.Loaded = load(c, repo, phig.git.Query.Compare {
+            base: "main",
+            head: "feature",
+            mode: phig.domain.CompareMode.Exact,
+            paths: [],
+        }, { => false })?
+        match exact {
+            phig.git.Loaded.Compare { comparison, .. } => {
+                assert comparison.mode == phig.domain.CompareMode.Exact
+                assert comparison.merge_base is Option.None
+                assert comparison.base == main2_oid
+                assert comparison.head == feature_oid
+                assert comparison.behind == 1u64
+                assert comparison.ahead == 1u64
+            },
+            _ => assert false,
+        }
+        assert git_ok(repo_dir, ["checkout", "-q", "--orphan", "unrelated"])
+        assert git_ok(repo_dir, ["rm", "-q", "-r", "-f", "."])
+        write_file(std.path.join(repo_dir, "u.txt"), "u\n")
+        commit_all(repo_dir, "unrelated")
+        let no_base: bool = try {
+            let _ = load(c, repo, phig.git.Query.Compare {
+                base: "main",
+                head: "unrelated",
+                mode: phig.domain.CompareMode.MergeBase,
+                paths: [],
+            }, { => false })?
+            false
+        } catch {
+            phig.git.Failure { kind, detail, .. } => kind is .Git && detail.contains("no merge base"),
+        }
+        assert no_base
+    }
+}
+
+priv fn git_oid(dir: str, rev: str) -> phig.domain.Oid needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd: std.sys.Command = std.sys.command("git")
+    std.sys.in_dir(mut cmd, dir)
+    std.sys.arg(mut cmd, "rev-parse")
+    std.sys.arg(mut cmd, rev)
+    let out: std.sys.Output = std.sys.Process.run(cmd)?
+    let text: str = std.text.trim(out.stdout)
+    match phig.domain.Oid.parse(std.bytes.of_str(text).view_of()) {
+        Option.Some { value: id } => id,
+        Option.None => fail std.sys.Nonzero { output: out },
+    }
+}
+
+test "discover preserves newlines in a linked worktree path" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("phig-worktree")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let repo_dir: str = std.r#test.TempDir.join(td, "repo")?
+        init_repo(repo_dir)
+        write_file(std.path.join(repo_dir, "f"), "x\n")
+        commit_all(repo_dir, "base")
+        let linked: str = std.r#test.TempDir.join(td, "linked\nname")?
+        assert git_ok(repo_dir, ["worktree", "add", "--detach", linked.clone()])
+        let c: phig.git.Client = phig.git.Client {}
+        let repo: phig.domain.Repository = discover(c, linked)?
+        assert std.bytes.eq(repo.root.bytes.view_of(), std.bytes.of_str(linked).view_of())
+        assert repo.branch is Option.None
+        let git_dir_str: str = std.text.from_utf8_lossy(repo.git_dir.bytes.view_of())
+        assert std.sys.Fs.exists(std.path.join(git_dir_str, "HEAD"))?
+    }
+}
+
+test "working path filters keep the literal path on tracked and untracked commands" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("phig-wpath")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let repo_dir: str = std.r#test.TempDir.join(td, "repo")?
+        init_repo(repo_dir)
+        write_file(std.path.join(repo_dir, "tracked.txt"), "one\n")
+        commit_all(repo_dir, "base")
+        write_file(std.path.join(repo_dir, "staged-other.txt"), "other\n")
+        assert git_ok(repo_dir, ["add", "staged-other.txt"])
+        write_file(std.path.join(repo_dir, "untracked.txt"), "new\n")
+        write_file(std.path.join(repo_dir, "other-untracked.txt"), "no\n")
+        let log_path: str = std.r#test.TempDir.join(td, "calls.log")?
+        let wrapper: str = std.r#test.TempDir.join(td, "git-wrapper")?
+        make_script(wrapper, "#!/bin/sh\nprintf '%s\\n' \"$$*\" >> '$log_path'\nexec git \"$$@\"\n")
+        let c: phig.git.Client = phig.git.Client { program: wrapper }
+        let repo: phig.domain.Repository = discover(c, repo_dir)?
+        write_file(log_path, "")
+        let filtered = phig.domain.Path.of(std.bytes.of_str("untracked.txt").view_of())
+        match (load(c, repo, phig.git.Query.Working { path: Option.Some { value: filtered }, side: phig.git.Side.Unstaged }, { => false })?) {
+            phig.git.Loaded.Working { .. } => (),
+            _ => fail std.sys.io(std.sys.IoKind.Other { code: 1i32 }, "expected working"),
+        }
+        let calls: str = std.sys.Fs.read_text(log_path)?
+        assert calls.contains("ls-files --others --exclude-standard -z -- untracked.txt")
+        assert calls.contains("--no-index -- /dev/null untracked.txt")
+        assert !calls.contains("other-untracked.txt")
+        assert !calls.contains("staged-other.txt")
+    }
+}
+
+test "binary detection probes only the first 8000 bytes" {
+    let big: Vec<u8> = Vec.filled<u8>(10000u64, 97u8)
+    assert detect_binary(big.view_of(), 10000u64) is Option.Some { value: false }
+    big[7999] = 0u8
+    assert detect_binary(big.view_of(), 10000u64) is Option.Some { value: true }
+    big[7999] = 97u8
+    big[8000] = 0u8
+    assert detect_binary(big.view_of(), 10000u64) is Option.Some { value: false }
+    let short: Vec<u8> = Vec.filled<u8>(100u64, 97u8)
+    assert detect_binary(short.view_of(), 7000u64) is Option.None
+    short[3] = 0u8
+    assert detect_binary(short.view_of(), 7000u64) is Option.Some { value: true }
+    let empty: Vec<u8> = []
+    assert detect_binary(empty.view_of(), 0u64) is Option.Some { value: false }
+}
