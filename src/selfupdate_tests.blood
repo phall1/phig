@@ -1,0 +1,517 @@
+/// Tests for release-tag parsing, version ordering, update decisions, and installer/Homebrew
+/// update flows against fake tools and the real host filesystem.
+namespace phig.selfupdate
+
+priv fn dollars(s: str) -> str {
+    std.text.replace(s, "\x01", "$")
+}
+
+priv fn version_json(version: str) -> str {
+    "{\"protocol\":\"phig/1\",\"kind\":\"version\",\"payload\":{\"version\":\"${version}\",\"gitMinimum\":\"2.45.1\"}}"
+}
+
+priv fn version_script(version: str) -> str {
+    "#!/bin/sh\nprintf '%s\\n' '${version_json(version)}'\n"
+}
+
+priv fn installer_script(version: str) -> str {
+    let template: str = dollars("#!/bin/sh\nset -eu\n: \"\x01{PHIG_VERSION:?missing release version}\"\n: \"\x01{PHIG_CLI_UNMANAGED_INSTALL:?missing flat install destination}\"\nmkdir -p \"\x01PHIG_CLI_UNMANAGED_INSTALL\"\ncat > \"\x01PHIG_CLI_UNMANAGED_INSTALL/phig\" <<'PHIG_END'\n#!/bin/sh\nprintf '%s\\n' 'PHIG_VERSION_JSON'\nPHIG_END\nchmod 0777 \"\x01PHIG_CLI_UNMANAGED_INSTALL/phig\"\n")
+    std.text.replace(template, "PHIG_VERSION_JSON", version_json(version))
+}
+
+priv fn write_text(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+priv fn write_exec(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_text(path, text)?
+    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, 493u32)?
+    ()
+}
+
+priv fn chmod_path(path: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, mode)?
+    ()
+}
+
+priv fn read_optional(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn append_log(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let old: str = match read_optional(path) {
+        .Some(value) => value,
+        .None => "",
+    }
+    write_text(path, "${old}${text}")?
+}
+
+priv fn args_text(args: Vec<str>) -> str {
+    let out: str = ""
+    for i in 0..args.len() {
+        if i > 0 { out.push(" ") }
+        out.push(args[i])
+    }
+    out
+}
+
+priv fn fake_curl(root: str, cmd: std.sys.Command) -> std.sys.Output needs { std.sys.Fs } fails { std.sys.IoError } {
+    if try { std.sys.Fs.exists(std.path.join(root, "curl.missing"))? } catch { std.sys.IoError { .. } => false } {
+        fail std.sys.io(std.sys.IoKind.NotFound, "curl")
+    }
+    if read_optional(std.path.join(root, "curl.fail")) is .Some(message) {
+        return std.sys.Output {
+            status: std.sys.Exit.Code { code: 7 },
+            stdout: "",
+            stderr: message,
+        }
+    }
+    for arg in cmd.args {
+        append_log(std.path.join(root, "curl.log"), "${arg}\n")?
+    }
+    let output: str = ""
+    let previous: str = ""
+    for arg in cmd.args {
+        if previous == "--output" { output = arg.clone() }
+        previous = if arg == "--output" { "--output" } else { "" }
+    }
+    if output.len > 0 {
+        if read_optional(std.path.join(root, "installer.sh")) is .Some(script) {
+            write_text(output, script)?
+            return std.sys.Output { status: std.sys.Exit.Code { code: 0 }, stdout: "", stderr: "" }
+        }
+        return std.sys.Output { status: std.sys.Exit.Code { code: 22 }, stdout: "", stderr: "missing installer" }
+    }
+    let response: str = match read_optional(std.path.join(root, "release.json")) {
+        .Some(value) => value,
+        .None => "{}",
+    }
+    std.sys.Output { status: std.sys.Exit.Code { code: 0 }, stdout: response, stderr: "" }
+}
+
+priv fn parse_small(text: str) -> u8 {
+    let trimmed: str = text.trim()
+    let value: u64 = std.num.parse_u64(trimmed) catch {
+        std.Malformed { .. } => 0u64,
+        std.Overflow { .. } => 0u64,
+    }
+    value.to_u8()
+}
+
+priv fn fake_brew(root: str, cmd: std.sys.Command) -> std.sys.Output needs { std.sys.Fs } fails { std.sys.IoError } {
+    if cmd.args.len() == 0 { return std.sys.Output { status: std.sys.Exit.Code { code: 1 }, stdout: "", stderr: "" } }
+    if cmd.args[0] == "--prefix" {
+        if read_optional(std.path.join(root, "brew.prefix")) is .Some(prefix) {
+            return std.sys.Output { status: std.sys.Exit.Code { code: 0 }, stdout: "${prefix.trim()}\n", stderr: "" }
+        }
+        fail std.sys.io(std.sys.IoKind.NotFound, "brew")
+    }
+    append_log(std.path.join(root, "brew.log"), "${args_text(cmd.args)}\n")?
+    let code: u8 = match read_optional(std.path.join(root, "brew.upgrade.code")) {
+        .Some(text) => parse_small(text),
+        .None => 0u8,
+    }
+    std.sys.Output { status: std.sys.Exit.Code { code }, stdout: "", stderr: "" }
+}
+
+priv layer FakeTools(root: str): std.sys.Process needs { std.sys.Process, std.sys.Fs } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        if cmd.program == "curl" { return fake_curl(root, cmd)? }
+        if cmd.program == "brew" { return fake_brew(root, cmd)? }
+        if cmd.args.contains("version") {
+            if read_optional(std.path.join(root, "current_exe")) is .Some(current) {
+                if cmd.program == current.trim() &&
+                    try { std.sys.Fs.exists(std.path.join(root, "post_fail"))? } catch { std.sys.IoError { .. } => false }
+                {
+                    return std.sys.Output {
+                        status: std.sys.Exit.Code { code: 0 },
+                        stdout: version_json("0.0.1"),
+                        stderr: "",
+                    }
+                }
+            }
+        }
+        std.sys.Process.run_status(cmd)?
+    }
+
+    fn self_path() -> str fails { std.sys.IoError } {
+        match read_optional(std.path.join(root, "current_exe")) {
+            .Some(path) => path.trim().clone(),
+            .None => fail std.sys.io(std.sys.IoKind.NotFound, "current_exe"),
+        }
+    }
+
+    fn pid() -> u32 { 4242u32 }
+
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } { () }
+
+    fn ignore_sigpipe() { () }
+
+    fn exit(_code: u8) { () }
+}
+
+priv fn run_with_tools(root: str, version: str, check_only: bool) -> Result<UpdateResult, Error> needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    provide { FakeTools(root.clone()) } {
+        try run(version, check_only)
+    }
+}
+
+priv layer FailBackupRestoreFs: std.sys.Fs needs { std.sys.Fs } {
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        if from.ends_with("/previous-phig") {
+            fail std.sys.io(std.sys.IoKind.Denied, from)
+        }
+        std.sys.Fs.rename(from, to)?
+    }
+    ..
+}
+
+priv fn staging_entries(parent: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let found: Vec<std.sys.DirEntry> = []
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(parent)?
+    for i in 0..entries.len() {
+        if entries[i].name.starts_with(STAGING_PREFIX) {
+            found.push(std.sys.DirEntry { name: entries[i].name.clone(), kind: entries[i].kind })
+        }
+    }
+    found
+}
+
+priv fn make_fixture(root: str, tag: str, installer: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bin: str = std.path.join(root, "bin")
+    std.sys.Fs.make_dir_all(bin)?
+    let destination: str = std.path.join(bin, "phig")
+    write_exec(destination, version_script("1.0.0"))?
+    write_text(std.path.join(root, "current_exe"), destination)?
+    write_text(std.path.join(root, "release.json"), "{\"tag_name\":\"${tag}\"}\n")?
+    write_text(std.path.join(root, "installer.sh"), installer)?
+    destination
+}
+
+test "release tags are exact and versions order correctly" {
+    assert Release.from_tag("v1.2.3-rc.1+build.7")?.tag == "v1.2.3-rc.1+build.7"
+    for invalid in ["1.2.3", "release-v1.2.3", "v01.2.3", "vv1.2.3"] {
+        let parsed: Result<Release, Error> = try Release.from_tag(invalid)
+        assert parsed.is_err()
+    }
+    assert Version.parse("1.2.0")? > Version.parse("1.1.99")?
+    assert Version.parse("1.0.0")? > Version.parse("1.0.0-rc.2")?
+    assert Version.parse("1.0.0-rc.10")? > Version.parse("1.0.0-rc.2")?
+    assert Version.parse("1.0.0-999999999999999999999999999999")? >
+        Version.parse("1.0.0-100000000000000000000000000000")?
+}
+
+test "versions reject injection and ambiguous numbers" {
+    for value in [
+        "1.0",
+        "01.0.0",
+        "1.0.0-alpha..1",
+        "1.0.0-01",
+        "1.0.0+build..1",
+        "1.0.0/../../x",
+        "1.0.0;echo",
+    ] {
+        let parsed: Result<Version, Error> = try Version.parse(value)
+        assert parsed.is_err()
+    }
+    let with_build_a: Version = Version.parse("1.0.0+build.a")?
+    let with_build_b: Version = Version.parse("1.0.0+build.b")?
+    assert with_build_a == with_build_b
+    assert Version.normalized(with_build_a) == "1.0.0+build.a"
+    assert Version.normalized(Version.parse("1.2.3-rc.1+build.7")?) == "1.2.3-rc.1+build.7"
+}
+
+test "plan keeps check and install decisions separate" {
+    let v100: Version = Version.parse("1.0.0")?
+    let v110: Version = Version.parse("1.1.0")?
+    let older: Version = Version.parse("1.0.0-rc.1")?
+    assert plan(v100, v100, false) is Plan.Current
+    assert plan(v100, v110, true) is Plan.Available
+    assert plan(v100, v110, false) is Plan.Update
+    assert plan(v100, older, false) is Plan.Current
+    assert Error.CurlMissing.message() == "curl is required for release checks and updates"
+}
+
+test "update check reports current and available releases" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("phigupd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = std.r#test.TempDir.path(dir)
+        let _ = make_fixture(root, "v1.0.0", installer_script("1.0.0"))?
+        let current: Result<UpdateResult, Error> = run_with_tools(root, "1.0.0", true)
+        let .Ok(UpdateResult.Current { current: current_text }) = current else {
+            assert false
+            return
+        }
+        assert current_text == "1.0.0"
+
+        write_text(std.path.join(root, "release.json"), "{\"tag_name\":\"v1.1.0\"}\n")?
+        let available: Result<UpdateResult, Error> = run_with_tools(root, "1.0.0", true)
+        let .Ok(UpdateResult.Available { current: available_current, latest }) = available else {
+            assert false
+            return
+        }
+        assert available_current == "1.0.0" && latest == "1.1.0"
+        let log: str = std.sys.Fs.read_text(std.path.join(root, "curl.log"))?
+        assert log.contains("--proto\n=https") && log.contains("X-GitHub-Api-Version")
+        assert !log.contains("phig-cli-installer.sh")
+        assert std.sys.Fs.read_text(std.path.join(root, "bin/phig"))? == version_script("1.0.0")
+    }
+}
+
+test "release install stages verifies and atomically replaces" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("phigupd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = std.r#test.TempDir.path(dir)
+        let destination: str = make_fixture(root, "v1.1.0", installer_script("1.1.0"))?
+        let outcome: Result<UpdateResult, Error> = run_with_tools(root, "1.0.0", false)
+        let .Ok(UpdateResult.Updated { previous, installed, method }) = outcome else {
+            assert false
+            return
+        }
+        assert previous == "1.0.0" && installed == "1.1.0" && method == "release installer"
+        let cmd: std.sys.Command = std.sys.command(destination)
+        std.sys.arg(mut cmd, "version")
+        std.sys.arg(mut cmd, "--json")
+        let output: std.sys.Output = std.sys.Process.run_status(cmd)?
+        assert output.stdout.contains("\"version\":\"1.1.0\"")
+        let st: std.sys.Stat = std.sys.Fs.stat(destination)?
+        assert (st.mode.to_u64() & 511u64) == 493u64
+        assert staging_entries(std.path.join(root, "bin"))?.len() == 0
+        assert std.sys.Fs.read_text(std.path.join(root, "curl.log"))?.contains(
+            "/releases/download/v1.1.0/phig-cli-installer.sh",
+        )
+    }
+}
+
+test "candidate mismatch installer failure and post verify preserve old binary" {
+    provide { std.sys.Host } {
+        for failure in ["mismatch", "installer", "post"] {
+            let dir = std.r#test.TempDir.with_prefix("phigupd")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let root: str = std.r#test.TempDir.path(dir)
+            let installer: str = if failure == "mismatch" {
+                installer_script("0.0.1")
+            } else if failure == "installer" {
+                "#!/bin/sh\nexit 42\n"
+            } else {
+                installer_script("1.1.0")
+            }
+            let destination: str = make_fixture(root, "v1.1.0", installer)?
+            let original: str = std.sys.Fs.read_text(destination)?
+            if failure == "post" {
+                write_text(std.path.join(root, "post_fail"), "1\n")?
+            }
+            let outcome: Result<UpdateResult, Error> = run_with_tools(root, "1.0.0", false)
+            let .Err(error) = outcome else {
+                assert false
+                continue
+            }
+            if failure == "installer" {
+                let Error.InstallerFailed { .. } = error else {
+                    assert false
+                    continue
+                }
+            } else {
+                let Error.Verification { .. } = error else {
+                    assert false
+                    continue
+                }
+            }
+            assert std.sys.Fs.read_text(destination)? == original
+            assert staging_entries(std.path.join(root, "bin"))?.len() == 0
+        }
+    }
+}
+
+test "rollback failure preserves manual recovery backup" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("phigupd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = std.r#test.TempDir.path(dir)
+        let destination: str = make_fixture(root, "v1.1.0", installer_script("1.1.0"))?
+        let original: str = std.sys.Fs.read_text(destination)?
+        write_text(std.path.join(root, "post_fail"), "1\n")?
+        let outcome: Result<UpdateResult, Error> = provide {
+            FakeTools(root.clone()), FailBackupRestoreFs
+        } {
+            try run("1.0.0", false)
+        }
+        let .Err(error) = outcome else {
+            assert false
+            return
+        }
+        assert error.message().contains("rollback is preserved at")
+        let entries: Vec<std.sys.DirEntry> = staging_entries(std.path.join(root, "bin"))?
+        assert entries.len() == 1
+        let recovery: str = std.path.join(std.path.join(root, "bin"), entries[0].name)
+        let marker: str = std.path.join(recovery, ROLLBACK_MARKER)
+        let backup: str = std.path.join(recovery, "previous-phig")
+        assert std.sys.Fs.exists(marker) ?? false
+        assert std.sys.Fs.read_text(backup)? == original
+        let st: std.sys.Stat = std.sys.Fs.stat(recovery)?
+        assert (st.mode.to_u64() & 511u64) == 448u64
+    }
+}
+
+test "no-op and unwritable destination do not damage installation" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("phigupd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = std.r#test.TempDir.path(dir)
+        let destination: str = make_fixture(root, "v1.0.0", installer_script("1.1.0"))?
+        let original: str = std.sys.Fs.read_text(destination)?
+        let no_op: Result<UpdateResult, Error> = run_with_tools(root, "1.0.0", false)
+        assert no_op is .Ok(UpdateResult.Current { .. })
+        let log: str = std.sys.Fs.read_text(std.path.join(root, "curl.log"))?
+        assert !log.contains("phig-cli-installer.sh")
+        assert std.sys.Fs.read_text(destination)? == original
+
+        write_text(std.path.join(root, "release.json"), "{\"tag_name\":\"v1.1.0\"}\n")?
+        let parent: str = std.path.join(root, "bin")
+        chmod_path(parent, 365u32)?
+        let denied: Result<UpdateResult, Error> = run_with_tools(root, "1.0.0", false)
+        chmod_path(parent, 493u32)?
+        let .Err(Error.Prepare { .. }) = denied else { assert false; return }
+        assert std.sys.Fs.read_text(destination)? == original
+    }
+}
+
+test "homebrew ownership uses canonical formula prefix and rejects false positives" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("phigupd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = std.r#test.TempDir.path(dir)
+        let cellar: str = std.path.join(root, "Cellar/phig/1.0.0/bin/phig")
+        std.sys.Fs.make_dir_all(std.path.parent(cellar)?)?
+        write_exec(cellar, version_script("2.0.0"))?
+        let formula_bin: str = std.path.join(root, "opt/phig/bin")
+        std.sys.Fs.make_dir_all(formula_bin)?
+        std.sys.Fs.symlink(cellar, std.path.join(formula_bin, "phig"))?
+        write_text(std.path.join(root, "current_exe"), cellar)?
+        write_text(std.path.join(root, "release.json"), "{\"tag_name\":\"v2.0.0\"}\n")?
+        write_text(std.path.join(root, "brew.prefix"), std.path.join(root, "opt/phig"))?
+        let brew_outcome: Result<UpdateResult, Error> = run_with_tools(root, "1.0.0", false)
+        let .Ok(UpdateResult.Updated { method, installed, .. }) = brew_outcome else {
+            assert false
+            return
+        }
+        assert method == "Homebrew" && installed == "2.0.0"
+        assert std.sys.Fs.read_text(std.path.join(root, "brew.log"))?.trim() == "upgrade phig"
+
+        let false_positive: str = std.path.join(root, "Cellar/not-phig/bin/phig")
+        std.sys.Fs.make_dir_all(std.path.parent(false_positive)?)?
+        write_exec(false_positive, version_script("1.0.0"))?
+        write_text(std.path.join(root, "current_exe"), false_positive)?
+        write_text(std.path.join(root, "release.json"), "{\"tag_name\":\"v1.1.0\"}\n")?
+        write_text(std.path.join(root, "installer.sh"), installer_script("1.1.0"))?
+        write_text(std.path.join(root, "brew.log"), "")?
+        let release_outcome: Result<UpdateResult, Error> = run_with_tools(root, "1.0.0", false)
+        let .Ok(UpdateResult.Updated { method: method2, .. }) = release_outcome else {
+            assert false
+            return
+        }
+        assert method2 == "release installer"
+        assert std.sys.Fs.read_text(std.path.join(root, "brew.log"))? == ""
+    }
+}
+
+test "exact release tag is retained and noncanonical tags are rejected" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("phigupd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = std.r#test.TempDir.path(dir)
+        let exact_tag: str = "v1.1.0+build.7"
+        let destination: str = make_fixture(root, exact_tag, installer_script("1.1.0+build.7"))?
+        let exact: Result<UpdateResult, Error> = run_with_tools(root, "1.0.0", false)
+        assert exact is .Ok(UpdateResult.Updated { .. })
+        assert std.sys.Fs.read_text(std.path.join(root, "curl.log"))?.contains(
+            "/releases/download/${exact_tag}/phig-cli-installer.sh",
+        )
+
+        for invalid in ["1.2.0", "release-v1.2.0", "v01.2.0"] {
+            write_text(std.path.join(root, "release.json"), "{\"tag_name\":\"${invalid}\"}\n")?
+            write_text(std.path.join(root, "current_exe"), destination)?
+            write_text(std.path.join(root, "installer.sh"), installer_script("1.1.0"))?
+            write_exec(destination, version_script("1.0.0"))?
+            let original: str = std.sys.Fs.read_text(destination)?
+            let outcome: Result<UpdateResult, Error> = run_with_tools(root, "1.0.0", false)
+            assert outcome.is_err()
+            assert std.sys.Fs.read_text(destination)? == original
+        }
+    }
+}
+
+test "missing curl and request failures surface stable errors" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("phigupd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = std.r#test.TempDir.path(dir)
+        let _ = make_fixture(root, "v1.1.0", installer_script("1.1.0"))?
+
+        write_text(std.path.join(root, "curl.missing"), "1\n")?
+        let missing: Result<UpdateResult, Error> = run_with_tools(root, "1.0.0", true)
+        let .Err(missing_error) = missing else {
+            assert false
+            return
+        }
+        assert missing_error.message() == "curl is required for release checks and updates"
+
+        std.sys.Fs.remove(std.path.join(root, "curl.missing"))?
+        write_text(std.path.join(root, "curl.fail"), "network down\n")?
+        let failed: Result<UpdateResult, Error> = run_with_tools(root, "1.0.0", true)
+        let .Err(request_error) = failed else {
+            assert false
+            return
+        }
+        assert request_error is Error.Request { .. }
+        assert request_error.message() == "release request failed: network down"
+    }
+}
+
+test "staging directory is private and scavenger removes only stale private staging" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("phigupd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = std.r#test.TempDir.path(dir)
+        let parent: str = std.path.join(root, "bin")
+        std.sys.Fs.make_dir_all(parent)?
+        let staging: StagingInstall = create_staging(parent)?
+        let st: std.sys.Stat = std.sys.Fs.stat(staging.directory)?
+        assert (st.mode.to_u64() & 511u64) == 448u64
+        let installer_st: std.sys.Stat = std.sys.Fs.stat(staging.installer)?
+        assert (installer_st.mode.to_u64() & 511u64) == 384u64
+
+        cleanup_staging(staging)
+        let stale: str = std.path.join(parent, ".phig-update-stale")
+        let recent: str = std.path.join(parent, ".phig-update-active")
+        let public: str = std.path.join(parent, ".phig-update-not-private")
+        let recovery: str = std.path.join(parent, ".phig-update-manual-recovery")
+        for path in [stale.clone(), recent.clone(), recovery.clone()] {
+            std.sys.Fs.create_dir_mode(path, 448u32)?
+        }
+        std.sys.Fs.create_dir_mode(public, 493u32)?
+        write_text(std.path.join(recovery, ROLLBACK_MARKER), "preserve\n")?
+        let old: std.time.Timestamp = std.time.Timestamp {
+            ns: std.time.wall_ns() - STALE_STAGING_NS - 60_000_000_000,
+        }
+        for path in [stale.clone(), public.clone(), recovery.clone()] {
+            std.sys.Fs.set_times(path, std.sys.FileTime.Omit, std.sys.FileTime.At { value: old })?
+        }
+        scavenge_stale_staging(parent)?
+        assert !(std.sys.Fs.exists(stale) ?? true)
+        assert std.sys.Fs.exists(recent) ?? false
+        assert std.sys.Fs.exists(public) ?? false
+        assert std.sys.Fs.exists(recovery) ?? false
+    }
+}

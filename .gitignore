@@ -6,12 +6,10 @@
 .beads/proxieddb/
 *.gate.lock*
 
-
-# Rust build and local release output
-/target
-/dist
-*.profraw
-lcov.info
+# Blood store and local build output
+/.blood/
+/target/
+/dist/
 __pycache__/
 *.pyc
 
@@ -24,4 +22,3 @@ __pycache__/
 # Local phig configuration and recordings
 /config.local.toml
 /demo.cast
-.blood/

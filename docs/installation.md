@@ -2,10 +2,13 @@
 
 ## Requirements
 
-Phig 1.x supports macOS 12 or newer and glibc-based Linux/WSL on ARM64 or
-x86-64. Release builds inherit `MACOSX_DEPLOYMENT_TARGET=12.0`; generated Linux
-installers require glibc 2.31 or newer. musl-native and native Windows terminals
-are not supported. Git 2.45.1 or newer is required.
+- Linux x86-64 (x86-64-v3, AVX2) or arm64 with glibc (archives are built on Ubuntu 24.04)
+- macOS 15 or newer, Apple silicon (M1 or newer) or Intel
+- Git 2.45.1 or newer
+
+Building from source needs `clang` 16+, `git`, `curl`, `tar`, and
+[`just`](https://github.com/casey/just). `just setup` builds the pinned Blood
+compiler from `blood.rev`; the first build takes several minutes and is cached.
 
 ## Homebrew
 
@@ -14,134 +17,91 @@ brew install phall1/tap/phig
 phig version
 ```
 
-Homebrew owns this installation. Upgrade or remove it with:
-
-```sh
-brew upgrade phig
-brew uninstall phig
-```
-
-`phig update` asks `brew --prefix phig`, canonicalizes that formula's
-`bin/phig`, and delegates to `brew upgrade phig` only when it is exactly the
-running executable.
+Homebrew owns this installation. Upgrade or remove it with `brew upgrade phig`
+and `brew uninstall phig`. `phig update` runs `brew upgrade phig` only when
+`brew --prefix phig` canonicalizes to the formula's `bin/phig`, and only when
+that file is the running executable.
 
 ## Shell installer
-
-The short bootstrap command downloads the checked-in bootstrap over TLS:
 
 ```sh
 curl --proto '=https' --tlsv1.2 -LsSf \
   https://raw.githubusercontent.com/phall1/phig/main/install.sh | sh
 ```
 
-The bootstrap downloads `phig-cli-installer.sh` from the latest GitHub Release.
-That versioned cargo-dist installer selects the platform archive and verifies
-its embedded SHA-256 checksum before replacing `phig`. The bootstrap trusts the
-installer delivered by GitHub over TLS; because the embedded checksum comes from
-the same release authority, it is an integrity check rather than an independent
-signature. GitHub attestations can be verified separately as described below.
-The installer does not use sudo. By default it installs to Cargo's binary
-directory, normally `~/.cargo/bin`. Ensure that directory is on `PATH`.
+For an auditable install, download `install.sh` first and run it with
+`PHIG_VERSION=1.1.1 sh install.sh --prefix "$HOME/.local" --yes`. The installer
+validates the version, downloads `phig-cli-<target>.tar.xz` and its `.sha256`
+sidecar over TLS, verifies SHA-256, extracts only `phig`, and atomically
+replaces `$install_dir/phig`. `--prefix DIR` installs to `DIR/bin`; without it
+the default is `$CARGO_HOME/bin`, normally `~/.cargo/bin`. It never uses sudo
+and is safe to rerun to update. `install.sh --help` has no side effects.
 
-For an auditable two-step install or a custom prefix:
+To uninstall, remove the installed binary reported by `command -v phig`.
 
-```sh
-curl --proto '=https' --tlsv1.2 -LsSf \
-  https://raw.githubusercontent.com/phall1/phig/main/install.sh -o phig-install.sh
-less phig-install.sh
-PHIG_VERSION=1.1.1 sh phig-install.sh --prefix "$HOME/.local" --yes
-"$HOME/.local/bin/phig" version
-rm phig-install.sh
-```
-
-`install.sh --help` is side-effect free. Rerunning it updates an existing release
-installation safely. `PHIG_VERSION` accepts a release such as `1.1.1`; omit it
-to install the latest stable release.
-
-To uninstall a shell installation, locate it first and remove only that binary:
+## Build from source
 
 ```sh
-command -v phig
-rm "$HOME/.cargo/bin/phig"       # default installer location
-# or: rm "$HOME/.local/bin/phig" # example custom prefix
+just setup     # build the pinned Blood compiler and print its wrapper
+just build     # target/release/phig
+just check     # pins, check, lint, tests
+just install   # install into ~/.local/bin (or: just install prefix=/usr/local)
 ```
 
-## Cargo
-
-After the release has been published and verified on crates.io, install with
-Rust 1.88 or newer:
-
-```sh
-cargo install phig-cli --locked
-```
-
-Publishing and clean-installing the crate is a required final release step, not
-an automatic part of the GitHub cargo-dist workflow.
-
-Update with `cargo install phig-cli --locked --force`; uninstall with
-`cargo uninstall phig-cli`. A Cargo installation cannot be distinguished
-reliably from a shell installation, so `phig update` uses the release installer
-and keeps the current binary directory. Use Cargo directly if Cargo should keep
-ownership of the installation.
+`just e2e` runs the separate `tests/e2e` package. `just bench` measures
+startup-to-first-frame and `snapshot` timings for the built binary; pass
+`--binary rust=/path/to/phig` to compare another binary.
 
 ## Explicit updates
 
-Normal browsing is offline. Update checks happen only when requested:
+Normal browsing is offline. Only these commands use the network:
 
 ```sh
 phig update --check
 phig update
 ```
 
-`--check` queries GitHub's latest stable `v<semver>` tag and changes nothing.
-`update` uses Homebrew only for the canonical formula binary. Other installs use
-a mode-0700 staging directory beside the destination (therefore on the same
-filesystem), ask cargo-dist for a flat unmanaged install, verify the staged
-`phig version --json` exactly matches the selected tag, fsync where supported,
-and atomically rename it over the current executable. A hard-linked private
-backup permits rollback if post-install verification fails. Failed checks,
-downloads, package managers, installers, verification, and replacement return
-exit code 6 without reporting success.
+`--check` queries GitHub's latest stable `v<semver>` release tag through `curl`
+and changes nothing. `update` downloads the version-tagged
+`phig-cli-installer.sh` into a mode-0700 staging directory beside the current
+executable, runs it with a flat unmanaged install destination, verifies the
+candidate's `version --json` matches the selected tag exactly, syncs the file
+and directory, hard-links `previous-phig` as a backup, atomically renames over
+the current executable, and verifies again. A failed post-install check rolls
+back to the backup. If rollback itself fails, the private staging directory is
+preserved with a `ROLLBACK_REQUIRED` marker and `previous-phig`.
 
 Normal exits remove staging immediately. A hard interruption can leave only a
-private `.phig-update-*` directory and cannot replace the old binary before the
-candidate has verified. Later updates remove owned, mode-0700 staging older than
-24 hours; recent or non-private lookalikes are never scavenged. If automatic
-rollback itself fails, phig reports the preserved `previous-phig` path and adds
-a `ROLLBACK_REQUIRED` marker; marked recovery directories are never scavenged
-automatically. Phig never updates itself in the background.
+private `.phig-update-*` directory and never replaces the old binary before the
+candidate verifies. Later updates remove owned mode-0700 staging older than 24
+hours; marked recovery directories and non-private lookalikes are left alone.
+Phig never updates itself in the background.
 
 ## Independent verification
 
-Every release contains per-archive SHA-256 files, a unified `sha256.sum`, and
-GitHub artifact attestations. After downloading an archive and its checksum:
+Every release publishes per-archive `.sha256` files, a unified `sha256.sum`,
+and GitHub artifact attestations:
 
 ```sh
 sha256sum --check phig-cli-x86_64-unknown-linux-gnu.tar.xz.sha256
-# macOS:
-shasum -a 256 -c phig-cli-aarch64-apple-darwin.tar.xz.sha256
+# macOS: shasum -a 256 -c phig-cli-aarch64-apple-darwin.tar.xz.sha256
+gh attestation verify phig-cli-aarch64-apple-darwin.tar.xz --repo phall1/phig
 ```
 
-With the GitHub CLI, verify build provenance before extracting:
-
-```sh
-gh attestation verify phig-cli-aarch64-apple-darwin.tar.xz \
-  --repo phall1/phig
-```
-
-Checksums protect download integrity; attestations tie an artifact to the public
-GitHub Actions build identity. Review the tag, release notes, and workflow when
-your threat model requires source-to-binary confidence.
+The checksum sidecar comes from the same release authority as the archive; it
+protects transport integrity, while attestations tie an artifact to the public
+GitHub Actions build identity.
 
 ## Completions and manuals
 
-Generate completions directly from the installed version:
+Generate them from the installed binary:
 
 ```sh
 phig completions bash >~/.local/share/bash-completion/completions/phig
 phig completions zsh >~/.zfunc/_phig
 phig completions fish >~/.config/fish/completions/phig.fish
+phig manpage >~/.local/share/man/man1/phig.1
 ```
 
-Print the root manual with `phig manpage`, or write the complete root and
-subcommand set with `phig manpage --output-dir ~/.local/share/man/man1`.
+Release assets also include `phig-cli-completions.tar.xz` and
+`phig-cli-manpages.tar.xz` generated by the released binary.
