@@ -220,7 +220,9 @@ priv fn App.mouse_list(mut a: App, kind: MouseKind, row: u64) {
     if !(kind is .Click) {
         let before = a.list_cursor().at
         a.scroll_list(if kind is .ScrollDown { WHEEL } else { 0 - WHEEL })
-        if a.list_cursor().at != before { let _ = a.follow() }
+        if a.list_cursor().at != before {
+            if a.tree is .Some(_) { a.follow_tree() } else { let _ = a.follow() }
+        }
         return
     }
     let at = a.list_cursor().top + row

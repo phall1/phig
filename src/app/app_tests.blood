@@ -688,3 +688,55 @@ test "selection escape cancels at the starting view and backs out of opened docu
     back_doc.act(.Back)
     assert back_doc.exit is .Quit
 }
+
+priv fn tree_diff(n: u64) -> phig.domain.Diff {
+    let files: Vec<phig.domain.DiffFile> = []
+    for i in 0..n {
+        let pad = if i < 10 { "0" } else { "" }
+        let name = "f${pad}${i}.txt"
+        let p = phig.domain.Path.of(std.bytes.of_str(name))
+        files.push(phig.domain.DiffFile {
+            header: 0, end: 0, old_path: .Some(p.clone()), new_path: .Some(p), change: .Modified
+            binary: false, added: 0, removed: 0, first_hunk: 0, end_hunk: 0
+        })
+    }
+    phig.domain.Diff { text: [], lines: [], hunks: [], files, truncated: false }
+}
+
+priv fn show_tree_doc(mut a: App, n: u64) {
+    let d = phig.doc.Doc.open(.Commit { rev: "HEAD", parent: 0, title: "" })
+    d.loading = false
+    d.diff = tree_diff(n)
+    for i in 0..60 { d.rows.push(phig.doc.Row { kind: .Line, a: i.to_u32() }) }
+    for i in 0..n { d.rows[5 + i * 2] = phig.doc.Row { kind: .File, a: i.to_u32() } }
+    a.docs.push(move d)
+    a.focus = .Doc
+    let i = a.docs.len() - 1
+    let w = a.doc_width()
+    a.docs[i].width = w
+    a.docs[i].look = a.look
+    a.docs[i].cursor = 5
+    a.docs[i].top = 3
+    a.settle()
+}
+
+test "the changed-file tree previews on wheel and restores the document on escape" {
+    let a = started(120, 14)
+    show_tree_doc(mut a, 20)
+    a.docs[0].cursor = 5
+    a.docs[0].top = 3
+    a.settle()
+    a.act(.FileTree)
+    assert a.tree is .Some(_) && a.focus is .List
+    assert a.docs[0].cursor == 5 && a.docs[0].top == 3
+    let l = a.layout()
+    a.mouse(.ScrollDown, l.list.x, l.list.y + 1)
+    let .Some(t) = a.tree else { assert false; return }
+    assert t.at > 0
+    let .Some(f) = t.file() else { assert false; return }
+    assert a.docs[0].rows[a.docs[0].cursor].kind is .File
+    assert a.docs[0].rows[a.docs[0].cursor].a == f
+    a.act(.Back)
+    assert a.tree is .None && a.focus is .Doc
+    assert a.docs[0].cursor == 5 && a.docs[0].top == 3
+}

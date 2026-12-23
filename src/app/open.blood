@@ -366,6 +366,11 @@ pub fn App.back(mut a: App) -> bool {
         return true
     }
     if a.tree is .Some(_) {
+        if !a.docs.is_empty() {
+            let i = a.docs.len() - 1
+            a.docs[i].cursor = a.tree_cursor
+            a.docs[i].top = a.tree_top
+        }
         a.tree = .None
         a.focus = .Doc
         return true
