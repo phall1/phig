@@ -55,27 +55,14 @@ pub enum Start {
     Tree { rev: str, path: Option<phig.domain.Path> }
     Blame { rev: str, path: phig.domain.Path }
     Stash
-    /// A bare word the caller resolves as a revision, range or path.
-    Guess { word: str }
-}
-
-/// What a `snapshot` request captures.
-pub enum Target {
-    Log { range: phig.domain.Range }
-    Show { rev: str, paths: Vec<phig.domain.Path> }
-    Compare { base: Option<str>, head: str, paths: Vec<phig.domain.Path> }
-    Diff { left: str, right: str, paths: Vec<phig.domain.Path> }
-    Refs
-    Status
-    Tree { rev: str, path: Option<phig.domain.Path> }
-    Blame { rev: str, path: phig.domain.Path }
-    Stash
+    /// Bare words only the repository can tell apart: a revision or range, then paths.
+    Guess { words: Vec<str>, scope: phig.domain.RefScope }
 }
 
 /// What the command line asks phig to do.
 pub enum Command {
     Browse { view: Start }
-    Snapshot { target: Target, offset: u64 }
+    Snapshot { target: phig.protocol.Target, offset: u64 }
     Select {
         kind: phig.app.SelectKind
         json: bool
@@ -106,11 +93,11 @@ pub struct Request {
 
 /// Fills `config` from `PHIG_CONFIG` when the command line did not name one.
 /// An explicit `--config` wins; `--no-config` is reported separately in `no_config`.
-pub fn with_env(mut r: Request, phig_config: Option<str>) -> Request {
+pub fn with_env(move r: Request, phig_config: Option<str>) -> Request {
     if r.config is .None && !r.no_config {
         r.config = phig_config.clone()
     }
-    r.clone()
+    r
 }
 
 priv fn item(name: str, about: str) -> HelpItem {
@@ -1105,7 +1092,7 @@ priv fn finish_snapshot(mut st: Scan) -> Request fails { Usage } {
     build_request(st, move command)
 }
 
-priv fn start_from_target(move target: Target) -> Start {
+priv fn start_from_target(move target: phig.protocol.Target) -> Start {
     match move target {
         .Log { range } => .Log { range },
         .Show { rev, paths } => .Show { rev, paths },
@@ -1129,26 +1116,26 @@ priv fn reject_paths(name: str, paths: Vec<phig.domain.Path>) fails { Usage } {
     }
 }
 
-priv fn parse_log_target(name: str, words: Vec<str>, move paths: Vec<phig.domain.Path>, scope: phig.domain.RefScope) -> Target fails { Usage } {
+priv fn parse_log_target(name: str, words: Vec<str>, move paths: Vec<phig.domain.Path>, scope: phig.domain.RefScope) -> phig.protocol.Target fails { Usage } {
     if words.len() > 1 { fail unexpected_argument(name, words[1].clone()) }
     let rev = log_rev(if words.len() == 1 { .Some(words[0].clone()) } else { .None }, scope)
     .Log { range: phig.domain.Range { rev, scope, paths } }
 }
 
-priv fn parse_show_target(name: str, words: Vec<str>, move paths: Vec<phig.domain.Path>) -> Target fails { Usage } {
+priv fn parse_show_target(name: str, words: Vec<str>, move paths: Vec<phig.domain.Path>) -> phig.protocol.Target fails { Usage } {
     if words.len() > 1 { fail unexpected_argument(name, words[1].clone()) }
     let rev: str = if words.len() == 1 { words[0].clone() } else { "HEAD" }
     .Show { rev, paths }
 }
 
-priv fn parse_compare_target(name: str, words: Vec<str>, move paths: Vec<phig.domain.Path>) -> Target fails { Usage } {
+priv fn parse_compare_target(name: str, words: Vec<str>, move paths: Vec<phig.domain.Path>) -> phig.protocol.Target fails { Usage } {
     if words.len() > 2 { fail unexpected_argument(name, words[2].clone()) }
     let base: Option<str> = if words.len() >= 1 { .Some(words[0].clone()) } else { .None }
     let head: str = if words.len() >= 2 { words[1].clone() } else { "HEAD" }
     .Compare { base, head, paths }
 }
 
-priv fn parse_diff_target(name: str, words: Vec<str>, move paths: Vec<phig.domain.Path>) -> Target fails { Usage } {
+priv fn parse_diff_target(name: str, words: Vec<str>, move paths: Vec<phig.domain.Path>) -> phig.protocol.Target fails { Usage } {
     if words.len() < 2 {
         fail refuse("`phig ${name}` needs LEFT and RIGHT revisions\nTry `phig ${name} main HEAD` or `phig ${name} --help`.\n")
     }
@@ -1156,7 +1143,7 @@ priv fn parse_diff_target(name: str, words: Vec<str>, move paths: Vec<phig.domai
     .Diff { left: words[0].clone(), right: words[1].clone(), paths }
 }
 
-priv fn parse_tree_target(name: str, words: Vec<str>, move paths: Vec<phig.domain.Path>) -> Target fails { Usage } {
+priv fn parse_tree_target(name: str, words: Vec<str>, move paths: Vec<phig.domain.Path>) -> phig.protocol.Target fails { Usage } {
     if words.len() > 1 { fail unexpected_argument(name, words[1].clone()) }
     if paths.len() > 1 { fail refuse("`phig ${name}` accepts at most one path after `--`\nTry `phig ${name} HEAD -- PATH`.\n") }
     let rev: str = if words.len() == 1 { words[0].clone() } else { "HEAD" }
@@ -1164,7 +1151,7 @@ priv fn parse_tree_target(name: str, words: Vec<str>, move paths: Vec<phig.domai
     .Tree { rev, path }
 }
 
-priv fn parse_blame_target(name: str, words: Vec<str>, move paths: Vec<phig.domain.Path>) -> Target fails { Usage } {
+priv fn parse_blame_target(name: str, words: Vec<str>, move paths: Vec<phig.domain.Path>) -> phig.protocol.Target fails { Usage } {
     if words.len() > 1 { fail unexpected_argument(name, words[1].clone()) }
     if paths.len() != 1 {
         fail refuse("`phig ${name}` requires exactly one path after `--`; got ${paths.len()}\nTry `phig ${name} HEAD -- PATH`.\n")
@@ -1178,7 +1165,7 @@ priv fn reject_target_words(name: str, words: Vec<str>, paths: Vec<phig.domain.P
     reject_paths(name, paths)?
 }
 
-priv fn parse_target(stage: Stage, move words: Vec<str>, move paths: Vec<phig.domain.Path>, scope: phig.domain.RefScope) -> Target fails { Usage } {
+priv fn parse_target(stage: Stage, move words: Vec<str>, move paths: Vec<phig.domain.Path>, scope: phig.domain.RefScope) -> phig.protocol.Target fails { Usage } {
     let name = stage_path(stage)
     if !(stage is .Log || stage is .SnapshotLog) { reject_scope(scope, name)? }
     if stage is .Log || stage is .SnapshotLog {
@@ -1341,46 +1328,12 @@ priv fn finish_guess(mut st: Scan) -> Request fails { Usage } {
         fail refuse("unexpected argument after `--` after a guessed word\nTry `phig log -- PATH` for a path filter.\n")
     }
     let words = std.mem.take(mut st.words)
-    if words.len() == 1 { return finish_guess_one(st, words[0].clone())? }
-    finish_guess_many(st, move words)?
-}
-
-priv fn finish_guess_one(st: Scan, word: str) -> Request fails { Usage } {
     let scope = st.scope
-    if scope.is_empty() {
-        if !looks_like_path(word) {
-            match nearest_within(word, 2u64) {
-                .Some(near) => fail refuse("unknown command `${word}`; did you mean \"${near}\"?\nTry `phig --help` to see every command.\n"),
-                .None => (),
-            }
-        }
-        let command = Command.Browse { view: .Guess { word: word.clone() } }
-        return build_request(st, move command)
-    }
-    if looks_like_path(word) {
-        let list: Vec<phig.domain.Path> = [path_from_str(word)]
-        let range = phig.domain.Range { rev: .None, scope, paths: list }
-        let command = Command.Browse { view: .Log { range } }
-        return build_request(st, move command)
-    }
-    let range = phig.domain.Range { rev: .Some(word.clone()), scope, paths: [] }
-    let command = Command.Browse { view: .Log { range } }
-    build_request(st, move command)
+    build_request(st, .Browse { view: .Guess { words, scope } })
 }
 
-priv fn finish_guess_many(st: Scan, move words: Vec<str>) -> Request fails { Usage } {
-    if all_look_like_paths(words) {
-        let filenames = paths_from_words(move words)
-        let rev: Option<str> = if st.scope.is_empty() { .Some("HEAD") } else { .None }
-        let range = phig.domain.Range { rev, scope: st.scope, paths: filenames }
-        let command = Command.Browse { view: .Log { range } }
-        return build_request(st, move command)
-    }
-    let first = words[0].clone()
-    let phrase = join_words(words)
-    let near = closest_command(phrase)
-    fail refuse("unknown command `${first}`; did you mean \"${near}\"?\nTry `phig --help` to see every command.\n")
-}
+/// The command `word` was probably meant to be, when it is close to one.
+pub fn meant(word: str) -> Option<str> { if looks_like_path(word) { .None } else { nearest_within(word, 2) } }
 
 priv fn canonical_word(word: str) -> str {
     if word == "branches" { "refs" }

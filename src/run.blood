@@ -1,0 +1,208 @@
+/// One run of the program: what the command line asked for, done, and the exit status it earns.
+/// Answers go to stdout and nothing else does; every diagnostic goes to stderr.
+namespace phig.run
+
+/// Why a run ended without its answer, already worded, with its exit status.
+pub struct Stop { pub message: str, pub code: u8 }
+
+const CANCELLED: u8 = 1
+pub const INVALID: u8 = 2
+const NOT_REPOSITORY: u8 = 3
+pub const UNSUPPORTED: u8 = 4
+const GIT_FAILED: u8 = 5
+const UPDATE_FAILED: u8 = 6
+const INTERNAL: u8 = 70
+
+pub fn main() -> u8
+needs {
+    std.sys.Stdio, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup,
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Signals, std.tasks.Tasks,
+} {
+    let request = phig.cli.parse(std.os.args_bytes()) catch {
+        phig.cli.Usage { text, code } => return usage(text, code)
+    }
+    answer(phig.cli.with_env(move request, std.sys.Env.var_non_empty("PHIG_CONFIG"))) catch {
+        Stop { message, code } => {
+            if !message.is_empty() { std.sys.Stdio.eprintln("phig: $message") }
+            code
+        }
+    }
+}
+
+priv fn usage(text: str, code: u8) -> u8 needs { std.sys.Stdio } {
+    if code != 0 {
+        std.sys.Stdio.eprintln(text.trim())
+        return code
+    }
+    write(text) catch { Stop { code: failed, .. } => return failed }
+    0
+}
+
+/// Writes an answer. A reader that has gone away (`phig manpage | head`) is not a failure.
+priv fn write(text: str) needs { std.sys.Stdio } fails { Stop } {
+    let _ = std.sys.Stdio.write_out_or_broken_pipe(std.bytes.of_str(text)) catch {
+        std.sys.IoError { .. } => fail Stop { message: "could not write the output", code: INTERNAL }
+    }
+}
+
+priv fn answer(r: phig.cli.Request) -> u8
+needs {
+    std.sys.Stdio, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup,
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Signals, std.tasks.Tasks,
+}
+fails { Stop } {
+    match r.command {
+        .Completions { shell } => {
+            let script = phig.cli.completions(shell) catch { phig.cli.Usage { text, code } => fail Stop { message: text, code } }
+            write(script)?
+        }
+        .Manpage { dir } => manpages(dir)?
+        .Update { check } => update(check)?
+        .Version { json } => write(if json { "${phig.protocol.version(phig.cli.VERSION)}\n" } else { "phig ${phig.cli.VERSION}\n" })?
+        .ConfigPath => write("${config_path(r)?}\n")?
+        .ConfigInit { force } => init_config(r, force)?
+        .ConfigCheck => check_config(r)?
+        .Snapshot { target, offset } => snapshot(r, target, offset)?
+        .Select { kind, json, rev, base, paths } => return select(r, kind, json, rev, base, paths)?
+        .Browse { view } => return browse(r, view)?
+    }
+    0
+}
+
+priv fn manpages(dir: Option<str>) needs { std.sys.Stdio, std.sys.Fs } fails { Stop } {
+    let .Some(into) = dir else {
+        write(phig.manpage.page("phig") ?? "")?
+        return
+    }
+    try {
+        std.sys.Fs.make_dir_all(into)?
+        for (name, text) in phig.manpage.all() { std.sys.write_text(std.path.join(into, name), text)? }
+    } catch { std.sys.IoError { .. } => fail Stop { message: "could not write the manual pages in $into", code: INTERNAL } }
+}
+
+priv fn update(check: bool) needs { std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { Stop } {
+    let done = phig.selfupdate.run(phig.cli.VERSION, check) catch {
+        e => fail Stop { message: "update unavailable: ${phig.selfupdate.Error.message(e)}", code: UPDATE_FAILED }
+    }
+    write(match done {
+        .Current { current } => "phig $current is current\n"
+        .Available { current, latest } => "phig $latest is available (current $current); run `phig update`\n"
+        .Updated { previous, installed, method } => "updated phig $previous to $installed with $method\n"
+    })?
+}
+
+priv fn config_path(r: phig.cli.Request) -> str needs { std.sys.Env } fails { Stop } {
+    match r.config {
+        .Some(path) => path.clone()
+        .None => phig.config.default_path() catch { phig.config.Error { message } => fail Stop { message, code: INVALID } }
+    }
+}
+
+priv fn init_config(r: phig.cli.Request, force: bool) needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { Stop } {
+    if r.no_config { fail Stop { message: "`config init` writes a file, so it cannot be combined with --no-config", code: UNSUPPORTED } }
+    let path = config_path(r)?
+    phig.config.init(path, force) catch { phig.config.Error { message } => fail Stop { message, code: INVALID } }
+    write("$path\n")?
+}
+
+priv fn check_config(r: phig.cli.Request) needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { Stop } {
+    let loaded = configured(r)?
+    write("configuration is valid: ${loaded.path ?? "built-in defaults"}\n")?
+}
+
+priv fn configured(r: phig.cli.Request) -> phig.config.Loaded needs { std.sys.Env, std.sys.Fs } fails { Stop } {
+    phig.config.load(r.config, r.no_config) catch { phig.config.Error { message } => fail Stop { message, code: INVALID } }
+}
+
+priv fn client(c: phig.config.Config) -> phig.git.Client {
+    phig.git.Client { patch_bytes: c.patch_bytes, blob_bytes: c.blob_bytes, context: c.context, algorithm: c.algorithm.clone(), whitespace: c.whitespace.clone() }
+}
+
+/// The exit status and wording for a failed Git operation.
+pub fn git_stop(f: phig.git.Failure) -> Stop {
+    let code: u8 = match f.kind {
+        .NotRepository => NOT_REPOSITORY
+        .UnsupportedGit | .UnsupportedPlatform => UNSUPPORTED
+        _ => GIT_FAILED
+    }
+    Stop { message: if f.kind is .NotRepository { f.detail.clone() } else { "could not ${f.what}: ${f.detail}" }, code }
+}
+
+priv fn snapshot(r: phig.cli.Request, target: phig.protocol.Target, offset: u64) needs { std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Env } fails { Stop } {
+    let config = configured(r)?.config
+    let git = client(config)
+    let repo = git.discover(r.repo) catch { f => fail git_stop(f) }
+    let json = phig.protocol.snapshot(git, repo, target, offset, config.snapshot_items) catch {
+        phig.protocol.Fault.Git { failure } => fail git_stop(failure)
+        phig.protocol.Fault.InvalidOffset { target: name } => fail Stop { message: phig.protocol.Fault.message(.InvalidOffset { target: name }), code: INVALID }
+    }
+    write("$json\n")?
+}
+
+/// The app for one interactive run, before anything is asked of Git.
+priv fn new_app(move repo: phig.domain.Repository, c: phig.config.Config) -> phig.app.App fails { Stop } {
+    let bindings = phig.keys.Bindings.build(phig.actions.commands(), c.keys) catch {
+        phig.keys.BadBinding { message } => fail Stop { message, code: INVALID }
+    }
+    let options = phig.app.Options { page: c.history_page, compare_mode: c.compare_mode, preferred_base: c.preferred_base.clone(), clipboard: c.clipboard }
+    let a = phig.app.App.new(move repo, move options, move bindings)
+    a.look = phig.doc.Look { split: c.split, wrap: c.wrap }
+    a
+}
+
+priv fn settings(r: phig.cli.Request, c: phig.config.Config, tty: bool) -> phig.term.Settings {
+    phig.term.Settings { alt_screen: r.alt_screen && c.alternate_screen, mouse: c.mouse, color: c.color, glyphs: c.glyphs, dates: c.date, syntax: c.syntax, theme: c.theme.clone(), tty }
+}
+
+/// True when the run ended with an accepted selection.
+priv fn accepted(end: phig.term.End) -> bool fails { Stop } {
+    match end {
+        .Quit => false
+        .Accepted => true
+        .Signal { number } => fail Stop { message: "", code: (128 + number).to_u8() }
+        .NoTerminal => fail Stop { message: "browsing needs a terminal; use `phig snapshot` for JSON in scripts", code: UNSUPPORTED }
+        .Broken { what } => fail Stop { message: "the terminal failed ($what)", code: INTERNAL }
+    }
+}
+
+priv fn browse(r: phig.cli.Request, view: phig.cli.Start) -> u8
+needs {
+    terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup,
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Signals, std.tasks.Tasks,
+}
+fails { Stop } {
+    let config = configured(r)?.config
+    let git = client(config)
+    let repo = git.discover(r.repo) catch { f => fail git_stop(f) }
+    let plan = phig.launch.plan(git, repo, r.repo, view, config)?
+    let a = new_app(move repo, config)?
+    a.paths = plan.paths.clone()
+    a.start(plan.start.clone())
+    let _ = accepted(phig.term.run(mut a, git, settings(r, config, false)))?
+    0
+}
+
+priv fn select(r: phig.cli.Request, kind: phig.app.SelectKind, json: bool, rev: str, base: Option<str>, paths: Vec<phig.domain.Path>) -> u8
+needs {
+    std.sys.Stdio, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup,
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Signals, std.tasks.Tasks,
+}
+fails { Stop } {
+    let config = configured(r)?.config
+    let git = client(config)
+    let repo = git.discover(r.repo) catch { f => fail git_stop(f) }
+    let start = phig.launch.selecting(git, repo, kind, rev, base, paths, config)?
+    let a = new_app(move repo, config)?
+    a.select = .Some(kind)
+    a.paths = paths.clone()
+    a.start(move start)
+    if !accepted(phig.term.run(mut a, git, settings(r, config, true)))? { return CANCELLED }
+    let .Some(chosen) = phig.protocol.select(a, kind) else { return CANCELLED }
+    if json {
+        write("${phig.protocol.selection(chosen)}\n")?
+        return 0
+    }
+    let .Some(oid) = chosen.oid() else { fail Stop { message: "the selected item has no object id; use --format json", code: UNSUPPORTED } }
+    write("$oid\n")?
+    0
+}

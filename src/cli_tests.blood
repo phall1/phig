@@ -84,13 +84,13 @@ test "global options are accepted before or after the command and -C fills --rep
 test "config option and environment helper follow explicit, env and no-config rules" {
     let r = parse_words(["--config", "a.toml", "log"])?
     assert r.config is .Some("a.toml")
-    let r2 = phig.cli.with_env(mut r, .Some("env.toml"))
+    let r2 = phig.cli.with_env(move r, .Some("env.toml"))
     assert r2.config is .Some("a.toml")
     let base = parse_words(["log"])?
-    let r3 = phig.cli.with_env(mut base, .Some("env.toml"))
+    let r3 = phig.cli.with_env(move base, .Some("env.toml"))
     assert r3.config is .Some("env.toml")
     let none = parse_words(["--no-config", "log"])?
-    let r4 = phig.cli.with_env(mut none, .Some("env.toml"))
+    let r4 = phig.cli.with_env(move none, .Some("env.toml"))
     assert r4.config is .None && r4.no_config
     let cfg = parse_words(["--config=eq.toml", "config", "check"])?
     assert cfg.config is .Some("eq.toml")
@@ -291,11 +291,11 @@ test "aliases branches, changes, stashes and files map to their canonical views"
     }
 }
 
-test "a single unknown word is a guess unless it is a near-miss for a command" {
+test "a bare word is left for the repository to explain" {
     let r = parse_words(["main"])?
     match r.command {
         .Browse { view } => match view {
-            .Guess { word } => assert word == "main",
+            .Guess { words, .. } => assert words.len() == 1 && words[0] == "main",
             _ => assert false,
         },
         _ => assert false,
@@ -303,7 +303,7 @@ test "a single unknown word is a guess unless it is a near-miss for a command" {
     let range = parse_words(["v1..v2"])?
     match range.command {
         .Browse { view } => match view {
-            .Guess { word } => assert word == "v1..v2",
+            .Guess { words, .. } => assert words.len() == 1 && words[0] == "v1..v2",
             _ => assert false,
         },
         _ => assert false,
@@ -311,57 +311,30 @@ test "a single unknown word is a guess unless it is a near-miss for a command" {
     let path = parse_words(["src/lib.rs"])?
     match path.command {
         .Browse { view } => match view {
-            .Guess { word } => assert word == "src/lib.rs",
+            .Guess { words, .. } => assert words.len() == 1 && words[0] == "src/lib.rs",
             _ => assert false,
         },
         _ => assert false,
     }
-    let typo = usage_error(["stauts"])
-    assert typo.code == 2
-    assert typo.text.contains("did you mean \"status\"")
+    assert phig.cli.meant("stauts") is .Some("status")
+    assert phig.cli.meant("src/log") is .None
     let typo2 = usage_error(["config", "pth"])
     assert typo2.code == 2
     assert typo2.text.contains("did you mean \"path\"")
 }
 
-test "several path-like words browse history filtered by those paths" {
-    let r = parse_words(["src/a.rs", "src/b.rs"])?
+test "several bare words keep their order and scope" {
+    let r = parse_words(["--all", "foo", "src/a.rs", "src/b.rs"])?
     match r.command {
         .Browse { view } => match view {
-            .Log { range } => {
-                assert range.rev is .Some("HEAD")
-                assert range.paths.len() == 2
-                assert range.paths[0].display == "src/a.rs"
-                assert range.paths[1].display == "src/b.rs"
+            .Guess { words, scope } => {
+                assert scope.all
+                assert std.text.join(words, " ") == "foo src/a.rs src/b.rs"
             },
             _ => assert false,
         },
         _ => assert false,
     }
-    let scoped = parse_words(["--all", "src/a", "src/b"])?
-    match scoped.command {
-        .Browse { view } => match view {
-            .Log { range } => {
-                assert range.scope.all && range.rev is .None && range.paths.len() == 2
-            },
-            _ => assert false,
-        },
-        _ => assert false,
-    }
-    let rev_scope = parse_words(["--all", "main"])?
-    match rev_scope.command {
-        .Browse { view } => match view {
-            .Log { range } => assert range.rev is .Some("main") && range.scope.all,
-            _ => assert false,
-        },
-        _ => assert false,
-    }
-    let bad = usage_error(["stauts", "main"])
-    assert bad.code == 2
-    assert bad.text.contains("unknown command `stauts`")
-    assert bad.text.contains("did you mean \"status\"")
-    let bad2 = usage_error(["foo", "bar"])
-    assert bad2.code == 2 && bad2.text.contains("did you mean")
 }
 
 test "snapshot accepts options anywhere and mirrors every target shape" {

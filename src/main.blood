@@ -1,9 +1,11 @@
 namespace phig
 
+/// Only what phig uses: no network layer is ever provided. The environment is a snapshot because
+/// the Git workers read it from their own threads.
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
-        let text = phig.text.visible(b"phig\x1b[0m")
-        std.sys.Stdio.write_out(std.bytes.of_str(text)) catch { std.sys.IoError { .. } => return 1 }
-        0
-    }
+    provide {
+        std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Snapshot, std.sys.SystemStdio, std.sys.Clock.Live
+        std.tasks.Tasks = std.tasks.PoolTasks
+        terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup
+    } { provide { std.sys.Signals.Live } { phig.run.main() } }
 }

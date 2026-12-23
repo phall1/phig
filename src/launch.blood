@@ -1,0 +1,214 @@
+/// Turns what was typed into where the browser starts. Mistakes are found here, before the screen
+/// changes, so `phig nosuchbranch` answers in the shell instead of opening an empty browser.
+namespace phig.launch
+
+pub struct Plan { pub start: phig.app.Start, pub paths: Vec<phig.domain.Path> = [] }
+
+pub fn plan(git: phig.git.Client, repo: phig.domain.Repository, from: str, view: phig.cli.Start, config: phig.config.Config) -> Plan
+needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { phig.run.Stop } {
+    let base = inside(repo, from)
+    match view {
+        .Log { range } => {
+            if range.rev is .Some(rev) { known_range(git, repo, rev)? }
+            history(range.rev, range.scope, rebased(repo, base, range.paths))
+        }
+        .Show { rev, paths } => {
+            known(git, repo, rev)?
+            Plan { start: .Commit { rev: rev.clone() }, paths: rebased(repo, base, paths) }
+        }
+        .Compare { base: against, head, paths } => {
+            known(git, repo, head)?
+            Plan { start: comparison(git, repo, against, head, config.compare_mode, config)?, paths: rebased(repo, base, paths) }
+        }
+        .Diff { left, right, paths } => {
+            known(git, repo, left)?
+            known(git, repo, right)?
+            Plan { start: .Compare { base: left.clone(), head: right.clone(), mode: .Exact }, paths: rebased(repo, base, paths) }
+        }
+        .Refs => Plan { start: .Refs }
+        .Status => {
+            if repo.bare { fail phig.run.Stop { message: "a bare repository has no working tree, so it has no changes to show", code: phig.run.UNSUPPORTED } }
+            Plan { start: .Changes }
+        }
+        .Tree { rev, path } => {
+            known(git, repo, rev)?
+            let .Some(p) = path else { return Plan { start: .Files { rev: rev.clone(), dir: .None } } }
+            Plan { start: files(git, repo, rev, rebase(repo, base, p)) }
+        }
+        .Blame { rev, path } => {
+            known(git, repo, rev)?
+            Plan { start: .Blame { rev: rev.clone(), path: rebase(repo, base, path) } }
+        }
+        .Stash => Plan { start: .Stashes }
+        .Guess { words, scope } => guess(git, repo, base, words, scope)?
+    }
+}
+
+priv fn history(rev: Option<str>, scope: phig.domain.RefScope, move paths: Vec<phig.domain.Path>) -> Plan {
+    let range = phig.domain.Range { rev: rev.clone(), scope, paths: paths.clone() }
+    Plan { start: .History { range, label: label(rev, scope) }, paths }
+}
+
+/// What the header calls the walk; empty when it is simply HEAD.
+priv fn label(rev: Option<str>, scope: phig.domain.RefScope) -> str {
+    let named: str = if rev is .Some(r) { r.clone() } else { "" }
+    if scope.is_empty() { return if named == "HEAD" { "" } else { named } }
+    if named.is_empty() { scope.label() } else { "$named + ${scope.label()}" }
+}
+
+/// Bare words, read as `git log` would: a revision or range first if it is one, then paths.
+priv fn guess(git: phig.git.Client, repo: phig.domain.Repository, base: str, words: Vec<str>, scope: phig.domain.RefScope) -> Plan
+needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { phig.run.Stop } {
+    let leads = is_range(git, repo, words[0])
+    let paths: Vec<phig.domain.Path> = []
+    for i in (if leads { 1u64 } else { 0u64 })..words.len() {
+        let .Some(p) = present(git, repo, base, words[i]) else { fail unknown(words[i], leads || i > 0) }
+        if !p.bytes.is_empty() { paths.push(p) }
+    }
+    let rev: Option<str> = if leads { .Some(words[0].clone()) } else if scope.is_empty() { .Some("HEAD") } else { .None }
+    history(rev, scope, move paths)
+}
+
+priv fn unknown(word: str, wants_path: bool) -> phig.run.Stop {
+    let shown = phig.text.visible(std.bytes.of_str(word))
+    let hint: str = if wants_path {
+        "`$shown` is not a path here; for one that no longer exists, use `phig log -- $shown`"
+    } else if phig.cli.meant(word) is .Some(command) {
+        "`$shown` is not a command, revision or path; did you mean `phig $command`?"
+    } else {
+        "`$shown` is not a command, revision or path; try `phig --help`"
+    }
+    phig.run.Stop { message: hint, code: phig.run.INVALID }
+}
+
+/// Whether `text` names a commit, or two of them around `..` or `...`.
+priv fn is_range(git: phig.git.Client, repo: phig.domain.Repository, text: str) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let at = text.find("..") catch { NotFound => return is_commit(git, repo, text) }
+    let left: str = text[..at].clone()
+    let rest: str = text[at + 2..].clone()
+    let right: str = if rest.starts_with(".") { rest[1..].clone() } else { rest }
+    if left.is_empty() && right.is_empty() { return false }
+    (left.is_empty() || is_commit(git, repo, left)) && (right.is_empty() || is_commit(git, repo, right))
+}
+
+/// HEAD always counts: before the first commit it is real and names nothing yet.
+priv fn is_commit(git: phig.git.Client, repo: phig.domain.Repository, rev: str) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    rev == "HEAD" || git.resolve(repo, rev) is .Some(_)
+}
+
+priv fn known(git: phig.git.Client, repo: phig.domain.Repository, rev: str) needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { phig.run.Stop } {
+    if !is_commit(git, repo, rev) { fail no_revision(rev) }
+}
+
+priv fn known_range(git: phig.git.Client, repo: phig.domain.Repository, rev: str) needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { phig.run.Stop } {
+    if !is_range(git, repo, rev) { fail no_revision(rev) }
+}
+
+priv fn no_revision(rev: str) -> phig.run.Stop {
+    phig.run.git_stop(phig.git.Failure { kind: .Git, what: "find the revision", detail: "no commit, branch or tag is named `${phig.text.visible(std.bytes.of_str(rev))}`" })
+}
+
+/// `phig files -- PATH` lists a directory and opens a file.
+priv fn files(git: phig.git.Client, repo: phig.domain.Repository, rev: str, move path: phig.domain.Path) -> phig.app.Start needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    if path.bytes.is_empty() { return .Files { rev: rev.clone(), dir: .None } }
+    let lists = (try git.load(repo, .Tree { rev: rev.clone(), path: .Some(path.clone()) }, { => false })) is .Ok(_)
+    if lists { .Files { rev: rev.clone(), dir: .Some(path) } } else { .File { rev: rev.clone(), path } }
+}
+
+priv fn comparison(git: phig.git.Client, repo: phig.domain.Repository, against: Option<str>, head: str, mode: phig.domain.CompareMode, config: phig.config.Config) -> phig.app.Start
+needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { phig.run.Stop } {
+    let base: str = if against is .Some(b) { b.clone() } else if config.preferred_base is .Some(b) { b.clone() } else {
+        let (name, _) = git.infer_base(repo) catch { f => fail phig.run.git_stop(f) }
+        name
+    }
+    known(git, repo, base)?
+    .Compare { base, head: head.clone(), mode }
+}
+
+/// Where `phig select` starts for each kind of answer.
+pub fn selecting(git: phig.git.Client, repo: phig.domain.Repository, kind: phig.app.SelectKind, rev: str, base: Option<str>, paths: Vec<phig.domain.Path>, config: phig.config.Config) -> phig.app.Start
+needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { phig.run.Stop } {
+    known(git, repo, rev)?
+    match kind {
+        .Commit => .History { range: phig.domain.Range { rev: .Some(rev.clone()), paths: paths.clone() }, label: label(.Some(rev.clone()), phig.domain.RefScope {}) }
+        .Ref => .Refs
+        .File | .Hunk => .Commit { rev: rev.clone() }
+        .Line => {
+            if paths.len() != 1 { fail phig.run.Stop { message: "choosing a line needs exactly one path after --", code: phig.run.UNSUPPORTED } }
+            .Blame { rev: rev.clone(), path: paths[0].clone() }
+        }
+        .Compare => comparison(git, repo, base, rev, config.compare_mode, config)?
+    }
+}
+
+/// The directory the command runs in, relative to the worktree's top; empty at the top or outside.
+priv fn inside(repo: phig.domain.Repository, from: str) -> str needs { std.sys.Fs } {
+    let top = std.text.from_utf8_slice(repo.root.bytes) ?? ""
+    if top.is_empty() || repo.bare { return "" }
+    let here = std.sys.Fs.resolve(from) catch { std.sys.IoError { .. } => return "" }
+    let root = std.sys.Fs.resolve(top) catch { std.sys.IoError { .. } => return "" }
+    let prefix = if root == "/" { root } else { "$root/" }
+    if here.starts_with(prefix) { here[prefix.len()..].clone() } else { "" }
+}
+
+priv fn rebased(repo: phig.domain.Repository, base: str, paths: Vec<phig.domain.Path>) -> Vec<phig.domain.Path> needs { std.sys.Fs } {
+    let out: Vec<phig.domain.Path> = []
+    for p in paths {
+        let moved = rebase(repo, base, p)
+        if !moved.bytes.is_empty() { out.push(moved) }
+    }
+    out
+}
+
+/// `path` as typed in `base`, from the worktree's top. A path that exists only from the top keeps
+/// that meaning. An empty answer is the top itself.
+priv fn rebase(repo: phig.domain.Repository, base: str, path: phig.domain.Path) -> phig.domain.Path needs { std.sys.Fs } {
+    let .Some(joined) = under(base, path) else { return path.clone() }
+    if base.is_empty() || on_disk(repo, joined) || !on_disk(repo, path) { joined } else { path.clone() }
+}
+
+/// `base/path` with `.` and `..` worked out; `None` when it leaves the worktree.
+priv fn under(base: str, path: phig.domain.Path) -> Option<phig.domain.Path> {
+    let parts: Vec<[u8]> = []
+    let whole = std.bytes.Bytes.new()
+    whole.push_str(base)
+    whole.push_byte('/')
+    whole.push_bytes(path.bytes)
+    if !path.bytes.is_empty() && path.bytes[0] == '/' { return .None }
+    let at: u64 = 0
+    while at < whole.len() {
+        let end = std.bytes.find_byte(whole, at, whole.len(), '/')
+        let part = whole.view_of()[at..end]
+        at = end + 1
+        if part.is_empty() || std.bytes.eq(part, b".") { continue }
+        if std.bytes.eq(part, b"..") {
+            let _ = parts.pop() catch { NotFound => return .None }
+            continue
+        }
+        parts.push(part)
+    }
+    let out = std.bytes.Bytes.new()
+    for i in 0..parts.len() {
+        if i > 0 { out.push_byte('/') }
+        out.push_bytes(parts[i])
+    }
+    .Some(phig.domain.Path.of(out))
+}
+
+priv fn on_disk(repo: phig.domain.Repository, path: phig.domain.Path) -> bool needs { std.sys.Fs } {
+    let whole = std.bytes.Bytes.new()
+    whole.push_bytes(repo.root.bytes)
+    whole.push_byte('/')
+    whole.push_bytes(path.bytes)
+    std.sys.Fs.exists_os(std.path.OsPath.from_bytes(whole)) catch { std.sys.IoError { .. } => false }
+}
+
+/// `word` as a path that exists in the worktree or in HEAD.
+priv fn present(git: phig.git.Client, repo: phig.domain.Repository, base: str, word: str) -> Option<phig.domain.Path> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let path = rebase(repo, base, phig.domain.Path.of(std.bytes.of_str(word)))
+    if path.bytes.is_empty() || (!repo.bare && on_disk(repo, path)) { return .Some(path) }
+    let tracked = (try git.load(repo, .File { rev: "HEAD", path: path.clone() }, { => false })) is .Ok(_)
+    if tracked { return .Some(path) }
+    let listed = (try git.load(repo, .Tree { rev: "HEAD", path: .Some(path.clone()) }, { => false })) is .Ok(_)
+    if listed { .Some(path) } else { .None }
+}
