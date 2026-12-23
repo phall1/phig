@@ -77,7 +77,7 @@ priv fn spawn_text(c: phig.git.Client, cwd: str, args: [std.bytes.Bytes], what: 
         std.sys.arg(mut cmd, arg_text(args[i]))
     }
     std.sys.timeout(mut cmd, c.timeout_ns)
-    cmd.env = .Some(child_env())
+    cmd.env = .Some(spawn_env(c))
     let opts: std.sys.SpawnOptions = std.sys.SpawnOptions.piped()
     opts.stdin = std.sys.StdinMode.Null
     try {
@@ -99,7 +99,7 @@ priv fn spawn_raw(c: phig.git.Client, cwd: str, args: [std.bytes.Bytes], at: u64
         std.sys.arg(mut cmd, arg_text(args[i]))
     }
     std.sys.timeout(mut cmd, c.timeout_ns)
-    cmd.env = .Some(child_env())
+    cmd.env = .Some(spawn_env(c))
     let opts: std.sys.SpawnOptions = std.sys.SpawnOptions.piped()
     let child: std.sys.IoChild = try {
         std.sys.spawn_io(cmd, opts)?
@@ -160,7 +160,16 @@ priv fn env_overridden(name: str) -> bool {
         || name == "GIT_NO_REPLACE_OBJECTS" || name == "GIT_EXTERNAL_DIFF" || name == "LC_ALL"
 }
 
-priv fn child_env() -> std.Vec<str> needs { std.sys.Env } {
+priv fn spawn_env(c: phig.git.Client) -> Vec<str> needs { std.sys.Env } {
+    match c.child_env {
+        .Some(env) => env.clone(),
+        .None => child_env(),
+    }
+}
+
+/// The sanitized environment Git children run with, with overrides for pager, prompts,
+/// lazy fetching, path globs and locale.
+pub fn child_env() -> std.Vec<str> needs { std.sys.Env } {
     let vars: Vec<(str, str)> = std.sys.Env.vars()
     let out: Vec<str> = Vec.with_capacity(vars.len() + 9)
     for i in 0..vars.len() {
@@ -280,6 +289,35 @@ priv fn read_into(mut child: std.sys.IoChild, mut chunk: std.bytes.Bytes, mut ou
     }
 }
 
+priv fn read_stdout(mut child: std.sys.IoChild, mut chunk: std.bytes.Bytes, mut out: std.bytes.Bytes, limit: u64, timeout_ns: u64) -> std.Result<ReadOutcome, std.sys.IoError> {
+    let room: u64 = if out.len() >= limit { 0 } else { limit - out.len() }
+    if room < std.sys.READ_CHUNK {
+        let empty_tail: Vec<u8> = []
+        return read_into(mut child, mut chunk, mut out, mut empty_tail, limit, false, timeout_ns)
+    }
+    let before: u64 = out.len()
+    let result: std.Result<u64, std.sys.IoError> = try {
+        std.Result.Ok(child.read_stdout_within(mut out, timeout_ns)?)
+    } catch {
+        e => std.Result.Err(e),
+    }
+    match result {
+        std.Result.Ok(n) => if n == 0u64 {
+            std.Result.Ok(ReadOutcome { state: ChunkState.Eof, overflow: false })
+        } else if out.len() > limit {
+            out.truncate(limit)
+            std.Result.Ok(ReadOutcome { state: ChunkState.Data, overflow: true })
+        } else {
+            std.Result.Ok(ReadOutcome { state: ChunkState.Data, overflow: false })
+        },
+        std.Result.Err(e) => if e.kind is std.sys.IoKind.TimedOut {
+            std.Result.Ok(ReadOutcome { state: ChunkState.Timeout, overflow: false })
+        } else {
+            std.Result.Err(e)
+        },
+    }
+}
+
 priv fn exit_code(exit: std.sys.Exit) -> i32 {
     match exit {
         std.sys.Exit.Code { code } => code.to_i32(),
@@ -335,7 +373,7 @@ priv fn supervise(move child: std.sys.IoChild, limit: u64, what: str, timeout_ns
         }
         let progress: bool = false
         if !out_done {
-            match read_into(mut child, mut chunk, mut out, mut tail, limit, false, 0) {
+            match read_stdout(mut child, mut chunk, mut out, limit, 0) {
                 std.Result.Ok(r) => match r.state {
                     ChunkState.Data => {
                         progress = true
@@ -393,11 +431,31 @@ priv fn supervise(move child: std.sys.IoChild, limit: u64, what: str, timeout_ns
             continue
         }
         if progress { continue }
-        let stderr: bool = out_done
-        match read_into(mut child, mut chunk, mut out, mut tail, limit, stderr, READ_SLICE_NS) {
+        if out_done {
+            match read_into(mut child, mut chunk, mut out, mut tail, limit, true, READ_SLICE_NS) {
+                std.Result.Ok(r) => match r.state {
+                    ChunkState.Data => (),
+                    ChunkState.Eof => err_done = true,
+                    ChunkState.Timeout => match probe_timeout(mut child) {
+                        std.Result.Ok(value) => match value {
+                            Option.Some { value: status } => exit_opt = Option.Some { value: status },
+                            Option.None => (),
+                        },
+                        std.Result.Err(e) => if e.kind is std.sys.IoKind.TimedOut {
+                            fail abort_failure(move child, .TimedOut, what, timeout_detail(timeout_ns))
+                        } else {
+                            fail abort_failure(move child, .Io, what, io_detail(e))
+                        },
+                    },
+                },
+                std.Result.Err(e) => fail abort_failure(move child, .Io, what, io_detail(e)),
+            }
+            continue
+        }
+        match read_stdout(mut child, mut chunk, mut out, limit, READ_SLICE_NS) {
             std.Result.Ok(r) => match r.state {
                 ChunkState.Data => if r.overflow { truncated = true },
-                ChunkState.Eof => if stderr { err_done = true } else { out_done = true },
+                ChunkState.Eof => out_done = true,
                 ChunkState.Timeout => match probe_timeout(mut child) {
                     std.Result.Ok(value) => match value {
                         Option.Some { value: status } => exit_opt = Option.Some { value: status },

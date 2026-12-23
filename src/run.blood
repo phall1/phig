@@ -114,8 +114,12 @@ priv fn configured(r: phig.cli.Request) -> phig.config.Loaded needs { std.sys.En
     phig.config.load(r.config, r.no_config) catch { phig.config.Error { message } => fail Stop { message, code: INVALID } }
 }
 
-priv fn client(c: phig.config.Config) -> phig.git.Client {
-    phig.git.Client { patch_bytes: c.patch_bytes, blob_bytes: c.blob_bytes, context: c.context, algorithm: c.algorithm.clone(), whitespace: c.whitespace.clone() }
+priv fn client(c: phig.config.Config) -> phig.git.Client needs { std.sys.Env } {
+    phig.git.Client {
+        patch_bytes: c.patch_bytes, blob_bytes: c.blob_bytes, context: c.context,
+        algorithm: c.algorithm.clone(), whitespace: c.whitespace.clone(),
+        child_env: .Some(phig.git.process.child_env()),
+    }
 }
 
 /// The exit status and wording for a failed Git operation.
