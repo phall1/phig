@@ -188,6 +188,45 @@ test "a search past the loaded history keeps loading until it hits" {
     assert a.history.cursor.at == 140 && a.search.waiting == 0
 }
 
+test "a forward search wrap after loading older pages stays on the match and says back at the top" {
+    let a = started(120, 20)
+    let commits = test_commits(0, 100)
+    commits[20].subject = "unique needle"
+    answer(mut a, .History, .History { commits, more: true })
+    a.act(.Search)
+    for c in std.bytes.of_str("needle") { a.press(phig.keys.Key { code: c.to_u32() }) }
+    a.press(phig.keys.Key { code: terminal.KEY_ENTER })
+    assert a.history.cursor.at == 20
+    a.act(.NextMatch)
+    assert a.search.waiting == 1 && a.take_jobs().len() == 1
+    answer(mut a, .History, .History { commits: test_commits(100, 30), more: false })
+    assert a.search.waiting == 0 && !a.search.missed
+    assert a.history.cursor.at == 20
+    assert a.notice == "Back at the top"
+}
+
+test "a previous match pages through older history to the oldest match" {
+    let a = started(120, 20)
+    let commits = test_commits(0, 100)
+    commits[5].subject = "needle early"
+    commits[50].subject = "needle newer"
+    answer(mut a, .History, .History { commits, more: true })
+    a.act(.Search)
+    for c in std.bytes.of_str("needle") { a.press(phig.keys.Key { code: c.to_u32() }) }
+    a.press(phig.keys.Key { code: terminal.KEY_ENTER })
+    assert a.history.cursor.at == 5
+    a.act(.PreviousMatch)
+    assert a.search.waiting == -1
+    let jobs = a.take_jobs()
+    assert jobs.len() == 1 && jobs[0].query is .History { skip, .. } && skip == 100
+    let page = test_commits(100, 30)
+    page[20].subject = "needle oldest"
+    answer(mut a, .History, .History { commits: page, more: false })
+    assert a.search.waiting == 0 && !a.search.missed
+    assert a.history.cursor.at == 120
+    assert a.notice == "Back at the bottom"
+}
+
 test "opening a branch shows its history and escape restores the old one at once" {
     let a = started(120, 30)
     answer(mut a, .History, .History { commits: test_commits(0, 9), more: false })
