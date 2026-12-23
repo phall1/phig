@@ -764,15 +764,27 @@ priv fn paint_tree_row(mut g: terminal.Grid, s: phig.view.paint.Scene, d: phig.d
 }
 
 priv fn tree_widths(t: phig.filetree.FileTree, minus: str) -> (u64, u64) {
-    let add_w: u64 = 0
-    let rem_w: u64 = 0
-    for i in 0..t.nodes.len() {
-        let aw = phig.view.paint.width("+${t.nodes[i].added}")
-        if aw > add_w { add_w = aw }
-        let rw = phig.view.paint.width("${minus}${t.nodes[i].removed}")
-        if rw > rem_w { rem_w = rw }
+    if t.nodes.is_empty() { return (0, 0) }
+    let minus_w = phig.view.paint.width(minus)
+    let digits = t.rem_w.saturating_sub(1)
+    (t.add_w, digits + minus_w)
+}
+
+priv fn seed_ancestors(t: phig.filetree.FileTree, node_idx: u64) -> Vec<bool> {
+    let ancestors: Vec<bool> = []
+    let node = t.nodes[node_idx]
+    let depth = node.depth.to_u64()
+    if depth == 0 { return ancestors }
+    ancestors.reserve(depth)
+    while ancestors.len() < depth { ancestors.push(false) }
+    let cursor = node.parent
+    while cursor is .Some(pi) {
+        let parent = t.nodes[pi.to_u64()]
+        let d = parent.depth.to_u64()
+        if d < ancestors.len() { ancestors[d] = parent.more }
+        cursor = parent.parent
     }
-    (add_w, rem_w)
+    ancestors
 }
 
 priv fn paint_tree_window(mut g: terminal.Grid, t: phig.filetree.FileTree, d: phig.doc.Doc, s: phig.view.paint.Scene, r: phig.layout.Rect, focused: bool, cols: TreeCols, add_w: u64, rem_w: u64, minus: str) {
@@ -780,8 +792,9 @@ priv fn paint_tree_window(mut g: terminal.Grid, t: phig.filetree.FileTree, d: ph
     if t.top >= vis_n { return }
     let rows = std.num.min(r.h, vis_n - t.top)
     let end = t.top + rows
-    let ancestors: Vec<bool> = []
-    for pos in 0..end {
+    let first_idx = t.visible[t.top].to_u64()
+    let ancestors = seed_ancestors(t, first_idx)
+    for pos in t.top..end {
         let node_idx = t.visible[pos].to_u64()
         let node: view phig.filetree.Node = t.nodes[node_idx]
         let depth = node.depth.to_u64()
@@ -790,12 +803,10 @@ priv fn paint_tree_window(mut g: terminal.Grid, t: phig.filetree.FileTree, d: ph
             ancestors.reserve(depth - ancestors.len())
             while ancestors.len() < depth { ancestors.push(false) }
         }
-        if pos >= t.top {
-            let y = r.y + (pos - t.top)
-            let selected = pos == t.at
-            let bg = begin_row(mut g, s, r, y, selected, focused)
-            paint_tree_row(mut g, s, d, node, depth, ancestors.view_of(), y, bg, cols, add_w, rem_w, minus, selected)
-        }
+        let y = r.y + (pos - t.top)
+        let selected = pos == t.at
+        let bg = begin_row(mut g, s, r, y, selected, focused)
+        paint_tree_row(mut g, s, d, node, depth, ancestors.view_of(), y, bg, cols, add_w, rem_w, minus, selected)
         if ancestors.len() > depth { ancestors.truncate(depth) }
         ancestors.push(node.more)
     }

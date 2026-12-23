@@ -14,6 +14,8 @@ pub struct Node {
     pub end: u32
     /// Whether a sibling follows, for the guides.
     pub more: bool
+    /// The parent row's node index, when this node is nested.
+    pub parent: Option<u32> = .None
 }
 
 /// Depth-first preorder: directories first, then files, case-insensitively.
@@ -23,6 +25,9 @@ pub struct FileTree {
     pub visible: Vec<u32>
     pub at: u64 = 0
     pub top: u64 = 0
+    /// Widest `+N` and `-N` columns across the nodes, cached at build.
+    pub add_w: u64 = 0
+    pub rem_w: u64 = 0
 }
 
 priv struct Tmp {
@@ -39,6 +44,8 @@ priv struct Frame {
     pub id: u32
     pub depth: u32
     pub more: bool
+    pub parent: u32
+    pub has_parent: bool
 }
 
 @derive(Copy)
@@ -159,13 +166,23 @@ priv fn close_open_dirs(mut nodes: Vec<Node>, mut open_dirs: Vec<Open>, depth: u
     }
 }
 
-priv fn push_children(mut stack: Vec<Frame>, tmp: [Tmp], id: u64, depth: u32) {
+priv fn push_children(mut stack: Vec<Frame>, tmp: [Tmp], id: u64, depth: u32, parent: u32) {
     let count = tmp[id].children.len()
     for rev in 0..count {
         let pos = count - 1 - rev
         let child = tmp[id].children[pos]
-        stack.push(Frame { id: child, depth, more: pos + 1 < count })
+        stack.push(Frame { id: child, depth, more: pos + 1 < count, parent, has_parent: true })
     }
+}
+
+priv fn decimal_digits(n0: u64) -> u64 {
+    let n = n0
+    let d: u64 = 1
+    while n >= 10 {
+        n /= 10
+        d += 1
+    }
+    d
 }
 
 /// The final node of a single-child directory chain and its joined name (`src/app`).
@@ -187,7 +204,7 @@ priv fn flatten(tmp: Vec<Tmp>, roots: Vec<u32>) -> FileTree {
     let stack: Vec<Frame> = []
     for rev in 0..roots.len() {
         let pos = roots.len() - 1 - rev
-        stack.push(Frame { id: roots[pos], depth: 0, more: pos + 1 < roots.len() })
+        stack.push(Frame { id: roots[pos], depth: 0, more: pos + 1 < roots.len(), parent: 0, has_parent: false })
     }
     let open_dirs: Vec<Open> = []
     while stack.len() > 0 {
@@ -200,20 +217,29 @@ priv fn flatten(tmp: Vec<Tmp>, roots: Vec<u32>) -> FileTree {
         let out_idx = nodes.len().to_u32()
         close_open_dirs(mut nodes, mut open_dirs, frame.depth, out_idx)
         let file: Option<u32> = if is_dir { .None } else { tmp[tmp_id].file }
+        let parent: Option<u32> = if frame.has_parent { .Some(frame.parent) } else { .None }
         nodes.push(Node {
             name, depth: frame.depth, file, open: true
             added: tmp[tmp_id].added, removed: tmp[tmp_id].removed
-            end: out_idx + 1, more: frame.more
+            end: out_idx + 1, more: frame.more, parent
         })
         if is_dir {
             open_dirs.push(Open { idx: out_idx, depth: frame.depth })
-            push_children(mut stack, tmp.view_of(), id, frame.depth + 1)
+            push_children(mut stack, tmp.view_of(), id, frame.depth + 1, out_idx)
         }
     }
     close_open_dirs(mut nodes, mut open_dirs, 0, nodes.len().to_u32())
     let visible: Vec<u32> = []
     for i in 0..nodes.len() { visible.push(i.to_u32()) }
-    FileTree { nodes, visible, at: 0, top: 0 }
+    let add_digits: u64 = 0
+    let rem_digits: u64 = 0
+    for node in nodes {
+        add_digits = std.num.max(add_digits, decimal_digits(node.added))
+        rem_digits = std.num.max(rem_digits, decimal_digits(node.removed))
+    }
+    let add_w = if nodes.is_empty() { 0 } else { add_digits + 1 }
+    let rem_w = if nodes.is_empty() { 0 } else { rem_digits + 1 }
+    FileTree { nodes, visible, at: 0, top: 0, add_w, rem_w }
 }
 
 pub fn FileTree.build(diff: phig.domain.Diff) -> FileTree {
