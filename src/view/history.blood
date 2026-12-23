@@ -552,63 +552,75 @@ priv fn strip_tags(name: str) -> str {
     if name.starts_with("refs/tags/") { name[10..].clone() } else { name.clone() }
 }
 
-priv fn remote_matches_local(rname: str, lname: str) -> bool {
-    if lname.is_empty() || rname.len <= lname.len + 1 { return false }
-    if !rname.ends_with(lname) { return false }
-    rname.byte(rname.len - lname.len - 1) == '/'
-}
-
-priv fn collapse_suffix(local: str, decorations: [str], ascii: bool) -> str {
-    let out = ""
+priv fn joined_suffix(parts: [str], ascii: bool) -> str {
+    if parts.len() == 0 { return "" }
     let arrow = if ascii { " <-> " } else { " ⇄ " }
-    let count: u64 = 0
-    for item in decorations {
-        if parse_ref(item) is .Some(r) {
-            if r.kind is .Remote && remote_matches_local(r.name, local) {
-                if count == 0 { out.push(arrow) } else { out.push(", ") }
-                let cut = r.name.len - local.len() - 1
-                out.push(r.name[..cut].clone())
-                count += 1
-            }
-        }
+    let out = ""
+    for i in 0..parts.len() {
+        if i > 0 { out.push(", ") } else { out.push(arrow) }
+        out.push(parts[i].clone())
     }
     out
 }
 
-priv fn local_has_matching_remote(rname: str, decorations: [str]) -> bool {
-    for item in decorations {
-        if parse_ref(item) is .Some(p) {
-            if (p.kind is .Local || p.kind is .HeadBranch) && remote_matches_local(rname, p.name) {
-                return true
-            }
-        }
-    }
-    false
-}
-
 priv fn build_refs(decorations: [str], ascii: bool) -> Vec<RefLabel> {
-    let labels: Vec<RefLabel> = []
+    let parsed: Vec<ParsedRef> = []
+    let locals: Map<str, bool> = Map.new<str, bool>()
     for item in decorations {
         if parse_ref(item) is .Some(r) {
-            match r.kind {
-                .Head => labels.push(RefLabel { text: "HEAD", kind: .Head })
-                .HeadBranch => {
-                    let suffix = collapse_suffix(r.name, decorations, ascii)
-                    labels.push(RefLabel { text: "${r.name}*${suffix}", kind: .HeadBranch })
-                }
-                .Local => {
-                    let suffix = collapse_suffix(r.name, decorations, ascii)
-                    labels.push(RefLabel { text: "${r.name}${suffix}", kind: .Local })
-                }
-                .Remote => {
-                    if !local_has_matching_remote(r.name, decorations) {
-                        labels.push(RefLabel { text: r.name.clone(), kind: .Remote })
+            if r.kind is .Local || r.kind is .HeadBranch { locals.insert(r.name.clone(), true) }
+            parsed.push(r)
+        }
+    }
+    let suffixes: Map<str, Vec<str>> = Map.new<str, Vec<str>>()
+    let consumed: Map<str, bool> = Map.new<str, bool>()
+    for r in parsed {
+        if !(r.kind is .Remote) { continue }
+        let matched: bool = false
+        let i: u64 = 1
+        while i < r.name.len {
+            if r.name.byte(i) == '/' {
+                let suffix: str = r.name[i + 1..].clone()
+                if suffix.len > 0 && locals.contains_str(suffix.clone()) {
+                    let bucket: Vec<str> = match suffixes.get_cloned(suffix.clone()) {
+                        .Some(v) => v,
+                        .None => [],
                     }
+                    bucket.push(r.name[..i].clone())
+                    suffixes.insert(suffix.clone(), bucket)
+                    matched = true
                 }
-                .Tag => labels.push(RefLabel { text: "#${r.name}", kind: .Tag })
-                .Other => labels.push(RefLabel { text: r.name.clone(), kind: .Other })
-                .Inherited => labels.push(RefLabel { text: r.name.clone(), kind: .Inherited })
             }
+            i += 1
+        }
+        if matched { consumed.insert(r.name.clone(), true) }
+    }
+    let labels: Vec<RefLabel> = []
+    for r in parsed {
+        match r.kind {
+            .Head => labels.push(RefLabel { text: "HEAD", kind: .Head })
+            .HeadBranch => {
+                let suffix: str = match suffixes.get_cloned(r.name.clone()) {
+                    .Some(parts) => joined_suffix(parts.view_of(), ascii),
+                    .None => "",
+                }
+                labels.push(RefLabel { text: "${r.name}*${suffix}", kind: .HeadBranch })
+            }
+            .Local => {
+                let suffix: str = match suffixes.get_cloned(r.name.clone()) {
+                    .Some(parts) => joined_suffix(parts.view_of(), ascii),
+                    .None => "",
+                }
+                labels.push(RefLabel { text: "${r.name}${suffix}", kind: .Local })
+            }
+            .Remote => {
+                if !consumed.contains_str(r.name.clone()) {
+                    labels.push(RefLabel { text: r.name.clone(), kind: .Remote })
+                }
+            }
+            .Tag => labels.push(RefLabel { text: "#${r.name}", kind: .Tag })
+            .Other => labels.push(RefLabel { text: r.name.clone(), kind: .Other })
+            .Inherited => labels.push(RefLabel { text: r.name.clone(), kind: .Inherited })
         }
     }
     labels
@@ -624,18 +636,21 @@ priv fn digits(n: u64) -> u64 {
     d
 }
 
-priv fn refs_used_width(labels: [RefLabel], k: u64, total: u64) -> u64 {
+priv fn refs_hidden_width(k: u64, total: u64) -> u64 {
+    if k >= total { return 0 }
+    if k > 0 { 2 + digits(total - k) } else { 1 + digits(total) }
+}
+
+priv fn refs_fit_count(labels: [RefLabel], total: u64, budget: u64) -> u64 {
+    let best: u64 = 0
     let width: u64 = 0
-    for i in 0..k {
-        if i > 0 { width += 1 }
-        width += phig.view.paint.width(labels[i].text)
+    for k in 1..=total {
+        if k > 1 { width += 1 }
+        width += phig.view.paint.width(labels[k - 1].text)
+        if width > budget { break }
+        if width + refs_hidden_width(k, total) <= budget { best = k }
     }
-    if k < total {
-        let hidden = total - k
-        if k > 0 { width += 1 }
-        width += 1 + digits(hidden)
-    }
-    width
+    best
 }
 
 priv fn ref_style(t: phig.theme.Theme, kind: RefKind) -> terminal.Style {
@@ -655,8 +670,7 @@ priv fn draw_refs(mut g: terminal.Grid, t: phig.theme.Theme, x: u64, y: u64, roo
     if total == 0 || room == 0 { return 0 }
     let budget = room * 2 / 5
     if budget < 2 { return 0 }
-    let k = total
-    while k > 0 && refs_used_width(labels, k, total) > budget { k -= 1 }
+    let k = refs_fit_count(labels, total, budget)
     if k == 0 {
         let suffix = "+${total}"
         let w = phig.view.paint.width(suffix)
