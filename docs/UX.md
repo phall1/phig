@@ -1,255 +1,426 @@
-# Interaction specification
+# Interaction model
 
-## Visual model
+Phig is one terminal surface with a header, a body, and a footer. The body is
+usually a list, a document, or both side by side. Documents and overlays appear
+on demand.
 
-The width-budgeted header names the active view and repository first, reserves
-space for critical selection/error state, and then adds scope, path, loading,
-and marked-endpoint context as room permits. On the default walk, the branch
-already identifies `HEAD`; explicit revisions and ref families stay visible.
-The body is one dominant list or document. At 110 columns and wider,
-log, refs, status, blame, and stash previews occupy the right side behind one
-thin vertical divider; lists keep about half the width (blame, which is read as
-source, keeps more) and the preview gets one cell of padding. Normal widths use
-a stacked list/preview with one horizontal divider; narrow terminals hide
-previews and open details with `Enter`. Empty lists drop the preview and state
-why they are empty; loading and unavailable states are centered notices. The
-footer leads with the effective actions for the current view: inspect and search
-in history, files and hunks in a patch. It includes `: commands` when there is
-room and always reserves space for help and position (`12/256+` while history
-can stream in; `file 2/4 · line 38` on a multi-file patch).
+## Screen layout
 
-Phig must remain usable at 60×16, comfortable at 100×28, and information-dense
-without decorative borders at larger sizes. It uses the terminal's native
-background, marker-led selection, restrained semantic color, and thin functional
-dividers rather than boxed panes or cards. Overlays use a thin adaptive frame
-and a persistent action footer, leaving the surrounding view visible.
+- **Header.** The left side holds the five tabs: `1 History`, `2 Branches`,
+  `3 Changes`, `4 Files`, `5 Stashes`. `Changes` includes the changed-file count
+  when there are changes. The active tab is emphasized. The right side holds the
+  repository name, current branch or detached HEAD, ahead/behind counts,
+  explicit history label, path filter, and a loading spinner while work is in
+  flight. When space runs out, tabs shorten to their numbers and lower-priority
+  right-side fields are dropped.
+- **Body.** With no document open, the active list uses the whole body. At 120
+  columns and wider, an open document sits to the right of the list, separated
+  by a one-column divider. The list keeps `clamp(36% of columns, 44, 72)`
+  columns. Below 120 columns the list and document share the body one at a
+  time: the focused pane is the visible one. `F` gives the document the whole
+  body even on wide terminals.
+- **Footer.** The left side shows key hints for the current view, a short notice
+  after an action, or the active search prompt and query. The right side shows
+  position: `current/total` for a list (`+` when more history can load), or
+  `file n/total  percent%` while a document is focused. The hint line ends with
+  the help key (`? help` by default) when room permits and drops whole hint
+  pairs as the footer narrows.
 
-## Default keys
+Focus has two values: the list or the open document. The focused pane's cursor
+marker and selection are emphasized. `Tab` and `Shift-Tab` switch focus when a
+document is open; with nothing open they show a notice.
 
-| Keys | Action |
-| --- | --- |
-| `j`, `Down` | next item/line |
-| `k`, `Up` | previous item/line |
-| `J`, `K` | next/previous commit in history, its preview, or an open history diff |
-| `Space`, `Ctrl-d`, `PageDown` | page down |
-| `Ctrl-u`, `PageUp` | page up |
-| `g`, `Home` | first item/top |
-| `G`, `End` | last loaded item/bottom |
-| `Enter` | open selected item or toggle detail |
-| `Esc` | close overlay/back to previous view |
-| `q` | back, then quit at the root |
-| `/` | search active view |
-| `n`, `N` | next/previous search match |
-| `Tab`, `Shift-Tab` | next/previous file or logical section |
-| `]`, `[` | next/previous hunk |
-| `}`, `{` | next/previous changed file |
-| `P` | cycle merge parent in commit detail |
-| `f` | filter changed files and jump to one |
-| `T` | browse changed-file tree; arrows fold directories, `-`/`+` fold/unfold all, `Enter` opens |
-| `S` | toggle unified/side-by-side diff (unified below 100 patch columns) |
-| `w` | toggle changes only / show unchanged context |
-| `F` | expand/restore the active diff |
-| `r` | refs view |
-| `s` | status view |
-| `t` | tree view |
-| `b` | blame selected path |
-| `z` | stash view |
-| `v` | mark comparison endpoint |
-| `c` | begin/complete comparison |
-| `x` | swap comparison sides |
-| `M` | toggle exact/merge-base comparison |
-| `d` | toggle staged/unstaged patch for a mixed status entry |
-| `p` | toggle preview |
-| `y` | copy selected stable identifier |
-| `:` | command palette |
-| `?` | key sheet (any listed key closes it and runs) |
-| `Ctrl-l` | redraw |
+## Starting, opening, and going back
 
-Printable keys in search or command overlays edit their query. `:` opens a
-searchable palette that lists the semantic actions implemented in the current
-build, providing a universal discovery fallback even when a shortcut is unknown.
-When a request fails, an actionable wrapped error panel identifies the failed
-operation; `r` retries failed requests and `Esc` dismisses the panel. Key
-overrides are resolved to semantic actions and conflict diagnostics name both
-actions.
+Startup shows only the history list with the newest commit selected. Nothing
+else is fetched or opened until asked for.
 
-## Views
+- `Enter` opens the item under the cursor in the list, or activates the row
+  under the cursor in a document.
+- `Esc` goes back one step: clears the search query, closes a changed-file tree,
+  leaves full width, closes the top document, leaves a Files directory, or
+  returns along the history trail. At the root of the history list, `Esc` does
+  not quit.
+- `q` closes open documents and steps back along the history trail, then quits.
+  From a tab or a Files directory with no document or trail open, `q` quits
+  immediately; use `Esc` to leave those first.
+- `p` peeks: it opens the selected item as a document without moving the list
+  cursor when the terminal is wide, or closes the open documents. Pressing `p`
+  again closes them.
+- `F` gives the open document the full body. With nothing open, `F` opens the
+  selected item in full width.
+- `1` through `5` switch tabs. Switching tabs closes open documents and clears
+  the history trail. `m`, `r`, `s`, `t`, `z` are aliases for tabs 1 through 5.
 
-### Log
+A document opened from the list is linked to it when it is the only open
+document and the tab can supply its content: a commit in History or Stashes,
+working changes in History or Changes, or a file in Files. Moving in the linked
+list updates the document. `j` and `k` move in whichever pane has focus. `J`
+and `K` move the list selection while keeping the current document open; if the
+open document was not opened from the current list, they show a notice asking
+you to go back first.
 
-Rows are a grid: graph glyphs, short object ID, date, author, then named refs
-and subject. Graph, date, and author widths are planned across loaded history (not the
-visible viewport), so scrolling preserves the grid. Resize and newly loaded
-pages may replan widths to accommodate their contents; relative-date ticks
-also refresh widths so units are never clipped as ages grow. Every
-column starts on the same cell on every row; the author column narrows and then
-drops before the date as width shrinks, and dates are compact (`14d`, or
-`2026-09-12 15:43` in absolute modes). Named refs sit inline before the subject,
-where they cannot shift the grid, and take at most the room that leaves the
-subject readable. HEAD, local branches, remotes, and tags stay distinct by
-prefix (`HEAD→`, `tag:`, remote `/`) as well as color; local branch names use
-the matching lane color. Git reports full refnames, so a slashed local branch
-such as `feat/x` is never mistaken for a remote, and a remote's symbolic
-`HEAD` is omitted as redundant.
-When a branch tip has scrolled off screen, the first visible commit of that
-lane repeats its name more quietly, and the selected commit does the same when
-it has no decorations of its own. Graph and text degrade cleanly on narrow
-terminals. Preview shows selected commit metadata, including the same named
-refs, and the patch. Additional history loads before the cursor reaches the end.
+Documents opened from another document stack. For example, pressing `Enter` on
+a blame line opens that commit above the blame; `Esc` returns to the blame and
+its cursor position. Opening a branch from the Branches view replaces the
+history walk with that branch's history and keeps the previous walk on a trail;
+`Esc` or `q` returns to it.
 
-The graph draws one row per commit. Lanes carry real connecting edges: a merge
-opens a lane and marks its node distinctly, a lane closes into the commit that
-absorbs it, a run crossing a live lane draws a crossing, and a commit with no
-parents ends its lane with a root glyph. Lane colors cycle the configured theme
-so adjacent branches stay separable, and the whole repertoire has an ASCII
-fallback. Lane count is budgeted from terminal width; beyond that budget lanes
-fold into a `~`-marked final column rather than pushing the commit text off
-screen. The bundle is explicitly approximate on screen; all underlying parent
-identities remain intact. Branch colors cycle `theme.graph_lanes` and follow
-their ancestry through joins and reused columns, and the selected branch is
-bold across the visible graph.
-Selection is marker-led: the selected log row keeps graph and decoration colors
-and adds emphasis, rather than repainting the row as a single accent.
-Previously computed graph rows are reused during navigation.
+## History
 
-Brackets identify a commit's own refs; parentheses identify an inherited
-lane name. Moving the cursor immediately updates the heading from history.
-`J` and `K` keep the current layout and move the history selection even in
-detail and fullscreen. Returning to the log leaves that commit selected.
-With `ui.mouse = true`, the wheel scrolls the pane under the pointer and
-leaves keyboard focus in place.
+Each history row is a grid: a two-column marker gutter, the commit graph, inline
+ref labels, subject, then right-aligned age or date, author, and eight-digit
+object ID. Column widths are planned across all loaded commits, so rows stay
+aligned while scrolling within a page.
 
-A ref scope (`--all`, `--branches`, `--remotes`, `--tags`) widens the walk from
-one revision to whole ref families, which is what makes remote branches visible
-as graph lanes. The header names the active scope instead of pinning it to a
-single object, because a scope has no single target.
+- Below 40 columns, rows show the graph and subject. From 40 to 72 columns they
+  add the age. Wider rows add the author (up to 18 columns) and then the ID;
+  when space gets tight the ID drops before the author.
+- The graph draws one row per commit with connecting edges. Merges open a lane
+  and use a merge glyph, joins close lanes, crossings are drawn, and root
+  commits end their lane. Lanes use up to 24 cells or a quarter of the row
+  width; lanes beyond the budget fold into a `~` column. Colors cycle
+  `theme.graph_lanes`, and the selected branch's lane is emphasized.
+- History ref labels are compact and distinguishable without color: the
+  checked-out branch is `main*`, local branches are bare names, remotes keep
+  their remote prefix, and tags are `#v1.0`. A remote with the same name as the
+  local branch collapses into `main ⇄ origin` (`main <-> origin` in ASCII).
+  `refs/remotes/*/HEAD` is omitted. Labels use at most two fifths of the text
+  area and end in `+N` when more do not fit. When a branch tip has scrolled off
+  screen, the first visible commit of that lane, and the selected commit when
+  it has no labels of its own, show the lane name in parentheses.
+- When the working tree has changes, row 0 is `Uncommitted changes` with a
+  warning-colored hollow root node and the changed-file count on the right.
+  `Enter` opens the combined working-tree diff.
+- Relative dates are `now`, `5m`, `3h`, `2d`, `6w`, `4mo`, or `3y` and update at
+  the next minute. `local` and `iso` use `YYYY-MM-DD HH:MM` (local time and UTC
+  respectively); `unix` shows the commit timestamp in seconds.
+- While more history exists and the last loaded row is near the view, a quiet
+  `Loading more…` row appears and the next page is requested. An empty history
+  explains itself: loading, `No commits yet`, `No commits touch PATH`, or the
+  Git failure. Relative ages tick on the minute.
 
-### Commit/diff
+## Documents
 
-Metadata precedes file summary and patch: the object id and named refs, the
-subject in bold, one byline (`author · 14d ago · date · email`), and a stats
-line (`parent …` or merge parents with the selected one underlined, file count,
-`+N -M`). The body follows, reflowed when the pane is narrower than its
-hard-wrapped lines while lists and trailers keep their own lines; the log
-preview shows three body rows and the detail view up to two fifths of the
-height, ending with `… N more lines` when cut. Each file in the patch opens with
-a banner row (see [diff review](diff-review.md)). `f` opens a fuzzy-searchable
-changed-file index; `Enter` jumps directly to the selected file header. Hunk headers are
-anchors. Merge commits expose explicit parent cycling with `P`; version 1 does
-not claim a combined-diff display.
+Every document is a single list of rows with one cursor, one scroll position,
+and one search. Rows come from the document model described in
+[ARCHITECTURE.md](ARCHITECTURE.md). Wrapped continuation rows cannot hold the
+cursor; moving down or up skips them.
 
-`T` opens a temporary changed-file tree with directory grouping and change counts.
-It reads like a file browser: tree guides (`├`/`└`), directories first, a per-file
-change badge (`A`/`D`/`M`/`R`), a right-aligned `+N −M` column, and a footer with
-the selected full path. Movement previews the selected path at wide widths;
-`Enter` opens it as a dominant patch at every width. Left/Right collapse/expand
-directories; `-` folds and `+` unfolds the whole tree. `Esc` cancels and restores
-the original patch position. Unified patches have old/new line gutters and
-stronger intra-line change emphasis. See [diff review](diff-review.md).
+### Commit
 
-`F` expands the active patch from log, refs, status, blame, or stash to the full
-body, including on narrow terminals. Its sticky header identifies the commit
-or staged/unstaged patch and current file/hunk. `F`, `Enter`, or `Esc` restores
-the prior layout without reloading Git or changing the selected item or patch
-position. Search, file/hunk jumps, and paging operate on the expanded patch;
-resizing keeps it expanded. From commit detail, `F` hides the metadata for more
-patch space. Comparison retains its endpoint and merge-base header.
+A commit document shows, in order:
+
+1. Subject in bold. When opened from a stash, the stash selector appears muted
+   before the subject.
+2. Full object ID and named refs (`HEAD→main`, local branches, remotes,
+   `tag:v1.0`). `P` cycles the diff parent on merges and updates this row's
+   selected parent.
+3. Author row with name, email, age, and absolute date. A committer row appears
+   when the committer name differs from the author name or the dates are more
+   than a day apart. On merges, a parents row lists every parent and marks the
+   selected parent, followed by `P next`.
+4. Commit message body, trimmed of trailing blank lines. Paragraphs wrap at
+   words up to the document width and at most 96 columns. Trailer lines such as
+   `Signed-off-by:` are muted.
+5. A summary such as `2 files changed  +10 −2`. With more than one file, each
+   file gets a stat row with its change badge, path, counts, and a ten-cell
+   change bar scaled to the largest change in the document.
+6. The patch. Each file opens with a banner row containing a fold glyph, change
+   badge, the path (or `old → new` for a rename), and right-aligned `+N −M`
+   counts. `Enter` on a banner folds or unfolds that file. `a` folds the file at
+   the cursor; `-` folds every file and `+` or `=` unfolds every file.
+7. When the cursor is inside a file and its banner scrolls off the top, the
+   banner stays as a sticky first row.
+
+Empty commit diffs show `No changes`. Truncated patches and files say so on the
+bottom row: `diff truncated at configured limit` or
+`file truncated at configured limit`.
+
+### Patch rows
+
+- Unified patches have old and new line-number gutters, a sign column, and the
+  line text without Git's `+`/`-`/space sign. Hunk headers show `line N` and
+  the enclosing scope parsed from Git's `@@ ... @@` header. Context lines, added
+  lines, and removed lines use text styles and quiet row backgrounds.
+- `w` hides unchanged context. Each hidden run becomes one row such as
+  `… 12 unchanged lines`. Search does not look inside hidden runs until context
+  is shown again.
+- `S` toggles side-by-side patches. Side-by-side needs at least 100 columns in
+  the document text area; below that the patch stays unified and `S` shows a
+  notice. Removed lines are paired with the following added lines by position
+  on the left and right sides, with empty space where one side has no line.
+- Replaced lines emphasize changed word spans on both sides when the lines are
+  similar enough. Very long lines fall back to whole-line emphasis.
+- Mode changes, rename similarity, binary markers, and `\ No newline at end of
+  file` remain as muted note rows. Binary files, empty files, and empty diffs
+  explain themselves in words.
+- `W` toggles wrapping for patch, source, and blame lines. Wrapped lines become
+  continuation rows with a continuation arrow. With wrapping off, long lines
+  are clipped with an ellipsis.
+- `]` and `[` jump to the next and previous hunk. `}` and `{` (also `)` and `(`)
+  jump to the next and previous file. `f` opens a fuzzy picker of changed files
+  and jumps to the chosen file's banner.
 
 ### Compare
 
-The header always states either `LEFT → RIGHT` for exact endpoint comparison or
-`merge-base(BASE, HEAD) → HEAD` for branch comparison, with endpoint labels
-emphasized and resolved ids beside them. A second row shows ahead/behind counts,
-changed files, and `+N -M`, plus the requested inputs when they differ from the
-labels. The patch follows. Users can swap endpoints and choose refs
-without checkout.
+`v` marks the commit or branch under the cursor as a comparison base. Move to
+another commit or branch and press `c` to compare marked with current. With no
+mark, `c` opens a picker of branches, remotes, tags, and stashes: choosing one
+uses it as the base, or entering a query with no matches and pressing `Enter`
+uses that text as the base. The current commit is the head; from the top row of
+history the head is `HEAD`.
 
-### Refs
+A comparison document starts with `BASE → HEAD` followed by
+`since they split (merge-base)` or `exactly`. Below it are `base <short>` and
+`head <short>`, ahead and behind counts (plus the merge-base short ID in
+merge-base mode), the file summary, stat rows, and the patch. `x` swaps the two
+sides. `M` toggles merge-base and exact comparison and reloads the patch.
+Comparisons are read-only and never check anything out.
 
-Branches, remotes, and tags are searchable. Each row is a grid of kind, name
-(`*` marks the checked-out branch), target ID, age, and subject, with the
-upstream trailing as `→ origin/name` when there is room. Opening a ref
-changes the viewed history; it never checks anything out.
+### Working changes
 
-### Status
+The `Changes` tab is a grouped status list. Entries are ordered by group:
+Conflicts, Staged, Partly staged, Unstaged, then Untracked. A group name is
+printed once on its first row. Each row then shows a single change code (`M`,
+`A`, `D`, `R`, `C`, `T`, `U`, `?`) and the path with its directory muted.
+Renames show `old → new`. The working tree clean state reads
+`Nothing to commit` / `The working tree is clean`.
 
-Porcelain-v2 records use compact `XY` codes and are grouped into conflicted,
-staged, mixed staged+unstaged, unstaged, and untracked entries; each group is
-named once at its first row, the index letter reads as staged and the worktree
-letter as unstaged, and paths keep their directory quiet. The preview header
-names the side shown and the key for the other (`staged diff · d unstaged`). `d` switches
-between the two patches for mixed entries. Opening an entry displays the
-relevant read-only diff as the dominant surface, including on narrow terminals.
-No key mutates the index or worktree.
+`Enter` opens the selected change as a working-changes document. Its title
+names the side shown: `Unstaged changes`, `Staged changes`, or
+`Uncommitted changes`, plus the path when one entry is open. For a mixed entry,
+`d` cycles between unstaged, staged, and combined patches. `y` copies the path.
 
-### Tree
+### Branches and tags
 
-Lists the selected revision's tree by name with a trailing `/` on directories,
-a word only for unusual modes (`exec`, `link`, `sub`), and a right-aligned
-human size. Directories descend; blobs open line-numbered content (clipped, not
-wrapped, so one step is one line) or a safe binary summary. `Backspace`
-ascends and the header retains the current tree breadcrumb.
+The `Branches` tab lists refs from `git for-each-ref`: name, optional upstream
+`→ origin/name`, subject, age, and short target ID. The checked-out branch is
+prefixed `* `. Local, remote, tag, and stash rows use distinct label styles.
+Remote symbolic `HEAD` refs are omitted.
+
+`Enter` on a ref replaces the history view with that ref's history and keeps
+the previous history on the trail. `Esc` returns to it. `y` copies the ref
+name.
+
+### Files
+
+The `Files` tab lists a revision's tree, directories first and then files, each
+sorted case-insensitively by name. Directories end in `/`. Files show their
+size right-aligned (`912 B`, `4.2 KiB`); unusual modes are marked `exec` or
+`link`, and submodule entries `submodule`.
+
+`Enter` descends into a directory or opens a blob. `Back`/`Esc`/`Left`/`h`
+goes up one directory; at the root it returns to History. Opening a directory
+submodule explains that its files live in another repository.
+
+A file document is titled `path at rev` (or the working-tree file when opened
+from a working change) and shows line-numbered source. Long lines wrap when
+wrapping is on and clip otherwise. Syntax coloring follows the file extension.
+Binary files show `Binary file, <size>` and empty files show `Empty file`.
+`o` opens the whole file at the current line from a patch or blame row, `b`
+opens blame for the target file, and `H` walks the history of that file.
 
 ### Blame
 
-Shows commit, age, author, and line-numbered source with attribution printed
-once per run of lines from the same commit. Opening a blame group
-jumps to the commit while retaining path context.
+A blame document is titled `path at rev` and shows each line with source
+coloring and line numbers. To the left is an attribution column: short commit
+ID, age, and author. The attribution is printed once for a run of consecutive
+lines from the same commit. The column is 30 columns wide, narrowing to 18
+columns when the document has fewer than 80 columns.
 
-### Stash
+`Enter` on an attributed line opens that commit with the file position kept.
+An uncommitted line says `This line is not committed yet`. `o` opens the file
+itself; `H` opens the file's history; `b` on a blame document does nothing.
 
-Lists stash reflog entries and previews their patch. No apply/drop action exists.
+### Stashes
 
-## Overlays
+The `Stashes` tab lists `stash@{n}`, the stash message, and its age. `Enter`
+opens the stash as a commit document whose title shows the selector before the
+commit subject and whose body is the stashed patch. `y` copies the stash commit
+ID. Phig never applies or drops a stash.
 
-Search, refs selection, comparison selection, command palette, errors, and help
-are bounded overlays with one cell of inner padding. Help is a sectioned key
-sheet (Move, Find, Diff, Views, Compare) laid out in as many aligned columns as
-fit; a shared modifier is written once (`Ctrl+d/u`). It is also a launcher:
-`Esc` closes it and any other key closes it and does what it lists, so `:`
-opens the palette. They never permanently divide the screen. Errors retain
-context, include the failed operation, and offer retry/copy where applicable.
+### Changed-file tree
 
-## Command palette
+`T` in any document with a diff replaces the list pane with a changed-file tree
+while keeping the document open on wide terminals. On narrow terminals the tree
+takes the body and the document returns when a file opens or the tree closes.
 
-The palette exposes every semantic action by searchable name. This makes
-features discoverable without consuming permanent footer space and gives custom
-keymaps a universal fallback.
+Directories sort before files at each level, and a directory chain with one
+child is joined (`src/app`). Guides show nesting, directories have fold glyphs,
+files carry their `A`/`D`/`M`/`R` badge, and directory rows aggregate `+N −M`
+counts right-aligned. The current file is revealed and selected when the tree
+opens. Moving in the tree moves the document to that file on wide terminals.
 
-Both the palette and changed-file picker accept case-insensitive subsequences:
-`tglpr` finds **Toggle preview**, and `smrs` finds **src/main.rs**. Exact matches
-rank first, followed by contiguous matches (favoring word/path boundaries), then
-abbreviations with fewer gaps. Empty queries retain the original list order;
-equal-ranked results retain their relative order. Leading/trailing query spaces
-are ignored; internal spaces remain literal. Active-view `/` search remains
-literal, case-insensitive text search in every view, including blobs. While a
-query is active its hits are shown in reverse video in commit ids, authors,
-subjects, patch lines, and blob lines; the search bar states `no match` in
-words when nothing is found and keeps the last position.
+`Enter` toggles a directory or opens a file. `Left`/`h` folds an open directory
+or moves to its parent; `Right`/`l` unfolds a directory or steps into it. `-`
+folds every directory, and `+`/`=` unfolds every directory. `Esc` closes the
+tree and returns focus to the document with its position intact. `T` closes it
+as well.
 
-The pickers highlight matching characters, show a live result count, and keep
-their geometry steady while typing. `Tab`/`Shift-Tab`, `Ctrl-n`/`Ctrl-p`, and
-`Ctrl-j`/`Ctrl-k` move through results and `Ctrl-u` clears the query; plain
-letters always type. With an empty query the palette leads with actions for
-the current view. Typing searches the full catalog, including actions from other
-views. The palette also shows effective remapped shortcuts. Long queries scroll
-to keep the insertion point visible; empty results
-offer a recovery hint. Arrows move through the ranked results, `Enter` runs or
-jumps, and `Esc` closes without changing the original diff position. Monochrome
-uses the normal marker-led selection without colored match styling.
+## Search and pickers
+
+### Search
+
+`/` opens an incremental search for the focused list or document. Typing moves
+to the first match from where the search started. Matching is a case-insensitive
+substring search (ASCII folding) over the displayed text of rows: subjects,
+authors, IDs, refs, paths, patch text, file content, and blame text. Hidden
+context rows and separators are skipped.
+
+Hits are highlighted with the found style. The footer shows `/query` and
+`no match` when the current query has no hit. `Enter` keeps the query and its
+highlights and closes the search prompt. `Esc` cancels the search, clears the
+highlights, and restores the original position. `n` and `N` move to the next
+and previous match, wrapping around and announcing the wrap. If a history
+search reaches the end of loaded history and more pages exist, phig loads older
+commits, shows `Searching older commits…`, and continues from the new rows.
+
+While the prompt is open, printable keys edit it, `Backspace` deletes a
+character, `Ctrl+U` clears it, `Ctrl+W` deletes the last word, `Up`/`Down` step
+matches, and pasted text is inserted.
+
+### Command palette
+
+`:` or `Ctrl+P` opens the command palette. The prompt reads `Type a command`,
+with a live `shown of total` count. Commands from the current view's hints come
+first, followed by the rest of the catalog in help order. Each choice shows its
+label and effective key label on the right when bound.
+
+The query is a ranked fuzzy subsequence match against command labels. Matching
+characters are highlighted. Empty queries keep context-first order; exact,
+contiguous, and word-boundary matches rank ahead of gapped abbreviations.
+`Enter` runs the chosen action and closes the palette; `Esc` closes it without
+running anything. Long queries keep the insertion point visible; an empty
+result list shows `Nothing matches “query”` and a hint that `Ctrl+U` clears.
+
+### Changed-file picker
+
+`f` in a document with a diff opens a picker of changed files. Rows show the
+path and `+N −M` counts. `Enter` unfolds the file if needed, jumps to its
+banner, and moves focus to the document. If the document has no diff, `f`
+shows a notice.
+
+### Compare picker
+
+`c` without a mark opens a picker of refs. Rows show the ref name and kind
+(`branch`, `remote`, `tag`, `stash`, or `ref`). `Enter` compares the chosen ref
+as base against the current commit or `HEAD`. When a non-empty query matches
+nothing, `Enter` uses the typed text as the base.
+
+### Picker keys and geometry
+
+All pickers share one layout. On terminals at least 10 columns by 9 rows the
+picker is a centered framed overlay up to 90 columns wide, showing at least two
+and at most 12 choices. Smaller terminals get a full-screen picker.
+
+- Printable keys edit the query; `Backspace` deletes; `Ctrl+U` clears;
+  `Ctrl+W` deletes the last word; paste inserts.
+- `Down` and `Tab` move down; `Up` and `Shift-Tab` move up; `Ctrl+N`/`Ctrl+J`
+  and `Ctrl+P`/`Ctrl+K` do the same; `PageDown`/`PageUp` move ten rows.
+- The mouse wheel scrolls the list; clicking a row chooses it.
+- `Esc` closes without changing the view.
+
+The same picker also powers command selection; the data and ranking live in
+the application core, and the overlay only paints it.
+
+## Help sheet
+
+`?` opens a key sheet built from the same action catalog as the palette and
+footers, with sections: Move, Open, Views, Diff, Find, Compare, and Other. Each
+row shows the effective key or keys and the action label. The sheet uses up to
+three aligned columns in a centered framed overlay, or fills the screen on
+small terminals. Its last row reads `Any key runs it · Esc closes`.
+
+`Up`/`Down` and page keys scroll the sheet. `Esc`, `Back`, and `Quit` close it.
+Any other key bound to an action closes the sheet and runs that action. An
+unbound key leaves the sheet open.
+
+## Loading, empty, and error states
+
+The header shows a spinner while any job is in flight or any list or document
+is loading. Lists with no rows show a centered title and detail: loading
+messages while queued, specific empty messages (`No refs`, `Nothing to commit`
+/ `The working tree is clean`, `No files` / `This tree is empty`, `No stashes`,
+`No commits yet`, `No commits touch PATH`), or `Could not <operation>` with
+Git's diagnostic. Documents show `Loading` until their content arrives and
+`Could not <operation>` with the diagnostic when the request fails. The footer
+notice reports actions that are unavailable, such as opening a change when the
+cursor is not on one. `R` or `F5` reloads the current list and document from
+Git; `Ctrl-L` redraws the terminal.
 
 ## Selection mode
 
-Selection may target commit, ref, file, or hunk. The footer clearly states that
-`Enter` emits and exits while `Esc` cancels. Cancellation returns exit code 1
-and writes nothing to stdout.
+`phig select --kind ...` opens the same interface on `/dev/tty`. The header
+replaces the tabs with a prompt such as `Select a commit` or `Select a hunk`.
+Navigation, search, tabs, and pickers work as usual so you can reach the exact
+target. The footer leads with `Enter choose`, `Esc cancel`, and `/ search`.
 
-## Accessibility and terminal behavior
+`Enter` accepts only when the cursor is on a valid target for the requested
+kind; otherwise a notice explains what is missing. Accepting exits 0 and writes
+the result to stdout. `q` cancels immediately, exits 1, and leaves stdout
+empty. `Esc` follows the normal back behavior first, such as closing a document
+opened by `--kind file` or leaving the Branches tab, and cancels with exit 1 and
+empty stdout once the history list is back at its root.
 
-- Meaning is never conveyed by color alone.
-- `NO_COLOR` and monochrome themes preserve selection and diff semantics.
-- Unicode graph, selection, divider, and overlay glyphs have a centralized ASCII
-  set. `ui.glyphs` can force either set; `auto` selects ASCII for `TERM=dumb`.
-- Mouse is optional and disabled by default.
-- Resize is lossless; the logical selection survives reflow.
-- Every exit path restores cursor, raw mode, mouse/focus state, and screen.
+## Mouse
+
+Mouse reporting is captured by default when the alternate screen is active.
+`ui.mouse = false`, `ui.alternate_screen = false`, or `--no-alt-screen` turns it
+off.
+
+- Clicking a header tab switches tabs.
+- Clicking a list row focuses the list and moves the cursor; on a linked
+  document that updates the document. Clicking the already selected row opens
+  it. In the changed-file tree a single click selects and opens or toggles the
+  row.
+- Clicking a document row focuses the document and moves the cursor there.
+  Clicking a file banner folds or unfolds it; clicking a file stat row jumps to
+  the file's banner.
+- The wheel scrolls the pane under the pointer without moving keyboard focus.
+  Scrolling a list keeps the cursor inside the view and updates a linked
+  document when the scroll moves it. Scrolling a document moves the view and
+  drags the cursor only when the view would leave it behind.
+- In the picker, the wheel moves the selection and a click chooses the row. In
+  the help sheet, the wheel scrolls. Search ignores the mouse.
+
+## Monochrome and ASCII
+
+- Meaning is never carried by color alone. Change badges use letters, refs use
+  distinct text forms (`main*`, `#tag`, remote prefixes, `⇄`), selection uses a
+  cursor marker, and diff changes use signs and gutters.
+- `color = "never"` or `NO_COLOR` with the default `color = "auto"` resolves a
+  monochrome theme that uses bold, dim, underline, and reverse video. Syntax
+  coloring still uses the monochrome tones when enabled.
+- `glyphs = "ascii"` switches every symbol: cursor `>`, divider `|`, horizontal
+  rule `-`, ellipsis `~`, graph root `o`, merge `M`, commit `*`, folded `>`,
+  unfolded `v`, tree guides `|` and `` ` ``, arrows `>` and `<->`, minus `-`,
+  and change bars `#`. `glyphs = "auto"` uses ASCII when the terminal reports
+  ASCII capabilities, such as `TERM=dumb`, and Unicode otherwise; `unicode`
+  forces the Unicode set.
+- Overlays draw a plain ASCII box frame in ASCII mode and rounded Unicode
+  corners otherwise.
+
+## Small terminals and resizing
+
+Phig is usable at 60 by 16, comfortable around 100 by 28, and denser at larger
+sizes. Below 120 columns only one body pane is visible; `Tab` switches panes
+and the focused pane draws the cursor. Below 100 document columns side-by-side
+patches fall back to unified until the pane is wide enough or `F` gives the
+document the body. The history list drops optional columns as width shrinks,
+dividers stay single purpose, and overlays use the full screen on tiny
+terminals.
+
+Resizing reflows the document at the new width while keeping its logical cursor
+position, and preserves list selections, tab, focus, and scroll state. The
+visible document stays on screen while a linked replacement is fetched, so
+stepping does not flash empty; resizing only relayouts.
+
+## Terminal behavior
+
+Every exit path restores cursor visibility, raw mode, mouse and focus reporting,
+and the alternate screen. `Ctrl-C` interrupts with exit status 130; `SIGTERM`,
+`SIGHUP`, and other signals exit with the matching `128+N` status. `--no-alt-screen`
+renders on the normal screen and keeps scrollback; it also disables mouse
+capture. Terminal capability replies update color depth, glyph set, light or
+dark background, and cursor placement on the next frame.

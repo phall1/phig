@@ -4,6 +4,46 @@ All notable changes to phig are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and releases follow
 [Semantic Versioning](https://semver.org/).
 
+## [2.0.0](https://github.com/phall1/phig/compare/v1.10.0...v2.0.0) (2026-12-23)
+
+### Added
+
+- Rewritten in Blood as a single native executable. `phig snapshot`, `phig select`, `phig version --json`, and the `phig/1` JSON envelopes are unchanged from phig 1.
+- Tabs `1 History`, `2 Branches`, `3 Changes`, `4 Files`, and `5 Stashes`. Clicking a tab in the header switches views too.
+- Mouse clicks and wheel scrolling are on by default when the alternate screen is active: click header tabs, list and document rows, picker choices, and scroll the pane under the pointer. `--no-alt-screen` or `ui.mouse = false` turns mouse capture off.
+- History shows an `Uncommitted changes` row with the changed-file count above the newest commit when the working tree is dirty. `Enter` opens the combined working-tree diff.
+- New actions and default keys: `o` opens the whole file at the current line, `H` walks the file's history, `W` toggles line wrapping, `a` folds the file at the cursor, `R`/`F5` reloads from Git, `h`/`l` go back/open, `Ctrl+P` opens the command palette, `Ctrl+F`/`Ctrl+B` page down/up, and `1` through `5` select views.
+- Additional default aliases: `|` for side by side, `)` and `(` for next/previous file, and `=` for unfold all.
+- Diff review additions: per-file stat rows with change bars before multi-file patches, foldable file banners (`a`, `-`, `+`, `=`), a sticky file banner while scrolling inside a file, and `W` wrapping for patch, source, and blame lines.
+
+### Changed
+
+- Startup shows only the history list. No diff preview opens automatically; `Enter` opens the selected commit, `p` peeks, and `F` gives an open document full width. The document sits beside the list at 120 columns and wider, and replaces the list below that width instead of sharing the screen. Tabs close open documents and clear the history trail.
+- Commits, comparisons, working changes, files, and blame now share one row model: one list, one cursor, one scroll position, and one search per document.
+- Mouse capture is on by default. It is disabled when the alternate screen is off, including with `--no-alt-screen`, or with `ui.mouse = false`.
+- Default keys moved or changed behavior:
+  - `Esc` goes back and no longer quits at the top level of the history list. `q` closes open documents and the history trail, then quits.
+  - `Tab` and `Shift-Tab` always switch focus between the list and the open document. Stepping between changed files moved to `}` and `{` (aliases `)` and `(`).
+  - `Left` and `Right` now go back and open, and do the same to files, directories, and the changed-file tree. `h` and `l` are aliases. In the changed-file tree they fold and unfold directories.
+  - `Backspace` is a back key everywhere; in Files it goes up one directory.
+  - `b` blames the file under the cursor from a patch, Files, or Changes instead of entering a blame view with no target.
+  - `F` now means full width for the open document. `S` still toggles side-by-side patches, and `w` hides unchanged context.
+  - `p` toggles a peeked document; with documents already open it closes them.
+- Working changes and comparisons are opened as documents on demand rather than permanent panels. Help, palette, pickers, and footer hints show effective key labels after configuration overrides.
+
+### Removed
+
+- The crates.io installation path (`cargo install phig-cli`) and the Cargo release pipeline. Releases are distributed through GitHub Releases, Homebrew, and `install.sh`, and built from source with the pinned Blood compiler.
+- Automatic diff previews on startup and while moving in lists. Use `p` to peek or `Enter` to open.
+- The separate error panel and `retry` action. Failed lists and documents show the error in their pane, and `R`/`F5` reloads.
+
+### Upgrade notes
+
+- A phig 1 configuration file with `version = 1` still loads. `ui.preview` is accepted and ignored. `ui.clipboard` accepts booleans as well as `"osc52"` and `"off"`. `[keys] ascend` is ignored. Other removed action names from phig 1 (`diff-tree-collapse`, `diff-tree-expand`, and `retry`) must be removed from `[keys]` or validation exits 2.
+- Set `ui.mouse = false` if you relied on mouse capture being off, or `ui.alternate_screen = false` to stay on the normal screen and keep scrollback.
+- Scripts using `snapshot`, `select`, `version --json`, commands, options, or exit codes need no changes. `phig/1` output and fixtures are unchanged from phig 1.
+- Update custom keybindings that relied on `Tab`/`Shift-Tab` stepping files or `Esc` quitting at the root. `docs/reference.md` lists every action and its current default keys.
+
 ## [1.10.0](https://github.com/phall1/phig/compare/v1.9.0...v1.10.0) (2026-12-20)
 
 ### Added
