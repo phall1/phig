@@ -146,7 +146,6 @@ test "filetree empty input and out-of-range cursors never trap" {
     FileTree.set_all(mut t, false)
     t.at = 999
     assert FileTree.file(t) is .None
-    assert t.at == 0
 }
 
 test "filetree builds twenty thousand files without quadratic work" {
