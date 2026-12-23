@@ -17,6 +17,9 @@ test "term translates keys, mouse, focus, resize, background reports and release
     assert translate_event(key_event('c', terminal.MOD_CTRL, terminal.KEY_PRESS), raw) is EventAction.Interrupt
     assert translate_event(key_event(3u32, terminal.MOD_CTRL, terminal.KEY_PRESS), raw) is EventAction.Interrupt
     assert translate_event(key_event('c', terminal.MOD_CTRL, terminal.KEY_RELEASE), raw) is EventAction.None
+    assert translate_event(key_event('z', terminal.MOD_CTRL, terminal.KEY_PRESS), raw) is EventAction.Suspend
+    assert translate_event(key_event('Z', terminal.MOD_CTRL | terminal.MOD_SHIFT, terminal.KEY_PRESS), raw) is EventAction.Suspend
+    assert translate_event(key_event('z', terminal.MOD_CTRL, terminal.KEY_RELEASE), raw) is EventAction.None
     assert translate_event(key_event('q', 0u8, terminal.KEY_RELEASE), raw) is EventAction.None
 
     match translate_event(mouse_event(terminal.MOUSE_SCROLL_UP, 0u8, 5u32, 7u32), raw) {

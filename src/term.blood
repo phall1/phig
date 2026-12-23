@@ -35,6 +35,7 @@ priv const MAX_WAIT_NS: u64 = 0x7fff_ffff_ffff_ffff
 priv enum EventAction {
     None,
     Interrupt,
+    Suspend,
     Press(phig.keys.Key),
     Paste(str),
     Mouse(phig.app.MouseKind, u64, u64),
@@ -160,6 +161,9 @@ priv fn translate_event(ev: terminal.Event, raw: std.bytes.Bytes) -> EventAction
             if code == 3 || ((mods & terminal.MOD_CTRL) != 0 && code == 'c') {
                 return EventAction.Interrupt
             }
+            if (mods & terminal.MOD_CTRL) != 0 && (code == 'z' || code == 'Z') {
+                return EventAction.Suspend
+            }
             match phig.keys.from_event(ev) {
                 .Some(key) => EventAction.Press(key),
                 .None => EventAction.None,
@@ -254,11 +258,17 @@ priv fn handle_event(
     mut a: phig.app.App,
     screen: terminal.Screen,
     mut tstate: ThemeState,
-) -> EventOutcome {
+) -> EventOutcome needs { std.os.Libc } {
     let act: EventAction = translate_event(ev, screen.rx)
     match act {
         .None => EventOutcome.Ignored,
         .Interrupt => EventOutcome.Interrupt,
+        .Suspend => {
+            let _ = provide { std.os.Libc, std.sys.ProcSys } {
+                std.sys.ProcSys.kill(std.os.current_pid().to_i32(), std.os.SIGTSTP)
+            }
+            EventOutcome.Changed
+        },
         .Press(key) => {
             a.press(key)
             EventOutcome.Changed
@@ -293,7 +303,7 @@ priv fn decode_events(
     mut tstate: ThemeState,
     first: [u8],
     now: u64,
-) -> DecodeStep {
+) -> DecodeStep needs { std.os.Libc } {
     let count: u64 = 0u64
     let changed: bool = false
     let first_ev: terminal.Event = screen.read_event_at(first, now)
