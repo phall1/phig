@@ -104,8 +104,9 @@ priv fn parse_zone(field: [u8]) -> str {
 }
 
 priv fn parse_parents(field: [u8], op: str) -> Vec<phig.domain.Oid> fails { Bad } {
-    let parents: Vec<phig.domain.Oid> = []
     let n = field.len()
+    if n == 0 { return [] }
+    let parents: Vec<phig.domain.Oid> = Vec.with_capacity(1 + std.bytes.count_byte(field, ' '))
     let i: u64 = 0
     while i < n {
         while i < n && is_ascii_space(field[i]) { i += 1 }
@@ -194,8 +195,11 @@ priv fn parse_commit_fields(bytes: [u8], starts: [u64; 13], ends: [u64; 13], wit
 }
 
 pub fn history(bytes: [u8]) -> Vec<phig.domain.Commit> fails { Bad } {
-    let commits: Vec<phig.domain.Commit> = []
     let n = bytes.len()
+    if n == 0 { return [] }
+    let estimate = std.bytes.count_byte(bytes, 0) / 13 + 1
+    let capacity = std.num.min(MAX_STRUCTURED_RECORDS + 1, estimate)
+    let commits: Vec<phig.domain.Commit> = Vec.with_capacity(capacity)
     let cursor: u64 = 0
     while cursor < n {
         if commits.len() >= MAX_STRUCTURED_RECORDS { fail bad("history", "record count exceeds safety limit") }
