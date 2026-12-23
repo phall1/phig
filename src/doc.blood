@@ -384,7 +384,7 @@ priv fn relayout(mut d: Doc, width: u64, look: Look, move anchor: Option<Anchor>
     if d.rows.is_empty() {
         d.cursor = 0
         d.top = 0
-        if apply_pending { clear_goto(mut d) }
+        if apply_pending && !d.loading { clear_goto(mut d) }
         return
     }
     let target = match anchor {
@@ -397,7 +397,7 @@ priv fn relayout(mut d: Doc, width: u64, look: Look, move anchor: Option<Anchor>
     } else if d.top > d.cursor {
         d.top = d.cursor
     }
-    if apply_pending { apply_goto(mut d) }
+    if apply_pending && !d.loading { apply_goto(mut d) }
     finish_position(mut d)
 }
 
