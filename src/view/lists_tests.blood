@@ -1,0 +1,738 @@
+namespace phig.view.lists
+
+priv fn lt_style(idx: u8, attr: terminal.Attr) -> terminal.Style {
+    terminal.Style { fg: terminal.ansi(idx), bg: .Default, attr }
+}
+
+priv fn lt_mstyle(attr: terminal.Attr) -> terminal.Style {
+    terminal.Style { fg: .Default, bg: .Default, attr }
+}
+
+priv fn lt_theme(ascii: bool, mono: bool) -> phig.theme.Theme {
+    let glyphs = if ascii {
+        phig.theme.Glyphs {
+            cursor: 62, vline: 124, hline: 45, ellipsis: 126, folded: 62, unfolded: 118
+            commit: 42, merge: 77, root: 111, more_lanes: 126, edges: [32u32; 16]
+            bar: 35, tree_branch: 124, tree_last: 96, bullet: 42, arrow: 62, minus: 45
+        }
+    } else {
+        phig.theme.Glyphs {
+            cursor: 0x203a, vline: 0x2502, hline: 0x2500, ellipsis: 0x2026, folded: 0x25b8, unfolded: 0x25be
+            commit: 0x25cf, merge: 0x25c6, root: 0x25cc, more_lanes: 0x7e, edges: [32u32; 16]
+            bar: 0x2588, tree_branch: 0x251c, tree_last: 0x2514, bullet: 0x2022, arrow: 0x2192, minus: 0x2212
+        }
+    }
+    if mono {
+        let plain = lt_mstyle(terminal.ATTR_NONE)
+        let bold = lt_mstyle(terminal.ATTR_BOLD)
+        let dim = lt_mstyle(terminal.ATTR_DIM)
+        let under = lt_mstyle(terminal.ATTR_UNDERLINE)
+        phig.theme.Theme {
+            dark: true, mono: true, ascii, glyphs
+            text: plain, strong: bold, muted: dim, faint: dim, accent: bold, added: bold, removed: bold
+            warning: bold, error: bold, found: under, hunk: dim, id: dim
+            ref_head: bold, ref_local: plain, ref_remote: plain, ref_tag: plain
+            cursor_bg: .Default, idle_bg: .Default, banner_bg: .Default, added_bg: .Default, removed_bg: .Default
+            added_word_bg: .Default, removed_word_bg: .Default, overlay_bg: .Default, lanes: [.Default]
+        }
+    } else {
+        let d = lt_style(7, terminal.ATTR_NONE)
+        phig.theme.Theme {
+            dark: true, mono: false, ascii, glyphs
+            text: d
+            strong: lt_style(15, terminal.ATTR_BOLD)
+            muted: lt_style(8, terminal.ATTR_NONE)
+            faint: lt_style(8, terminal.ATTR_DIM)
+            accent: lt_style(4, terminal.ATTR_NONE)
+            added: lt_style(2, terminal.ATTR_NONE)
+            removed: lt_style(1, terminal.ATTR_NONE)
+            warning: lt_style(3, terminal.ATTR_NONE)
+            error: lt_style(9, terminal.ATTR_NONE)
+            found: lt_style(6, terminal.ATTR_REVERSE)
+            hunk: lt_style(5, terminal.ATTR_NONE)
+            id: lt_style(5, terminal.ATTR_NONE)
+            ref_head: lt_style(4, terminal.ATTR_BOLD)
+            ref_local: lt_style(2, terminal.ATTR_NONE)
+            ref_remote: lt_style(6, terminal.ATTR_NONE)
+            ref_tag: lt_style(3, terminal.ATTR_NONE)
+            cursor_bg: terminal.rgb(10, 20, 30)
+            idle_bg: terminal.rgb(40, 50, 60)
+            banner_bg: .Default, added_bg: terminal.rgb(1, 2, 3), removed_bg: terminal.rgb(4, 5, 6)
+            added_word_bg: .Default, removed_word_bg: .Default, overlay_bg: .Default
+            lanes: [terminal.ansi(4)]
+        }
+    }
+}
+
+priv fn lt_scene(ascii: bool, mono: bool) -> phig.view.paint.Scene {
+    phig.view.paint.Scene {
+        theme: lt_theme(ascii, mono)
+        dates: .Relative
+        now: 1_700_000_000
+        utc_offset: 0
+        syntax: false
+    }
+}
+
+priv fn lt_path(s: str) -> phig.domain.Path {
+    phig.domain.Path.of(std.bytes.of_str(s))
+}
+
+priv fn lt_app() -> phig.app.App {
+    phig.app.App {
+        repo: phig.domain.Repository {
+            root: lt_path("/r"), git_dir: lt_path("/r/.git"), bare: false, format: .Sha1
+            git_version: "2.40", head: .None, branch: .None
+        }
+        options: phig.app.Options {}
+        bindings: phig.keys.Bindings { by_key: std.Map.new() }
+        commands: []
+        history: phig.app.History { range: phig.domain.Range { rev: .None }, graph: phig.graph.Graph {} }
+    }
+}
+
+priv fn lt_oid(hex8: str) -> phig.domain.Oid {
+    let full = "${hex8}00000000000000000000000000000000"
+    phig.domain.Oid.parse(std.bytes.of_str(full)) ?? phig.domain.Oid { len: 0, raw: [0u8; 32] }
+}
+
+priv fn lt_ref(short: str, kind: phig.domain.RefKind, id: str, is_head: bool, up: Option<str>, subject: str, time: Option<i64>) -> phig.domain.Ref {
+    let upstream: Option<phig.domain.Path> = match up {
+        .Some(u) => .Some(lt_path(u))
+        .None => .None
+    }
+    let full = match kind {
+        .Remote => "refs/remotes/${short}"
+        .Tag => "refs/tags/${short}"
+        _ => "refs/heads/${short}"
+    }
+    phig.domain.Ref {
+        full: lt_path(full), short: lt_path(short), kind, target: lt_oid(id)
+        peeled: .None, upstream, subject: subject.clone(), time, is_head
+    }
+}
+
+priv fn lt_diff_file(change: phig.domain.Change, path: str, added: u32, removed: u32) -> phig.domain.DiffFile {
+    let old: Option<phig.domain.Path> = if change is .Deleted { .Some(lt_path(path)) } else { .None }
+    let newp: Option<phig.domain.Path> = if change is .Deleted { .None } else { .Some(lt_path(path)) }
+    phig.domain.DiffFile {
+        header: 0, end: 0, old_path: old, new_path: newp, change, binary: false
+        added, removed, first_hunk: 0, end_hunk: 0
+    }
+}
+
+priv fn lt_renamed_file(newp: str, oldp: str, added: u32, removed: u32) -> phig.domain.DiffFile {
+    phig.domain.DiffFile {
+        header: 0, end: 0, old_path: .Some(lt_path(oldp)), new_path: .Some(lt_path(newp))
+        change: .Renamed, binary: false, added, removed, first_hunk: 0, end_hunk: 0
+    }
+}
+
+priv fn lt_stage() -> phig.domain.Stage {
+    phig.domain.Stage { mode: "100644", oid: .None }
+}
+
+priv fn lt_entry(index: u8, worktree: u8, path: str) -> phig.domain.StatusEntry {
+    phig.domain.StatusEntry {
+        index, worktree, path: lt_path(path), original: .None, submodule: "N..."
+        head_mode: .None, index_mode: .None, worktree_mode: .None
+        head_oid: .None, index_oid: .None, conflict: .None
+    }
+}
+
+priv fn lt_renamed_entry(index: u8, path: str, old: str) -> phig.domain.StatusEntry {
+    let e = lt_entry(index, '.', path)
+    e.original = .Some(lt_path(old))
+    e
+}
+
+priv fn lt_conflict_entry(path: str) -> phig.domain.StatusEntry {
+    let e = lt_entry('U', 'U', path)
+    e.conflict = .Some(phig.domain.Conflict { base: lt_stage(), ours: lt_stage(), theirs: lt_stage(), worktree_mode: "100644" })
+    e
+}
+
+priv fn lt_tree_entry(kind: phig.domain.EntryKind, mode: str, size: Option<u64>, path: str) -> phig.domain.TreeEntry {
+    phig.domain.TreeEntry { mode: mode.clone(), kind, id: lt_oid("a1b2c3d4"), size, path: lt_path(path) }
+}
+
+priv fn lt_stash(selector: str, id: str, subject: str, time: Option<i64>) -> phig.domain.Stash {
+    phig.domain.Stash { selector: selector.clone(), id: lt_oid(id), parents: [], time, subject: subject.clone() }
+}
+
+priv fn lt_doc(move diff: phig.domain.Diff) -> phig.doc.Doc {
+    phig.doc.Doc { subject: .Working { path: .None, side: .All }, loading: false, diff }
+}
+
+priv fn lt_width(s: str) -> u64 { phig.view.paint.width(s) }
+
+priv fn lt_pad(s: str, w: u64) -> str {
+    let out = s.clone()
+    while lt_width(out) < w { out.push(" ") }
+    out
+}
+
+priv fn lt_lpad(s: str, w: u64) -> str {
+    let out = ""
+    let fill = if lt_width(s) < w { w - lt_width(s) } else { 0 }
+    for _ in 0..fill { out.push(" ") }
+    out.push(s)
+    out
+}
+
+priv fn lt_row(g: terminal.Grid, x: u64, y: u64, w: u64) -> str {
+    let out = ""
+    for c in x..(x + w) { out.push(terminal.cell_text(g, c, y)) }
+    out
+}
+
+priv fn lt_rtrim(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == ' ' { end -= 1 }
+    let v: view str = s[..end]
+    "${v}"
+}
+
+priv fn lt_fill(mut g: terminal.Grid, cols: u64, rows: u64, c: u32) {
+    let ch = std.text.Char.check(c) ?? std.text.Char(46)
+    for y in 0..rows {
+        for x in 0..cols { terminal.put_char(mut g, x, y, ch, terminal.default_style()) }
+    }
+}
+
+// ---- refs ----------------------------------------------------------------------------------
+
+priv fn lt_refs_fixture() -> Vec<phig.domain.Ref> {
+    let now: i64 = 1_700_000_000
+    [
+        lt_ref("main", .Local, "a1b2c3d4", true, .Some("origin/main"), "Fix the thing", .Some(now - 3 * 86400)),
+        lt_ref("feature/long-name", .Local, "b2c3d4e5", false, .None, "Add a feature", .Some(now - 7200)),
+        lt_ref("origin/main", .Remote, "c3d4e5f6", false, .None, "Fix the thing", .Some(now - 86400)),
+        lt_ref("v1.0.0", .Tag, "d4e5f6a7", false, .None, "Release one", .None),
+    ]
+}
+
+priv fn lt_refs_row(w: u64, has_id: bool, subj_w: u64, head: str, name: str, up: str, subject: str, age: str, id: str) -> str {
+    let row = if head == "" { "  " } else { "${head} " }
+    let out = "${row}${lt_pad(name, 17)} ${lt_pad(up, 13)} ${lt_pad(subject, subj_w)} "
+    let sized = if has_id {
+        "${out}${lt_lpad(age, 2)} ${lt_pad(id, 8)}"
+    } else {
+        "${out}${lt_lpad(age, 2)}"
+    }
+    if lt_width(sized) < w { lt_pad(sized, w) } else { sized }
+}
+
+test "refs exact rows at 50 80 and 120 columns" {
+    let app = lt_app()
+    app.refs.refs = lt_refs_fixture()
+    app.refs.feed.loaded = true
+    app.refs.cursor.at = 0
+    let s = lt_scene(false, false)
+    let arrow = "→"
+
+    let g50 = terminal.new_grid(50, 6)
+    refs(mut g50, app, s, phig.layout.Rect { x: 0, y: 0, w: 50, h: 6 }, true)
+    assert lt_row(g50, 0, 0, 50) == lt_refs_row(50, false, 13, "›", "* main", "${arrow} origin/main", "Fix the thing", "3d", "")
+    assert lt_row(g50, 0, 1, 50) == lt_refs_row(50, false, 13, "", "feature/long-name", "", "Add a feature", "2h", "")
+    assert lt_row(g50, 0, 2, 50) == lt_refs_row(50, false, 13, "", "origin/main", "", "Fix the thing", "1d", "")
+    assert lt_row(g50, 0, 3, 50) == lt_refs_row(50, false, 13, "", "v1.0.0", "", "Release one", "", "")
+
+    let g80 = terminal.new_grid(80, 6)
+    refs(mut g80, app, s, phig.layout.Rect { x: 0, y: 0, w: 80, h: 6 }, true)
+    assert lt_row(g80, 0, 0, 80) == lt_refs_row(80, true, 34, "›", "* main", "${arrow} origin/main", "Fix the thing", "3d", "a1b2c3d4")
+    assert lt_row(g80, 0, 1, 80) == lt_refs_row(80, true, 34, "", "feature/long-name", "", "Add a feature", "2h", "b2c3d4e5")
+    assert lt_row(g80, 0, 3, 80) == lt_refs_row(80, true, 34, "", "v1.0.0", "", "Release one", "", "d4e5f6a7")
+
+    let g120 = terminal.new_grid(120, 6)
+    refs(mut g120, app, s, phig.layout.Rect { x: 0, y: 0, w: 120, h: 6 }, true)
+    assert lt_row(g120, 0, 0, 120) == lt_refs_row(120, true, 74, "›", "* main", "${arrow} origin/main", "Fix the thing", "3d", "a1b2c3d4")
+    assert lt_row(g120, 0, 1, 120) == lt_refs_row(120, true, 74, "", "feature/long-name", "", "Add a feature", "2h", "b2c3d4e5")
+}
+
+test "refs search hit uses found style and cursor row background spans the row" {
+    let app = lt_app()
+    app.refs.refs = lt_refs_fixture()
+    app.refs.feed.loaded = true
+    app.refs.cursor.at = 1
+    app.search.query = "FEATURE"
+    let s = lt_scene(false, false)
+    let g = terminal.new_grid(80, 4)
+    refs(mut g, app, s, phig.layout.Rect { x: 0, y: 0, w: 80, h: 4 }, true)
+    let bg = s.theme.cursor_bg
+    assert terminal.cell_text(g, 0, 1) == "›"
+    assert terminal.cell_style(g, 0, 1) == phig.view.paint.on(s.theme.strong, bg)
+    assert terminal.cell_style(g, 79, 1).bg == bg
+    assert terminal.cell_style(g, 79, 0).bg == .Default
+    // "feature" inside feature/long-name is highlighted on the selected row.
+    let hit_style = phig.view.paint.on(s.theme.found, bg)
+    assert terminal.cell_style(g, 2, 1) == hit_style
+    // non-selected row 0: upstream uses muted
+    assert terminal.cell_style(g, 20, 0) == phig.view.paint.on(s.theme.muted, .Default)
+}
+
+test "refs focused false uses idle_bg and cursor top offsets rows" {
+    let app = lt_app()
+    app.refs.refs = lt_refs_fixture()
+    app.refs.feed.loaded = true
+    app.refs.cursor.at = 2
+    app.refs.cursor.top = 2
+    let s = lt_scene(false, false)
+    let g = terminal.new_grid(60, 3)
+    refs(mut g, app, s, phig.layout.Rect { x: 3, y: 1, w: 50, h: 2 }, false)
+    assert terminal.cell_style(g, 3, 1).bg == s.theme.idle_bg
+    assert terminal.cell_style(g, 52, 1).bg == s.theme.idle_bg
+    assert lt_row(g, 3, 1, 50) == lt_refs_row(50, false, 13, "›", "origin/main", "", "Fix the thing", "1d", "")
+    assert lt_row(g, 3, 2, 50) == lt_refs_row(50, false, 13, "", "v1.0.0", "", "Release one", "", "")
+    assert terminal.cell_text(g, 2, 0) == " "
+}
+
+test "refs long and wide names truncate inside the rect and ascii glyphs differ" {
+    let app = lt_app()
+    app.refs.refs = [
+        lt_ref("分支/very-long-branch-name-that-does-not-fit", .Local, "a1b2c3d4", true, .None, "Wide", .Some(1_700_000_000)),
+    ]
+    app.refs.feed.loaded = true
+    let s = lt_scene(true, false)
+    let g = terminal.new_grid(60, 4)
+    lt_fill(mut g, 60, 4, 46)
+    refs(mut g, app, s, phig.layout.Rect { x: 5, y: 1, w: 30, h: 2 }, true)
+    assert terminal.cell_text(g, 4, 1) == "."
+    assert terminal.cell_text(g, 35, 1) == "."
+    assert terminal.cell_text(g, 5, 0) == "."
+    assert terminal.cell_text(g, 5, 2) == "."
+    assert terminal.verify_invariants(g)
+    let row = lt_row(g, 5, 1, 30)
+    assert row.starts_with("> * 分支/very~")
+    assert row.contains("~")
+}
+
+test "refs blank states and past-end tops never trap" {
+    let app = lt_app()
+    app.refs.feed.loading = true
+    let s = lt_scene(false, false)
+    let g = terminal.new_grid(40, 4)
+    refs(mut g, app, s, phig.layout.Rect { x: 0, y: 0, w: 40, h: 4 }, true)
+    let (title, detail) = blank_state(app.refs.feed, "Reading branches…", "No refs", "")
+    assert title == "Reading branches…" && detail == ""
+    app.refs.feed.loading = false
+    app.refs.feed.loaded = true
+    assert blank_state(app.refs.feed, "Reading branches…", "No refs", "") == ("No refs", "")
+    app.refs.feed.loaded = false
+    app.refs.feed.failure = .Some(phig.git.Failure { kind: .Git, what: "read refs", detail: "bad" })
+    let failed = blank_state(app.refs.feed, "Reading branches…", "No refs", "")
+    assert failed.0 == "Could not read refs" && failed.1 == "bad"
+    app.refs.feed.failure = .None
+    app.refs.refs = lt_refs_fixture()
+    app.refs.feed.loaded = true
+    app.refs.cursor.top = 99
+    let g2 = terminal.new_grid(40, 4)
+    refs(mut g2, app, s, phig.layout.Rect { x: 0, y: 0, w: 40, h: 4 }, true)
+    assert lt_rtrim(lt_row(g2, 0, 0, 40)) == ""
+}
+
+test "refs non-selected rows use kind styles age and id alignment" {
+    let app = lt_app()
+    app.refs.refs = lt_refs_fixture()
+    app.refs.feed.loaded = true
+    app.refs.cursor.at = 1
+    let s = lt_scene(false, false)
+    let g = terminal.new_grid(80, 4)
+    refs(mut g, app, s, phig.layout.Rect { x: 0, y: 0, w: 80, h: 4 }, true)
+    assert terminal.cell_style(g, 2, 0) == phig.view.paint.on(s.theme.ref_head, .Default)
+    assert terminal.cell_style(g, 20, 0) == phig.view.paint.on(s.theme.muted, .Default)
+    assert terminal.cell_style(g, 2, 1) == phig.view.paint.on(s.theme.strong, s.theme.cursor_bg)
+    assert terminal.cell_style(g, 2, 2) == phig.view.paint.on(s.theme.ref_remote, .Default)
+    assert terminal.cell_style(g, 2, 3) == phig.view.paint.on(s.theme.ref_tag, .Default)
+    assert terminal.cell_style(g, 72, 0) == phig.view.paint.on(s.theme.id, .Default)
+    assert terminal.cell_style(g, 69, 0) == phig.view.paint.on(s.theme.muted, .Default)
+}
+
+// ---- files ---------------------------------------------------------------------------------
+
+priv fn lt_check_files(app: phig.app.App, s: phig.view.paint.Scene, w: u64) -> bool {
+    let g = terminal.new_grid(w, 8)
+    files(mut g, app, s, phig.layout.Rect { x: 0, y: 0, w, h: 8 }, true)
+    let line = w - 8
+    let row0 = "${lt_pad("› src/", line)}        "
+    let row1 = "${lt_pad("  libs/dep submodule", line)}        "
+    let row2 = "${lt_pad("  run.sh exec", line)} ${lt_lpad("1.5 KiB", 7)}"
+    let row3 = "${lt_pad("  latest link", line)} ${lt_lpad("12 B", 7)}"
+    let row4 = "${lt_pad("  README.md", line)} ${lt_lpad("1.0 MiB", 7)}"
+    let row5 = "${lt_pad("  a.txt", line)} ${lt_lpad("1023 B", 7)}"
+    lt_row(g, 0, 0, w) == row0 && lt_row(g, 0, 1, w) == row1
+        && lt_row(g, 0, 2, w) == row2 && lt_row(g, 0, 3, w) == row3
+        && lt_row(g, 0, 4, w) == row4 && lt_row(g, 0, 5, w) == row5
+}
+
+test "files exact rows at 50 80 and 120 columns" {
+    let app = lt_app()
+    app.files.entries = [
+        lt_tree_entry(.Tree, "040000", .None, "src"),
+        lt_tree_entry(.Commit, "160000", .None, "libs/dep"),
+        lt_tree_entry(.Blob, "100755", .Some(1536), "run.sh"),
+        lt_tree_entry(.Blob, "120000", .Some(12), "latest"),
+        lt_tree_entry(.Blob, "100644", .Some(1048576), "README.md"),
+        lt_tree_entry(.Blob, "100644", .Some(1023), "a.txt"),
+    ]
+    app.files.feed.loaded = true
+    let s = lt_scene(false, false)
+    assert lt_check_files(app, s, 50)
+    assert lt_check_files(app, s, 80)
+    assert lt_check_files(app, s, 120)
+}
+
+test "files styles and cursor row background and search hit" {
+    let app = lt_app()
+    app.files.entries = [
+        lt_tree_entry(.Tree, "040000", .None, "src"),
+        lt_tree_entry(.Blob, "100755", .Some(1536), "run.sh"),
+    ]
+    app.files.feed.loaded = true
+    app.files.cursor.at = 1
+    app.search.query = "run"
+    let s = lt_scene(false, false)
+    let g = terminal.new_grid(60, 4)
+    files(mut g, app, s, phig.layout.Rect { x: 0, y: 0, w: 50, h: 4 }, true)
+    let bg = s.theme.cursor_bg
+    assert terminal.cell_style(g, 0, 1) == phig.view.paint.on(s.theme.strong, bg)
+    assert terminal.cell_style(g, 49, 1).bg == bg
+    assert terminal.cell_style(g, 49, 0).bg == .Default
+    // dir slash at col 5 is accent, with default row background
+    assert terminal.cell_style(g, 5, 0) == phig.view.paint.on(s.theme.accent, .Default)
+    // run hit in name has found style over cursor background
+    assert terminal.cell_style(g, 2, 1) == phig.view.paint.on(s.theme.found, bg)
+    // exec word muted on selected row
+    assert terminal.cell_style(g, 9, 1) == phig.view.paint.on(s.theme.muted, bg)
+}
+
+test "files empty rect, non-origin rect, wide name and past-end top" {
+    let app = lt_app()
+    app.files.entries = [lt_tree_entry(.Blob, "100644", .Some(1023), "界界界界界界界界.md")]
+    app.files.feed.loaded = true
+    let s = lt_scene(false, false)
+    let g = terminal.new_grid(40, 6)
+    lt_fill(mut g, 40, 6, 46)
+    files(mut g, app, s, phig.layout.Rect { x: 4, y: 2, w: 0, h: 2 }, true)
+    files(mut g, app, s, phig.layout.Rect { x: 4, y: 2, w: 20, h: 0 }, true)
+    assert terminal.cell_text(g, 4, 2) == "." && terminal.cell_text(g, 10, 3) == "."
+    files(mut g, app, s, phig.layout.Rect { x: 4, y: 2, w: 20, h: 2 }, true)
+    assert terminal.cell_text(g, 3, 2) == "." && terminal.cell_text(g, 24, 2) == "."
+    assert lt_row(g, 4, 2, 20) == "› 界界界界界… 1023 B"
+    assert terminal.verify_invariants(g)
+    app.files.cursor.top = 50
+    let g2 = terminal.new_grid(20, 3)
+    files(mut g2, app, s, phig.layout.Rect { x: 0, y: 0, w: 20, h: 3 }, true)
+    assert lt_rtrim(lt_row(g2, 0, 0, 20)) == ""
+    assert terminal.verify_invariants(g2)
+}
+
+// ---- stashes -------------------------------------------------------------------------------
+
+priv fn lt_check_stashes(app: phig.app.App, s: phig.view.paint.Scene, w: u64) -> bool {
+    let g = terminal.new_grid(w, 4)
+    stashes(mut g, app, s, phig.layout.Rect { x: 0, y: 0, w, h: 4 }, true)
+    let subj_w = w - 15
+    let r0 = "  ${lt_pad("stash@{0}", 9)} ${lt_pad("work in progress", subj_w)} ${lt_lpad("1h", 2)}"
+    let r1 = "› ${lt_pad("stash@{1}", 9)} ${lt_pad("old stuff", subj_w)} ${lt_lpad("", 2)}"
+    lt_row(g, 0, 0, w) == r0 && lt_row(g, 0, 1, w) == r1
+}
+
+test "stashes exact rows at 50 80 and 120 columns and styles" {
+    let app = lt_app()
+    let now: i64 = 1_700_000_000
+    app.stashes.stashes = [
+        lt_stash("stash@{0}", "a1b2c3d4", "work in progress", .Some(now - 3600)),
+        lt_stash("stash@{1}", "b2c3d4e5", "old stuff", .None),
+    ]
+    app.stashes.feed.loaded = true
+    app.stashes.cursor.at = 1
+    let s = lt_scene(false, false)
+    assert lt_check_stashes(app, s, 50)
+    assert lt_check_stashes(app, s, 80)
+    assert lt_check_stashes(app, s, 120)
+    let g = terminal.new_grid(60, 4)
+    stashes(mut g, app, s, phig.layout.Rect { x: 0, y: 0, w: 50, h: 4 }, true)
+    let bg = s.theme.cursor_bg
+    assert terminal.cell_style(g, 49, 1).bg == bg
+    assert terminal.cell_style(g, 2, 1) == phig.view.paint.on(s.theme.muted, bg)
+    assert terminal.cell_style(g, 12, 1) == phig.view.paint.on(s.theme.strong, bg)
+    assert terminal.cell_style(g, 49, 0).bg == .Default
+    app.stashes.stashes = []
+    app.stashes.feed.loaded = true
+    assert blank_state(app.stashes.feed, "Reading stashes…", "No stashes", "") == ("No stashes", "")
+}
+
+test "stashes ascii mono long subject search and cursor top past end" {
+    let app = lt_app()
+    let now: i64 = 1_700_000_000
+    app.stashes.stashes = [
+        lt_stash("stash@{0}", "a1b2c3d4", "a very long subject that must be truncated", .Some(now - 60)),
+    ]
+    app.stashes.feed.loaded = true
+    app.search.query = "LONG SUBJECT"
+    let s = lt_scene(true, true)
+    let g = terminal.new_grid(50, 3)
+    stashes(mut g, app, s, phig.layout.Rect { x: 0, y: 0, w: 50, h: 3 }, true)
+    let row = lt_row(g, 0, 0, 50)
+    assert row.contains("~")
+    assert terminal.cell_style(g, 0, 0).attr == terminal.ATTR_BOLD
+    assert terminal.cell_style(g, 0, 0).fg == .Default
+    // hit starts at "long" within subject (col 12 + 7)
+    let hit_col = 19
+    assert terminal.cell_style(g, hit_col, 0).attr == s.theme.found.attr
+    app.stashes.cursor.top = 9
+    let g2 = terminal.new_grid(30, 3)
+    stashes(mut g2, app, s, phig.layout.Rect { x: 0, y: 0, w: 30, h: 3 }, true)
+    assert lt_rtrim(lt_row(g2, 0, 0, 30)) == ""
+}
+
+// ---- changes -------------------------------------------------------------------------------
+
+priv fn lt_status(move entries: Vec<phig.domain.StatusEntry>) -> phig.domain.Status {
+    phig.domain.Status { branch: .None, oid: .None, upstream: .None, ahead: 0, behind: 0, entries }
+}
+
+priv fn lt_changes_fixture() -> Vec<phig.domain.StatusEntry> {
+    let sub = lt_entry('.', 'M', "sub/mod")
+    sub.submodule = "S.M."
+    move [
+        lt_conflict_entry("conflict.txt"),
+        lt_entry('A', '.', "docs/new file.md"),
+        lt_entry('M', '.', "src/main.rs"),
+        lt_renamed_entry('R', "src/new.rs", "src/old.rs"),
+        lt_entry('A', 'M', "src/app.rs"),
+        lt_entry('.', 'M', "README.md"),
+        sub,
+        lt_entry('?', '?', "notes.txt"),
+    ]
+}
+
+priv fn lt_changes_row(w: u64, marker: str, group: str, letter: str, path: str) -> str {
+    let m = if marker == "" { "  " } else { "${marker} " }
+    lt_pad("${m}${lt_pad(group, 13)} ${letter} ${path}", w)
+}
+
+test "changes exact rows at 50 80 and 120 columns" {
+    let app = lt_app()
+    app.changes.status = .Some(lt_status(lt_changes_fixture()))
+    app.changes.feed.loaded = true
+    let s = lt_scene(false, false)
+    for w in [50u64, 80, 120] {
+        let g = terminal.new_grid(w, 10)
+        changes(mut g, app, s, phig.layout.Rect { x: 0, y: 0, w, h: 10 }, true)
+        assert lt_row(g, 0, 0, w) == lt_changes_row(w, "›", "Conflicts", "U", "conflict.txt")
+        assert lt_row(g, 0, 1, w) == lt_changes_row(w, "", "Staged", "A", "docs/new file.md")
+        assert lt_row(g, 0, 2, w) == lt_changes_row(w, "", "", "M", "src/main.rs")
+        assert lt_row(g, 0, 3, w) == lt_changes_row(w, "", "", "R", "src/old.rs → src/new.rs")
+        assert lt_row(g, 0, 4, w) == lt_changes_row(w, "", "Partly staged", "M", "src/app.rs")
+        assert lt_row(g, 0, 5, w) == lt_changes_row(w, "", "Unstaged", "M", "README.md")
+        assert lt_row(g, 0, 6, w) == lt_changes_row(w, "", "", "M", "sub/mod S.M.")
+        assert lt_row(g, 0, 7, w) == lt_changes_row(w, "", "Untracked", "?", "notes.txt")
+    }
+}
+
+test "changes styles search hit cursor row and idle background" {
+    let app = lt_app()
+    app.changes.status = .Some(lt_status(lt_changes_fixture()))
+    app.changes.feed.loaded = true
+    app.changes.cursor.at = 2
+    app.search.query = "MAIN"
+    let s = lt_scene(false, false)
+    let g = terminal.new_grid(80, 10)
+    changes(mut g, app, s, phig.layout.Rect { x: 0, y: 0, w: 80, h: 10 }, true)
+    let bg = s.theme.cursor_bg
+    // selected row 2: marker, group width, letter, path
+    assert terminal.cell_text(g, 0, 2) == "›"
+    assert terminal.cell_style(g, 0, 2) == phig.view.paint.on(s.theme.strong, bg)
+    assert terminal.cell_style(g, 79, 2).bg == bg
+    assert terminal.cell_style(g, 79, 1).bg == .Default
+    // path starts at col 18: "src/" muted, "main.rs" strong; hit "main" (starts col 22) found over bg
+    assert terminal.cell_style(g, 18, 2) == phig.view.paint.on(s.theme.muted, bg)
+    assert terminal.cell_style(g, 23, 2) == phig.view.paint.on(s.theme.found, bg)
+    // non-selected rows: semantic letter colors
+    assert terminal.cell_style(g, 16, 0) == phig.view.paint.on(s.theme.error, .Default)
+    assert terminal.cell_style(g, 16, 1) == phig.view.paint.on(s.theme.added, .Default)
+    assert terminal.cell_style(g, 16, 3) == phig.view.paint.on(s.theme.accent, .Default)
+    assert terminal.cell_style(g, 16, 7) == phig.view.paint.on(s.theme.warning, .Default)
+    // group label accent on row 1
+    assert terminal.cell_style(g, 2, 1) == phig.view.paint.on(s.theme.accent, .Default)
+    // unfocused cursor row uses idle_bg
+    let g2 = terminal.new_grid(80, 10)
+    changes(mut g2, app, s, phig.layout.Rect { x: 0, y: 0, w: 80, h: 10 }, false)
+    assert terminal.cell_style(g2, 0, 2).bg == s.theme.idle_bg
+    assert terminal.cell_style(g2, 79, 2).bg == s.theme.idle_bg
+}
+
+test "changes ascii mono truncation clean state and non-origin rect" {
+    let app = lt_app()
+    let long = lt_entry('M', '.', "a/very/very/long/wide-name-界界界界界界界界.rs")
+    // styled letter M and group Staged
+    app.changes.status = .Some(lt_status(move [lt_entry('M', '.', "src/main.rs"), long]))
+    app.changes.feed.loaded = true
+    app.changes.cursor.at = 1
+    let s = lt_scene(true, true)
+    let g = terminal.new_grid(60, 5)
+    lt_fill(mut g, 60, 5, 46)
+    changes(mut g, app, s, phig.layout.Rect { x: 3, y: 1, w: 50, h: 2 }, true)
+    assert terminal.cell_text(g, 2, 1) == "."
+    assert terminal.cell_text(g, 53, 1) == "."
+    assert terminal.cell_text(g, 3, 0) == "."
+    assert terminal.cell_text(g, 3, 3) == "."
+    assert terminal.verify_invariants(g)
+    let row = lt_row(g, 3, 1, 50)
+    assert row.contains("src/main.rs")
+    assert lt_row(g, 3, 2, 50).contains("~")
+    assert terminal.cell_style(g, 3, 2).attr == terminal.ATTR_BOLD
+    assert terminal.cell_style(g, 3, 2).fg == .Default
+    assert terminal.cell_style(g, 52, 2).bg == .Default
+    // clean tree state helper
+    let clean = lt_status(move [])
+    let app2 = lt_app()
+    app2.changes.status = .Some(clean)
+    app2.changes.feed.loaded = true
+    assert blank_state(app2.changes.feed, "Reading changes…", "Nothing to commit", "The working tree is clean") == ("Nothing to commit", "The working tree is clean")
+    // past-end top
+    app.changes.cursor.top = 100
+    let g2 = terminal.new_grid(30, 3)
+    changes(mut g2, app, s, phig.layout.Rect { x: 0, y: 0, w: 30, h: 3 }, true)
+    assert lt_rtrim(lt_row(g2, 0, 0, 30)) == ""
+}
+
+test "stashes non-origin rect and empty rects leave outside cells alone" {
+    let app = lt_app()
+    app.stashes.stashes = [lt_stash("stash@{0}", "a1b2c3d4", "subject", .Some(1_700_000_000 - 30))]
+    app.stashes.feed.loaded = true
+    let s = lt_scene(false, false)
+    let g = terminal.new_grid(50, 5)
+    lt_fill(mut g, 50, 5, 46)
+    stashes(mut g, app, s, phig.layout.Rect { x: 4, y: 1, w: 0, h: 1 }, true)
+    stashes(mut g, app, s, phig.layout.Rect { x: 4, y: 1, w: 30, h: 0 }, true)
+    assert terminal.cell_text(g, 4, 1) == "." && terminal.cell_text(g, 10, 1) == "."
+    stashes(mut g, app, s, phig.layout.Rect { x: 4, y: 1, w: 30, h: 1 }, true)
+    assert terminal.cell_text(g, 3, 1) == "." && terminal.cell_text(g, 34, 1) == "."
+    assert terminal.cell_text(g, 4, 0) == "." && terminal.cell_text(g, 4, 2) == "."
+    let row = lt_row(g, 4, 1, 30)
+    assert row.starts_with("› stash@{0} subject")
+    assert row.ends_with("now")
+    assert terminal.verify_invariants(g)
+}
+
+// ---- changed-file tree ---------------------------------------------------------------------
+
+priv fn lt_tree_diff() -> phig.domain.Diff {
+    phig.domain.Diff {
+        text: [], lines: [], hunks: [], truncated: false
+        files: move [
+            lt_diff_file(.Modified, "src/app/main.rs", 3, 1),
+            lt_diff_file(.Added, "src/app/view.rs", 2, 0),
+            lt_diff_file(.Deleted, "src/lib.rs", 1, 4),
+            lt_diff_file(.Modified, "README.md", 5, 0),
+            lt_renamed_file("deep/a/b/c/file.txt", "deep/a/b/c/old.txt", 7, 2),
+        ]
+    }
+}
+
+priv fn lt_tree_row(w: u64, left: str, letter: str, add: str, rem: str) -> str {
+    let l = if letter == "" { " " } else { letter }
+    "${lt_pad(left, w - 7)}${l} ${lt_lpad(add, 2)} ${lt_lpad(rem, 2)}"
+}
+
+priv fn lt_tree_rows(scene: phig.view.paint.Scene, w: u64) -> bool {
+    let diff = lt_tree_diff()
+    let t = phig.filetree.FileTree.build(diff)
+    let d = lt_doc(move diff)
+    let g = terminal.new_grid(w, 10)
+    tree(mut g, t, d, scene, phig.layout.Rect { x: 0, y: 0, w, h: 10 }, true)
+    let r0 = lt_tree_row(w, "› ├ ▾ deep/a/b/c", "", "+7", "−2")
+    let r1 = lt_tree_row(w, "  │ └   file.txt", "R", "+7", "−2")
+    let r2 = lt_tree_row(w, "  ├ ▾ src", "", "+6", "−5")
+    let r3 = lt_tree_row(w, "  │ ├ ▾ app", "", "+5", "−1")
+    let r4 = lt_tree_row(w, "  │ │ ├   main.rs", "M", "+3", "−1")
+    let r5 = lt_tree_row(w, "  │ │ └   view.rs", "A", "+2", "−0")
+    let r6 = lt_tree_row(w, "  │ └   lib.rs", "D", "+1", "−4")
+    let r7 = lt_tree_row(w, "  └   README.md", "M", "+5", "−0")
+    lt_row(g, 0, 0, w) == r0 && lt_row(g, 0, 1, w) == r1
+        && lt_row(g, 0, 2, w) == r2 && lt_row(g, 0, 3, w) == r3
+        && lt_row(g, 0, 4, w) == r4 && lt_row(g, 0, 5, w) == r5
+        && lt_row(g, 0, 6, w) == r6 && lt_row(g, 0, 7, w) == r7
+        && lt_rtrim(lt_row(g, 0, 8, w)) == ""
+}
+
+test "tree exact rows at 50 80 and 120 columns" {
+    let s = lt_scene(false, false)
+    assert lt_tree_rows(s, 50)
+    assert lt_tree_rows(s, 80)
+    assert lt_tree_rows(s, 120)
+}
+
+test "tree styles cursor row top offset and idle background" {
+    let diff = lt_tree_diff()
+    let t = phig.filetree.FileTree.build(diff)
+    let d = lt_doc(move diff)
+    let s = lt_scene(false, false)
+    t.at = 4
+    t.top = 2
+    let g = terminal.new_grid(70, 5)
+    tree(mut g, t, d, s, phig.layout.Rect { x: 0, y: 0, w: 60, h: 5 }, true)
+    // top=2: first painted row is src (node 2, y=0), selected node 4 main.rs is at y=2.
+    assert lt_row(g, 0, 0, 60) == lt_tree_row(60, "  ├ ▾ src", "", "+6", "−5")
+    assert lt_row(g, 0, 2, 60) == lt_tree_row(60, "› │ │ ├   main.rs", "M", "+3", "−1")
+    let bg = s.theme.cursor_bg
+    assert terminal.cell_style(g, 0, 2) == phig.view.paint.on(s.theme.strong, bg)
+    assert terminal.cell_style(g, 59, 2).bg == bg
+    assert terminal.cell_style(g, 59, 0).bg == .Default
+    // guide glyph at col 2 faint, name at col 10 strong on cursor row
+    assert terminal.cell_style(g, 2, 2) == phig.view.paint.on(s.theme.faint, bg)
+    assert terminal.cell_style(g, 10, 2) == phig.view.paint.on(s.theme.strong, bg)
+    // change letter at col w-7 = 53 is warning; counts colored
+    assert terminal.cell_style(g, 53, 2) == phig.view.paint.on(s.theme.warning, bg)
+    assert terminal.cell_style(g, 55, 2) == phig.view.paint.on(s.theme.added, bg)
+    assert terminal.cell_style(g, 58, 2) == phig.view.paint.on(s.theme.removed, bg)
+    // unfocused uses idle_bg
+    let g2 = terminal.new_grid(70, 5)
+    tree(mut g2, t, d, s, phig.layout.Rect { x: 0, y: 0, w: 60, h: 5 }, false)
+    assert terminal.cell_style(g2, 59, 2).bg == s.theme.idle_bg
+}
+
+test "tree ascii glyphs wide name empty rect and past-end top" {
+    let diff = lt_tree_diff()
+    let t = phig.filetree.FileTree.build(diff)
+    let d = lt_doc(move diff)
+    let s = lt_scene(true, true)
+    let g = terminal.new_grid(70, 6)
+    lt_fill(mut g, 70, 6, 46)
+    tree(mut g, t, d, s, phig.layout.Rect { x: 4, y: 2, w: 0, h: 2 }, true)
+    tree(mut g, t, d, s, phig.layout.Rect { x: 4, y: 2, w: 30, h: 0 }, true)
+    assert terminal.cell_text(g, 4, 2) == "."
+    tree(mut g, t, d, s, phig.layout.Rect { x: 4, y: 2, w: 50, h: 3 }, true)
+    assert terminal.cell_text(g, 3, 2) == "." && terminal.cell_text(g, 54, 2) == "."
+    assert terminal.verify_invariants(g)
+    let row0 = lt_row(g, 4, 2, 50)
+    assert row0.starts_with("> | v deep/a/b/c")
+    let row1 = lt_row(g, 4, 3, 50)
+    assert row1.starts_with("  | `   file.txt")
+    assert row1.contains("R") && row1.contains("+7") && row1.contains("-2")
+    // deep wide name truncates inside the rect
+    let long_diff = phig.domain.Diff {
+        text: [], lines: [], hunks: [], truncated: false
+        files: move [
+            lt_diff_file(.Added, "src/界界界界界界界界界界界界界界界界界界界界.rs", 1, 0),
+        ]
+    }
+    let lt = phig.filetree.FileTree.build(long_diff)
+    let ld = lt_doc(move long_diff)
+    let g2 = terminal.new_grid(50, 4)
+    tree(mut g2, lt, ld, s, phig.layout.Rect { x: 0, y: 0, w: 40, h: 4 }, true)
+    assert lt_row(g2, 0, 1, 40).contains("~")
+    assert terminal.verify_invariants(g2)
+    // past end top and blank state
+    let t3 = phig.filetree.FileTree.build(lt_tree_diff())
+    t3.top = 99
+    let d3 = lt_doc(lt_tree_diff())
+    let g3 = terminal.new_grid(40, 4)
+    tree(mut g3, t3, d3, s, phig.layout.Rect { x: 0, y: 0, w: 40, h: 4 }, true)
+    assert lt_rtrim(lt_row(g3, 0, 0, 40)) == ""
+    let empty_doc = lt_doc(phig.domain.Diff.empty())
+    assert tree_blank_state(empty_doc) == ("No changed files", "This diff has no files")
+}
