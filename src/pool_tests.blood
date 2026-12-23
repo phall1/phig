@@ -1,0 +1,238 @@
+namespace phig.pool
+
+priv fn ok_loaded() -> phig.git.Loaded {
+    .Stashes { stashes: [] }
+}
+
+priv fn failed_cancel() -> Result<phig.git.Loaded, phig.git.Failure> {
+    Result.Err(phig.git.Failure { kind: .Cancelled, what: "load", detail: "cancelled" })
+}
+
+priv fn make_job(slot: phig.app.Slot, ticket: u64) -> phig.app.Job {
+    phig.app.Job { slot, ticket, query: phig.git.Query.Stashes }
+}
+
+priv fn expect_event(events: std.sync.Channel<u64>, timeout_ns: u64) -> u64 {
+    match events.recv_timeout(timeout_ns) {
+        .Ok(value) => value,
+        .Err(_) => 0u64,
+    }
+}
+
+priv fn drain_u64(events: std.sync.Channel<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    loop {
+        match events.try_recv() {
+            .Ok(value) => out.push(value),
+            .Err(_) => break,
+        }
+    }
+    out
+}
+
+priv fn stop_requested(stop: () -> bool) -> bool { stop() }
+
+priv fn u64_list_has(xs: [u64], want: u64) -> bool {
+    for x in xs { if x == want { return true } }
+    false
+}
+
+priv fn nap() -> bool needs { std.tasks.Tasks } {
+    match try std.tasks.sleep(std.time.millis(1)) {
+        .Ok(()) => true,
+        .Err(_) => false,
+    }
+}
+
+test "pool cancels stale running ticket, drops its answer, delivers newest and wakes the UI" {
+    if std.os.target_os() > 2u8 { return }
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc } {
+        let wch: terminal.WakeChannel = terminal.WakeChannel.open()
+        assert wch.is_open()
+        let waker: terminal.Waker = wch.waker()
+        let events: std.sync.Channel<u64> = std.sync.Channel.unbounded<u64>()
+        let p: Pool = Pool.new()
+        let obs: (bool, u64, bool, bool, bool, u64, bool) = scope {
+            let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+            for _worker in 0..WORKERS {
+                let task: std.tasks.Task<(), std.tasks.NoError> = fork {
+                    worker(p, waker, {
+                        (job: phig.app.Job, stop: (() -> bool)) -> Result<phig.git.Loaded, phig.git.Failure> => {
+                            let _ = events.try_send(job.ticket * 10u64 + 1u64)
+                            if job.ticket != 1u64 {
+                                let _ = events.try_send(job.ticket * 10u64 + 2u64)
+                                .Ok(ok_loaded())
+                            } else {
+                                loop {
+                                    if stop_requested(stop) {
+                                        let _ = events.try_send(job.ticket * 10u64 + 3u64)
+                                        break failed_cancel()
+                                    }
+                                    let _ = nap()
+                                }
+                            }
+                        }
+                    })
+                }
+                tasks.push(move task)
+            }
+            let s1: bool = p.submit(make_job(.History, 1u64))
+            let e1: u64 = expect_event(events, 1_000_000_000u64)
+            let s2: bool = p.submit(make_job(.History, 2u64))
+            let e2: u64 = expect_event(events, 1_000_000_000u64)
+            let e3: u64 = expect_event(events, 1_000_000_000u64)
+            let e4: u64 = expect_event(events, 1_000_000_000u64)
+            let saw_cancel: bool = e2 == 13u64 || e3 == 13u64 || e4 == 13u64
+            let saw_run: bool = e2 == 22u64 || e3 == 22u64 || e4 == 22u64
+            let ready: i32 = wch.wait(-1, -1, 1_000_000_000i64)
+            let delivered: u64 = match p.next() {
+                .Some(done) => if done.slot is .History && done.ticket == 2u64 && done.result.is_ok() { done.ticket } else { 0u64 },
+                .None => 0u64,
+            }
+            let second_none: bool = match p.next() {
+                .None => true,
+                .Some(_) => false,
+            }
+            let out = (s1 && s2, e1, saw_cancel, saw_run, ready > 0 && (ready & terminal.WAIT_WAKE) != 0, delivered, second_none)
+            p.shutdown()
+            for task in move tasks { std.tasks.Task.join_ok<()>(move task) }
+            out
+        }
+        assert obs.0
+        assert obs.1 == 11u64
+        assert obs.2 && obs.3
+        assert obs.4
+        assert obs.5 == 2u64 && obs.6
+        Pool.close(move p)
+        std.sync.Channel.into_vec<u64>(move events)
+        terminal.WakeChannel.close(move wch)
+    }
+}
+
+test "pool skips stale queued jobs cheaply and runs only the newest ticket" {
+    if std.os.target_os() > 2u8 { return }
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc } {
+        let wch: terminal.WakeChannel = terminal.WakeChannel.open()
+        assert wch.is_open()
+        let waker: terminal.Waker = wch.waker()
+        let events: std.sync.Channel<u64> = std.sync.Channel.unbounded<u64>()
+        let release: std.sync.Channel<u8> = std.sync.Channel.unbounded<u8>()
+        let p: Pool = Pool.new()
+        let obs: (bool, bool, bool, bool, Vec<u64>) = scope {
+            let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+            for _worker in 0..WORKERS {
+                let task: std.tasks.Task<(), std.tasks.NoError> = fork {
+                    worker(p, waker, {
+                        (job: phig.app.Job, stop: (() -> bool)) -> Result<phig.git.Loaded, phig.git.Failure> => {
+                            let code: u64 = phig.app.Slot.index(job.slot) * 1000u64 + job.ticket
+                            let _ = events.try_send(code)
+                            if job.slot is .History {
+                                .Ok(ok_loaded())
+                            } else {
+                                loop {
+                                    if release.try_recv().is_ok() { break .Ok(ok_loaded()) }
+                                    if stop_requested(stop) { break failed_cancel() }
+                                    let _ = nap()
+                                }
+                            }
+                        }
+                    })
+                }
+                tasks.push(move task)
+            }
+            let submitted: bool = p.submit(make_job(.Refs, 1u64)) && p.submit(make_job(.Status, 1u64)) && p.submit(make_job(.Tree, 1u64))
+            let starts_ok: bool = true
+            for _k in 0..3u64 {
+                if expect_event(events, 1_000_000_000u64) == 0u64 { starts_ok = false }
+            }
+            let queued_ok: bool = true
+            for ticket in 1..=4u64 {
+                if !p.submit(make_job(.History, ticket)) { queued_ok = false }
+            }
+            for _k in 0..3u64 {
+                if release.try_send(1u8).is_err() { queued_ok = false }
+            }
+            let got4: bool = false
+            let stale_done: bool = false
+            let tries: u64 = 0u64
+            while !got4 && tries < 8u64 {
+                tries += 1u64
+                let ready: i32 = wch.wait(-1, -1, 1_000_000_000i64)
+                if ready <= 0 || (ready & terminal.WAIT_WAKE) == 0 { break }
+                loop {
+                    match p.next() {
+                        .Some(done) => {
+                            if done.slot is .History {
+                                if done.ticket == 4u64 { got4 = true } else { stale_done = true }
+                            }
+                        },
+                        .None => break,
+                    }
+                }
+            }
+            let seen: Vec<u64> = drain_u64(events)
+            let out = (submitted && queued_ok, starts_ok, got4, stale_done, move seen)
+            p.shutdown()
+            for task in move tasks { std.tasks.Task.join_ok<()>(move task) }
+            out
+        }
+        assert obs.0 && obs.1
+        assert obs.2 && !obs.3
+        assert u64_list_has(obs.4.view_of(), 4u64)
+        assert !u64_list_has(obs.4.view_of(), 1u64) && !u64_list_has(obs.4.view_of(), 2u64) && !u64_list_has(obs.4.view_of(), 3u64)
+        Pool.close(move p)
+        let _ = std.sync.Channel.into_vec<u8>(move release)
+        std.sync.Channel.into_vec<u64>(move events)
+        terminal.WakeChannel.close(move wch)
+    }
+}
+
+test "pool shutdown cancels running work, skips queued work and joins promptly" {
+    if std.os.target_os() > 2u8 { return }
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc } {
+        let wch: terminal.WakeChannel = terminal.WakeChannel.open()
+        assert wch.is_open()
+        let waker: terminal.Waker = wch.waker()
+        let events: std.sync.Channel<u64> = std.sync.Channel.unbounded<u64>()
+        let p: Pool = Pool.new()
+        let obs: (bool, bool, bool, u64) = scope {
+            let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+            for _worker in 0..WORKERS {
+                let task: std.tasks.Task<(), std.tasks.NoError> = fork {
+                    worker(p, waker, {
+                        (job: phig.app.Job, stop: (() -> bool)) -> Result<phig.git.Loaded, phig.git.Failure> => {
+                            let _ = events.try_send(phig.app.Slot.index(job.slot) * 1000u64 + job.ticket)
+                            loop {
+                                if stop_requested(stop) { break failed_cancel() }
+                                let _ = nap()
+                            }
+                        }
+                    })
+                }
+                tasks.push(move task)
+            }
+            let submitted: bool = p.submit(make_job(.Refs, 1u64)) && p.submit(make_job(.Status, 1u64)) && p.submit(make_job(.Tree, 1u64))
+            let starts_ok: bool = true
+            for _k in 0..3u64 {
+                if expect_event(events, 1_000_000_000u64) == 0u64 { starts_ok = false }
+            }
+            for ticket in 1..=5u64 {
+                if !p.submit(make_job(.History, ticket)) { submitted = false }
+            }
+            if !p.submit(make_job(.Stashes, 1u64)) { submitted = false }
+            p.shutdown()
+            let rejected: bool = !p.submit(make_job(.Doc, 1u64))
+            let shutdown_at: u64 = std.perf.now_ns()
+            for task in move tasks { std.tasks.Task.join_ok<()>(move task) }
+            (submitted, starts_ok, rejected, shutdown_at)
+        }
+        let joined: u64 = std.perf.now_ns() - obs.3
+        assert obs.0 && obs.1 && obs.2
+        assert joined < 2_000_000_000u64
+        let seen: Vec<u64> = drain_u64(events)
+        assert seen.len() == 0u64
+        Pool.close(move p)
+        std.sync.Channel.into_vec<u64>(move events)
+        terminal.WakeChannel.close(move wch)
+    }
+}

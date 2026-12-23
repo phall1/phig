@@ -21,3 +21,786 @@ pub enum End {
     NoTerminal
     Broken { what: str }
 }
+
+/// Animation tick while work is in flight.
+pub const BUSY_NS: u64 = 100_000_000
+/// A burst of input or results within this budget is coalesced into one frame.
+pub const BURST_NS: u64 = 4_000_000
+pub const MAX_BURST_EVENTS: u64 = 128
+priv const MINUTE_NS: i64 = 60_000_000_000
+priv const SECOND_NS: i64 = 1_000_000_000
+priv const MAX_WAIT_NS: u64 = 0x7fff_ffff_ffff_ffff
+
+/// One decoded event's effect on the UI.
+priv enum EventAction {
+    None,
+    Interrupt,
+    Press(phig.keys.Key),
+    Paste(str),
+    Mouse(phig.app.MouseKind, u64, u64),
+    Resize,
+    FocusGained,
+    Background { light: bool },
+    Capability,
+}
+
+/// Whether an event changed app state or asked the loop to stop.
+@derive(Copy, Eq)
+priv enum EventOutcome { Ignored, Changed, Interrupt }
+
+@derive(Copy)
+priv struct DecodeStep {
+    priv events: u64,
+    priv changed: bool,
+    priv interrupted: bool,
+}
+
+@derive(Copy)
+priv struct InputStep {
+    priv ok: bool,
+    priv events: u64,
+    priv changed: bool,
+    priv interrupted: bool,
+}
+
+@derive(Copy)
+priv struct ClockNow {
+    priv secs: i64,
+    priv offset: i64,
+    priv due: u64,
+}
+
+/// The theme's current light/dark choice and the depth/glyphs it was built with.
+@derive(Copy)
+priv struct ThemeState {
+    priv dark: bool,
+    priv depth: terminal.ColorDepth,
+    priv ascii: bool,
+}
+
+/// The theme starts dark; a terminal background reply saying light selects the light theme.
+priv fn background_dark(light: bool) -> bool { !light }
+
+priv fn ThemeState.set_light(mut st: ThemeState, light: bool) {
+    st.dark = background_dark(light)
+}
+
+priv enum HostOpen {
+    Open { host: terminal.Host, tty: Option<std.os.Fd> },
+    Missing,
+}
+
+/// Decides how much colour this terminal may use under the configured policy. `Auto` honours
+/// `NO_COLOR`; `Always` recovers a colour depth unless the terminal is `dumb`; `Never` is mono.
+priv fn color_depth_policy(
+    mode: phig.config.ColorMode,
+    env_depth: terminal.ColorDepth,
+    no_color: bool,
+    term: str,
+    colorterm: str,
+) -> terminal.ColorDepth {
+    match mode {
+        .Never => .Mono,
+        .Auto => if no_color { .Mono } else { env_depth },
+        .Always => if env_depth is .Mono {
+            if term == "dumb" { .Mono }
+            else if colorterm == "truecolor" || colorterm == "24bit" { .Truecolor }
+            else if term.contains("256color") { .C256 }
+            else { .C16 }
+        } else { env_depth },
+    }
+}
+
+/// Whether the glyph set uses ASCII: `Auto` follows the terminal's capability, explicit modes win.
+priv fn ascii_for(mode: phig.config.GlyphMode, glyphs: terminal.Glyphs) -> bool {
+    match mode {
+        .Ascii => true,
+        .Unicode => false,
+        .Auto => glyphs is .Ascii,
+    }
+}
+
+priv fn apply_glyph_policy(mut caps: terminal.Caps, mode: phig.config.GlyphMode) {
+    match mode {
+        .Auto => (),
+        .Ascii => {
+            caps.glyphs = .Ascii
+            caps.glyph_override = true
+        },
+        .Unicode => if caps.glyphs is .Ascii {
+            caps.glyphs = .Block
+            caps.glyph_override = true
+        },
+    }
+}
+
+priv fn initial_caps(settings: Settings) -> terminal.Caps needs { std.sys.Env } {
+    let no_color: bool = match std.sys.Env.var("NO_COLOR") {
+        .Some(value) => value.len > 0u64,
+        .None => false,
+    }
+    let term: str = std.sys.Env.var("TERM") ?? ""
+    let colorterm: str = std.sys.Env.var("COLORTERM") ?? ""
+    let caps: terminal.Caps = terminal.caps_from_env()
+    caps.color = color_depth_policy(settings.color, caps.color, no_color, term, colorterm)
+    apply_glyph_policy(mut caps, settings.glyphs)
+    caps
+}
+
+priv fn paste_text(bytes: [u8]) -> str {
+    std.text.from_utf8_lossy(bytes)
+}
+
+/// Turns one decoded terminal event into the app call or loop action it means. Ctrl-C is caught
+/// before key binding so it always interrupts. Only primary-button presses scroll/click.
+priv fn translate_event(ev: terminal.Event, raw: std.bytes.Bytes) -> EventAction {
+    match ev {
+        terminal.Event.Key { code, mods, kind, .. } => {
+            if kind == terminal.KEY_RELEASE { return EventAction.None }
+            if code == 3 || ((mods & terminal.MOD_CTRL) != 0 && code == 'c') {
+                return EventAction.Interrupt
+            }
+            match phig.keys.from_event(ev) {
+                .Some(key) => EventAction.Press(key),
+                .None => EventAction.None,
+            }
+        },
+        terminal.Event.Mouse { kind, button, col, row, .. } => {
+            if kind == terminal.MOUSE_SCROLL_UP {
+                EventAction.Mouse(phig.app.MouseKind.ScrollUp, col.to_u64(), row.to_u64())
+            } else if kind == terminal.MOUSE_SCROLL_DOWN {
+                EventAction.Mouse(phig.app.MouseKind.ScrollDown, col.to_u64(), row.to_u64())
+            } else if kind == terminal.MOUSE_PRESS && button == 0u8 {
+                EventAction.Mouse(phig.app.MouseKind.Click, col.to_u64(), row.to_u64())
+            } else {
+                EventAction.None
+            }
+        },
+        terminal.Event.Paste { span } => EventAction.Paste(paste_text(raw.view_span(span))),
+        terminal.Event.Focus { gained } => if gained { EventAction.FocusGained } else { EventAction.None },
+        terminal.Event.Background { light, .. } => EventAction.Background { light },
+        terminal.Event.Resize { .. } => EventAction.Resize,
+        terminal.Event.Mode { .. } | terminal.Event.Truecolor | terminal.Event.TermVersion { .. }
+            | terminal.Event.KittyFlags { .. } | terminal.Event.Palette { .. } => EventAction.Capability,
+        _ => EventAction.None,
+    }
+}
+
+/// Nanoseconds until the next wall-clock minute boundary, so relative ages update on the minute.
+priv fn nanos_to_next_minute(wall_ns: i64) -> u64 {
+    if wall_ns <= 0 { return 60_000_000_000u64 }
+    let rem: i64 = wall_ns % MINUTE_NS
+    let left: i64 = MINUTE_NS - rem
+    if left <= 0 { 60_000_000_000u64 } else { left.to_u64() }
+}
+
+/// Monotonic deadline for the next wall-clock minute, from the current monotonic and wall clocks.
+priv fn clock_deadline(mono_now: u64, wall_ns: i64) -> u64 {
+    std.u64.saturating_add(mono_now, nanos_to_next_minute(wall_ns))
+}
+
+/// Deadline for the next timer wake: the minute clock, or 100 ms sooner while the app is busy.
+priv fn choose_deadline(now: u64, clock_due: u64, busy: bool) -> u64 {
+    if !busy { return clock_due }
+    let busy_due: u64 = std.u64.saturating_add(now, BUSY_NS)
+    if clock_due == 0u64 || busy_due < clock_due { busy_due } else { clock_due }
+}
+
+/// Relative nanosecond timeout for `wait_host`, clamped to the signed range (`-1` = forever).
+priv fn wait_timeout_ns(deadline: u64, now: u64) -> i64 {
+    if deadline == 0u64 { return -1i64 }
+    if deadline <= now { return 0i64 }
+    let diff: u64 = deadline - now
+    if diff > MAX_WAIT_NS { MAX_WAIT_NS.to_i64() } else { diff.to_i64() }
+}
+
+/// Whether another immediate input/result wake still fits in the current frame's coalescing burst.
+priv fn keep_collecting(events: u64, now: u64, end: u64) -> bool {
+    events < MAX_BURST_EVENTS && now < end
+}
+
+priv fn burst_end(now: u64) -> u64 {
+    std.u64.saturating_add(now, BURST_NS)
+}
+
+priv fn clock_now(mono_now: u64) -> ClockNow needs { std.sys.Clock } {
+    let wall = std.sys.Clock.wall()
+    let offset: i64 = try { std.sys.Clock.zone_offset(wall)? } catch { std.sys.IoError { .. } => 0i64 }
+    let secs: i64 = std.i64.div_floor(wall.ns, SECOND_NS)
+    ClockNow { secs, offset, due: clock_deadline(mono_now, wall.ns) }
+}
+
+priv fn sync_theme(mut screen: terminal.Screen, mut scene: phig.view.paint.Scene, mut st: ThemeState, settings: Settings) -> bool {
+    let ascii: bool = ascii_for(settings.glyphs, screen.caps.glyphs)
+    let depth: terminal.ColorDepth = screen.caps.color
+    let want_dark: bool = st.dark
+    let look_same: bool = if want_dark {
+        screen.look.theme is ui.tokens.Theme.Dark
+    } else {
+        screen.look.theme is ui.tokens.Theme.Light
+    }
+    if depth == st.depth && ascii == st.ascii && scene.theme.dark == want_dark && look_same {
+        return false
+    }
+    st.depth = depth
+    st.ascii = ascii
+    scene.theme = phig.theme.Theme.build(settings.theme, depth, want_dark, ascii)
+    screen.look.theme = if want_dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }
+    true
+}
+
+priv fn handle_event(
+    ev: terminal.Event,
+    mut a: phig.app.App,
+    screen: terminal.Screen,
+    mut tstate: ThemeState,
+) -> EventOutcome {
+    let act: EventAction = translate_event(ev, screen.rx)
+    match act {
+        .None => EventOutcome.Ignored,
+        .Interrupt => EventOutcome.Interrupt,
+        .Press(key) => {
+            a.press(key)
+            EventOutcome.Changed
+        },
+        .Paste(text) => {
+            a.paste(text)
+            EventOutcome.Changed
+        },
+        .Mouse(kind, x, y) => {
+            a.mouse(kind, x, y)
+            EventOutcome.Changed
+        },
+        .Resize => {
+            a.resize(screen.cols.to_u64(), screen.rows.to_u64())
+            EventOutcome.Changed
+        },
+        .FocusGained => {
+            a.focus_gained()
+            EventOutcome.Changed
+        },
+        .Background { light } => {
+            tstate.set_light(light)
+            EventOutcome.Changed
+        },
+        .Capability => EventOutcome.Changed,
+    }
+}
+
+priv fn decode_events(
+    mut screen: terminal.Screen,
+    mut a: phig.app.App,
+    mut tstate: ThemeState,
+    first: [u8],
+    now: u64,
+) -> DecodeStep {
+    let count: u64 = 0u64
+    let changed: bool = false
+    let first_ev: terminal.Event = screen.read_event_at(first, now)
+    if first_ev is terminal.Event.None { return DecodeStep { events: 0u64, changed: false, interrupted: false } }
+    count = 1u64
+    match handle_event(first_ev, mut a, screen, mut tstate) {
+        .Ignored => (),
+        .Changed => changed = true,
+        .Interrupt => return DecodeStep { events: count, changed, interrupted: true },
+    }
+    loop {
+        let ev: terminal.Event = screen.read_event_at([], now)
+        if ev is terminal.Event.None { break }
+        count += 1u64
+        match handle_event(ev, mut a, screen, mut tstate) {
+            .Ignored => (),
+            .Changed => changed = true,
+            .Interrupt => return DecodeStep { events: count, changed, interrupted: true },
+        }
+    }
+    DecodeStep { events: count, changed, interrupted: false }
+}
+
+priv fn read_input(
+    mut host: terminal.Host,
+    mut screen: terminal.Screen,
+    mut a: phig.app.App,
+    mut tstate: ThemeState,
+) -> InputStep needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    let buf: [u8; 4096] = [0u8; 4096]
+    let now: u64 = host.now()
+    let deadline: u64 = if now == 0u64 { 1u64 } else { now }
+    let got: i64 = host.read(deadline, mut buf)
+    if got < 0i64 { return InputStep { ok: false, events: 0u64, changed: false, interrupted: false } }
+    if got == 0i64 { return InputStep { ok: true, events: 0u64, changed: false, interrupted: false } }
+    screen.keys_from_host(host)
+    let step: DecodeStep = decode_events(mut screen, mut a, mut tstate, buf[0..got.to_u64()], now)
+    InputStep { ok: true, events: step.events, changed: step.changed, interrupted: step.interrupted }
+}
+
+priv fn drain_answers(pool: phig.pool.Pool, mut a: phig.app.App) -> bool {
+    let changed: bool = false
+    loop {
+        match pool.next() {
+            .Some(done) => {
+                a.receive(move done)
+                changed = true
+            },
+            .None => break,
+        }
+    }
+    changed
+}
+
+priv fn submit_app_jobs(mut a: phig.app.App, pool: phig.pool.Pool) {
+    let jobs: Vec<phig.app.Job> = a.take_jobs()
+    for job in move jobs { let _ = pool.submit(move job) }
+}
+
+priv fn flush_copy(mut a: phig.app.App, mut host: terminal.Host, screen: terminal.Screen) -> bool needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    let text_opt: Option<str> = std.mem.replace(mut a.copy, Option<str>.None)
+    match text_opt {
+        .None => true,
+        .Some(text) => {
+            let seq: str = terminal.clip_seq_for(text, screen.caps.mux)
+            if seq.len == 0u64 { return true }
+            let bytes: Vec<u8> = std.bytes.of_str(seq)
+            host.write(bytes.view_of())
+        },
+    }
+}
+
+priv fn take_redraw(mut a: phig.app.App, mut screen: terminal.Screen) -> bool {
+    if !a.redraw { return false }
+    a.redraw = false
+    terminal.redraw(mut screen.grid, mut screen.enc)
+    screen.dirty = true
+    screen.drawn = Option<terminal.Drawn>.None
+    true
+}
+
+priv fn paint_frame(
+    mut host: terminal.Host,
+    mut screen: terminal.Screen,
+    a: phig.app.App,
+    scene: phig.view.paint.Scene,
+    rev: u64,
+) -> bool needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    phig.view.frame(mut screen.grid, a, scene)
+    let bytes: u64 = screen.present(rev)
+    terminal.Host.show(mut host, mut screen, bytes)
+}
+
+priv fn note_host_cells(mut screen: terminal.Screen, ws: terminal.Winsize) {
+    if ws.ws_col > 0u16 && ws.ws_row > 0u16 && ws.ws_xpixel >= ws.ws_col && ws.ws_ypixel >= ws.ws_row {
+        screen.keys.form.w = ws.ws_xpixel.to_u32() / ws.ws_col.to_u32()
+        screen.keys.form.h = ws.ws_ypixel.to_u32() / ws.ws_row.to_u32()
+        screen.keys.pixels_source = 1u8
+    } else if screen.keys.pixels_source == 1u8 {
+        screen.keys.form.w = 0u32
+        screen.keys.form.h = 0u32
+        screen.keys.pixels_source = 0u8
+    }
+    let ev: terminal.Event = terminal.Event.Resize {
+        cols: ws.ws_col.to_u32(), rows: ws.ws_row.to_u32(),
+        width: ws.ws_xpixel.to_u32(), height: ws.ws_ypixel.to_u32(), inband: false,
+    }
+    screen.modes.hear(ev, screen.keys.form)
+}
+
+priv fn apply_host_size(mut screen: terminal.Screen, mut a: phig.app.App, ws: terminal.Winsize, resumed: bool) {
+    let before_cols: u16 = screen.cols
+    let before_rows: u16 = screen.trows
+    screen.fit(ws.ws_col, ws.ws_row)
+    if resumed {
+        if before_cols == screen.cols && before_rows == screen.trows {
+            terminal.invalidate(mut screen.grid)
+            screen.enc.note_resume()
+            screen.drawn = Option<terminal.Drawn>.None
+            screen.dirty = true
+            if screen.inline != 0u16 { terminal.inline_area(mut screen.enc, screen.rows.to_u64()) }
+        } else {
+            screen.enc.note_resume()
+            screen.drawn = Option<terminal.Drawn>.None
+            screen.dirty = true
+        }
+    }
+    note_host_cells(mut screen, ws)
+    a.resize(screen.cols.to_u64(), screen.rows.to_u64())
+}
+
+priv fn open_signals() -> Option<std.sys.SignalWatcher> needs { std.sys.Signals } {
+    let wanted: Vec<std.sys.Signal> = [std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup]
+    try { Option.Some(std.sys.Signals.open(wanted)?) } catch { std.sys.IoError { .. } => Option.None }
+}
+
+priv fn close_signals(move sig_opt: Option<std.sys.SignalWatcher>) needs { std.sys.Signals } {
+    match move sig_opt {
+        .Some(watcher) => {
+            let _ = try { std.sys.SignalWatcher.close(move watcher)?; true }
+            catch { std.sys.IoError { .. } => false }
+            ()
+        },
+        .None => (),
+    }
+}
+
+priv fn signal_fd(sig_opt: Option<std.sys.SignalWatcher>) -> i32 needs { std.sys.Signals } {
+    let .Some(watcher) = sig_opt else { return -1i32 }
+    match std.sys.Signals.poll_fd(watcher) {
+        .Some(borrowed) => borrowed.raw_fd(),
+        .None => -1i32,
+    }
+}
+
+priv fn pending_signal(sig_opt: Option<std.sys.SignalWatcher>) -> Option<i32> needs { std.sys.Signals } {
+    let .Some(watcher) = sig_opt else { return .None }
+    let got: Option<std.sys.Signal> = try { std.sys.Signals.try_recv(watcher)? } catch { std.sys.IoError { .. } => Option.None }
+    match got {
+        .Some(std.sys.Signal.Int) => .Some(std.os.SIGINT),
+        .Some(std.sys.Signal.Term) => .Some(std.os.SIGTERM),
+        .Some(std.sys.Signal.Hup) => .Some(std.os.SIGHUP),
+        .Some(std.sys.Signal.Quit) => .Some(std.os.SIGQUIT),
+        .Some(std.sys.Signal.Usr1) => .Some(std.os.SIGUSR1),
+        .Some(std.sys.Signal.Usr2) => .Some(std.os.SIGUSR2),
+        .None => .None,
+    }
+}
+
+priv fn open_host(settings: Settings) -> HostOpen needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Fs } {
+    let inline_limit: u16 = if settings.alt_screen { 0u16 } else { terminal.MAX_TERM_ROWS.to_u16() }
+    let opts: terminal.HostOptions = terminal.HostOptions {
+        mouse: settings.mouse && settings.alt_screen,
+        kitty: true,
+        probes: true,
+        inline: inline_limit,
+    }
+    if settings.tty {
+        let opened = try std.sys.Fs.open("/dev/tty", .ReadWrite)
+        match opened {
+            .Err(_) => HostOpen.Missing,
+            .Ok(tty) => {
+                let raw: i32 = tty.borrow().raw_fd()
+                let host: terminal.Host = terminal.host_open_fds(raw, raw, opts)
+                if !host.is_tty() {
+                    let _ = terminal.Host.close(move host)
+                    std.sys.Fs.close_quiet(move tty)
+                    return HostOpen.Missing
+                }
+                HostOpen.Open { host, tty: Option.Some(tty) }
+            },
+        }
+    } else {
+        let host: terminal.Host = terminal.Host.open_options(opts)
+        if !host.is_tty() {
+            let _ = terminal.Host.close(move host)
+            return HostOpen.Missing
+        }
+        HostOpen.Open { host, tty: Option.None }
+    }
+}
+
+priv fn close_host(move host: terminal.Host, move tty: Option<std.os.Fd>) needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Fs } {
+    let _ = terminal.Host.close(move host)
+    match move tty {
+        .Some(fd) => std.sys.Fs.close_quiet(move fd),
+        .None => (),
+    }
+}
+
+/// Runs the interactive loop until the app exits, a signal arrives, or the terminal goes away.
+/// Restores the terminal and joins every worker on each exit path.
+pub fn run(mut a: phig.app.App, client: phig.git.Client, settings: Settings) -> End
+needs {
+    terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
+    std.os.Libc, std.os.ExitCleanup,
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Signals,
+    std.tasks.Tasks,
+} {
+    let sig_opt: Option<std.sys.SignalWatcher> = open_signals()
+    let opened: HostOpen = open_host(settings)
+    match move opened {
+        .Missing => {
+            close_signals(move sig_opt)
+            return End.NoTerminal
+        },
+        .Open { host, tty } => {
+            let wake: terminal.WakeChannel = terminal.WakeChannel.open()
+            if !wake.is_open() {
+                terminal.WakeChannel.close(move wake)
+                close_host(move host, move tty)
+                close_signals(move sig_opt)
+                return End.Broken { what: "terminal wake" }
+            }
+            run_hosted(mut a, client, settings, move host, move tty, move wake, move sig_opt)
+        },
+    }
+}
+
+priv fn load_git(
+    client: phig.git.Client,
+    repo: phig.domain.Repository,
+    job: phig.app.Job,
+    stop: () -> bool,
+) -> Result<phig.git.Loaded, phig.git.Failure> needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    try phig.git.Client.load(client, repo, job.query, stop)
+}
+
+priv fn run_hosted(
+    mut a: phig.app.App,
+    client: phig.git.Client,
+    settings: Settings,
+    move host: terminal.Host,
+    move tty: Option<std.os.Fd>,
+    move wake: terminal.WakeChannel,
+    move sig_opt: Option<std.sys.SignalWatcher>,
+) -> End
+needs {
+    terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
+    std.os.Libc, std.os.ExitCleanup,
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Signals,
+    std.tasks.Tasks,
+} {
+    let ws: terminal.Winsize = host.size()
+    let caps: terminal.Caps = initial_caps(settings)
+    let ascii: bool = ascii_for(settings.glyphs, caps.glyphs)
+    let reading: ClockNow = clock_now(host.now())
+    let scene: phig.view.paint.Scene = phig.view.paint.Scene {
+        theme: phig.theme.Theme.build(settings.theme, caps.color, true, ascii),
+        dates: settings.dates, now: reading.secs, utc_offset: reading.offset, syntax: settings.syntax,
+    }
+    let tstate: ThemeState = ThemeState { dark: true, depth: caps.color, ascii }
+    let screen: terminal.Screen = terminal.Screen.from_caps(caps, ui.tokens.Theme.Dark, ws.ws_col, ws.ws_row)
+    screen.modes.mouse = settings.mouse && settings.alt_screen
+    if !settings.alt_screen {
+        screen.inline = terminal.MAX_TERM_ROWS.to_u16()
+        if screen.modes.kitty == 31u8 { screen.modes.kitty = 7u8 }
+        terminal.encoder_inline(mut screen.enc)
+    }
+    note_host_cells(mut screen, ws)
+    a.resize(screen.cols.to_u64(), screen.rows.to_u64())
+    let pool: phig.pool.Pool = phig.pool.Pool.new()
+    let waker: terminal.Waker = wake.waker()
+    let repo: phig.domain.Repository = a.repo.clone()
+    let end: End = scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for _worker in 0..phig.pool.WORKERS {
+            let task: std.tasks.Task<(), std.tasks.NoError> = fork {
+                phig.pool.worker(pool, waker, {
+                    (job: phig.app.Job, stop: (() -> bool)) -> Result<phig.git.Loaded, phig.git.Failure> => load_git(client, repo, job, stop)
+                })
+            }
+            tasks.push(move task)
+        }
+        let ran: End = run_loop(mut a, mut host, mut screen, mut scene, mut tstate, reading.due, pool, wake, sig_opt, settings)
+        pool.shutdown()
+        for task in move tasks { std.tasks.Task.join_ok<()>(move task) }
+        ran
+    }
+    phig.pool.Pool.close(move pool)
+    close_host(move host, move tty)
+    terminal.WakeChannel.close(move wake)
+    close_signals(move sig_opt)
+    end
+}
+
+priv fn service_loop(
+    mut a: phig.app.App,
+    mut host: terminal.Host,
+    mut screen: terminal.Screen,
+    mut scene: phig.view.paint.Scene,
+    mut tstate: ThemeState,
+    clock_due: u64,
+    pool: phig.pool.Pool,
+    settings: Settings,
+) -> (bool, u64, Option<End>)
+needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Clock } {
+    let dirty: bool = false
+    let next_due: u64 = clock_due
+    let now: u64 = host.now()
+    if now >= clock_due {
+        let reading: ClockNow = clock_now(now)
+        scene.now = reading.secs
+        scene.utc_offset = reading.offset
+        next_due = reading.due
+        dirty = true
+    }
+    if drain_answers(pool, mut a) { dirty = true }
+    if !flush_copy(mut a, mut host, screen) {
+        return (dirty, next_due, .Some(End.Broken { what: "terminal write" }))
+    }
+    if take_redraw(mut a, mut screen) { dirty = true }
+    submit_app_jobs(mut a, pool)
+    if sync_theme(mut screen, mut scene, mut tstate, settings) { dirty = true }
+    match exit_end(a) {
+        .Some(finished) => return (dirty, next_due, .Some(finished)),
+        .None => (),
+    }
+    if screen.esc_due != 0u64 && now >= screen.esc_due {
+        screen.keys_from_start()
+        let step: DecodeStep = decode_events(mut screen, mut a, mut tstate, [], now)
+        if step.events > 0u64 || step.changed { dirty = true }
+        if step.interrupted { return (dirty, next_due, .Some(End.Signal { number: 2 })) }
+        if sync_theme(mut screen, mut scene, mut tstate, settings) { dirty = true }
+        match exit_end(a) {
+            .Some(finished) => return (dirty, next_due, .Some(finished)),
+            .None => (),
+        }
+    }
+    (dirty, next_due, .None)
+}
+
+priv fn handle_ready(
+    mut host: terminal.Host,
+    mut screen: terminal.Screen,
+    mut a: phig.app.App,
+    mut tstate: ThemeState,
+    pool: phig.pool.Pool,
+    wake: terminal.WakeChannel,
+    extra_fd: i32,
+    ready: i32,
+) -> (bool, Option<End>)
+needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+    let dirty: bool = false
+    if (ready & (terminal.WAIT_RESIZE | terminal.WAIT_RESUMED)) != 0 {
+        apply_host_size(mut screen, mut a, host.size(), (ready & terminal.WAIT_RESUMED) != 0)
+        dirty = true
+    }
+    if (ready & terminal.WAIT_WAKE) != 0 && drain_answers(pool, mut a) { dirty = true }
+    if (ready & terminal.WAIT_EXTRA) != 0 { return (dirty, .None) }
+    if (ready & terminal.WAIT_INPUT) != 0 {
+        let first: InputStep = read_input(mut host, mut screen, mut a, mut tstate)
+        if !first.ok { return (dirty, .Some(End.Broken { what: "terminal read" })) }
+        if first.changed { dirty = true }
+        if first.interrupted { return (dirty, .Some(End.Signal { number: 2 })) }
+        let burst: InputStep = collect_burst(mut host, mut screen, mut a, mut tstate, pool, wake, extra_fd, first.events)
+        if !burst.ok { return (dirty, .Some(End.Broken { what: "terminal read" })) }
+        if burst.interrupted { return (dirty, .Some(End.Signal { number: 2 })) }
+        if burst.changed || burst.events > 0u64 { dirty = true }
+    } else if ready == 0i32 && a.busy() {
+        dirty = true
+    }
+    (dirty, .None)
+}
+
+priv fn run_loop(
+    mut a: phig.app.App,
+    mut host: terminal.Host,
+    mut screen: terminal.Screen,
+    mut scene: phig.view.paint.Scene,
+    mut tstate: ThemeState,
+    initial_clock_due: u64,
+    pool: phig.pool.Pool,
+    wake: terminal.WakeChannel,
+    sig_opt: Option<std.sys.SignalWatcher>,
+    settings: Settings,
+) -> End
+needs {
+    terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
+    std.os.Libc, std.os.ExitCleanup,
+    std.sys.Clock, std.sys.Signals,
+} {
+    let clock_due: u64 = initial_clock_due
+    let dirty: bool = true
+    let frame_rev: u64 = 0u64
+    let result: End = End.Quit
+    loop {
+        match pending_signal(sig_opt) {
+            .Some(number) => {
+                result = End.Signal { number }
+                break
+            },
+            .None => (),
+        }
+        let (changed, next_due, finished) = service_loop(mut a, mut host, mut screen, mut scene, mut tstate, clock_due, pool, settings)
+        if changed { dirty = true }
+        clock_due = next_due
+        match finished {
+            .Some(done) => {
+                result = done
+                break
+            },
+            .None => (),
+        }
+        if dirty {
+            frame_rev += 1u64
+            if !paint_frame(mut host, mut screen, a, scene, frame_rev) {
+                result = End.Broken { what: "terminal write" }
+                break
+            }
+            dirty = false
+        } else if !terminal.Host.show(mut host, mut screen, 0u64) {
+            result = End.Broken { what: "terminal write" }
+            break
+        }
+        let busy: bool = a.busy()
+        let now_wait: u64 = host.now()
+        let deadline: u64 = choose_deadline(now_wait, clock_due, busy)
+        let capped: u64 = screen.wait_deadline(deadline)
+        host.sync_input_deadline(screen.esc_due)
+        let extra_fd: i32 = signal_fd(sig_opt)
+        let ready: i32 = wake.wait_host(mut host, extra_fd, wait_timeout_ns(capped, now_wait))
+        if ready < 0i32 {
+            if ready == -std.os.EINTR { continue }
+            result = End.Broken { what: "terminal read" }
+            break
+        }
+        let (moved, end_now) = handle_ready(mut host, mut screen, mut a, mut tstate, pool, wake, extra_fd, ready)
+        if moved { dirty = true }
+        match end_now {
+            .Some(done) => {
+                result = done
+                break
+            },
+            .None => (),
+        }
+    }
+    result
+}
+
+/// Reads further immediate input and results after a first input wake, coalescing them into the
+/// same frame until the burst budget ends.
+priv fn collect_burst(
+    mut host: terminal.Host,
+    mut screen: terminal.Screen,
+    mut a: phig.app.App,
+    mut tstate: ThemeState,
+    pool: phig.pool.Pool,
+    wake: terminal.WakeChannel,
+    extra_fd: i32,
+    first_events: u64,
+) -> InputStep
+needs {
+    terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup,
+} {
+    let total: u64 = first_events
+    let changed: bool = false
+    let end: u64 = burst_end(host.now())
+    loop {
+        if !keep_collecting(total, host.now(), end) { break }
+        if !(a.exit is .None) { break }
+        let r: i32 = wake.wait_host(mut host, extra_fd, 0i64)
+        if r < 0i32 { return InputStep { ok: false, events: total, changed, interrupted: false } }
+        if r == 0i32 { break }
+        if (r & terminal.WAIT_EXTRA) != 0 { break }
+        if (r & (terminal.WAIT_RESIZE | terminal.WAIT_RESUMED)) != 0 {
+            apply_host_size(mut screen, mut a, host.size(), (r & terminal.WAIT_RESUMED) != 0)
+            changed = true
+        }
+        if (r & terminal.WAIT_WAKE) != 0 {
+            if drain_answers(pool, mut a) { changed = true }
+        }
+        if (r & terminal.WAIT_INPUT) != 0 {
+            let step: InputStep = read_input(mut host, mut screen, mut a, mut tstate)
+            if !step.ok { return InputStep { ok: false, events: total, changed, interrupted: false } }
+            total += step.events
+            if step.changed { changed = true }
+            if step.interrupted { return InputStep { ok: true, events: total, changed, interrupted: true } }
+        }
+    }
+    InputStep { ok: true, events: total, changed, interrupted: false }
+}
+
+priv fn exit_end(a: phig.app.App) -> Option<End> {
+    match a.exit {
+        .None => .None,
+        .Quit => .Some(End.Quit),
+        .Accepted => .Some(End.Accepted),
+    }
+}
