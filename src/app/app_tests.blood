@@ -243,6 +243,28 @@ test "opening a branch shows its history and escape restores the old one at once
     assert a.history.commits.len() == 9 && a.history.cursor.at == 1
 }
 
+test "history reload after the selected commit disappears follows the new row and refreshes its document" {
+    let a = started(160, 40)
+    answer(mut a, .History, .History { commits: test_commits(0, 5), more: false })
+    a.act(.Down)
+    a.act(.Open)
+    let _ = a.take_jobs()
+    answer(mut a, .Doc, .Commit { detail: phig.domain.CommitDetail { commit: test_commit(1, "change 1"), diff: phig.domain.Diff.empty(), parent: .None } })
+    assert a.docs.len() == 1 && a.docs[0].subject is .Commit { rev, .. } && rev == test_id(1).hex()
+    a.load_history()
+    let _ = a.take_jobs()
+    let rewritten: Vec<phig.domain.Commit> = []
+    rewritten.push(test_commit(0, "new third"))
+    rewritten.push(test_commit(99, "rewritten second"))
+    rewritten.push(test_commit(2, "first"))
+    answer(mut a, .History, .History { commits: rewritten, more: false })
+    assert a.history.cursor.at == 1
+    let jobs = a.take_jobs()
+    assert jobs.len() == 1 && jobs[0].slot == Slot.Doc
+    assert jobs[0].query is .Commit { rev, .. } && rev == test_id(99).hex()
+    assert a.next is .Some(next) && next.subject is .Commit { rev, .. } && rev == test_id(99).hex()
+}
+
 test "marking then comparing uses the mark as the base" {
     let a = started(120, 30)
     answer(mut a, .History, .History { commits: test_commits(0, 9), more: false })
