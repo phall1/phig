@@ -151,29 +151,136 @@ priv fn meta_fits(w: u64, text_x: u64, aw: u64, ag: u64, iw: u64) -> bool {
 
 priv fn graph_column_width(a: phig.app.App, w: u64) -> u64 {
     let budget = graph_budget(w)
-    let max_row: u64 = 0
-    let rows = a.history.graph.rows
-    let ready = std.num.min(rows.len(), a.history.commits.len())
-    for i in 0..ready { max_row = std.num.max(max_row, rows[i].len.to_u64()) }
-    std.num.min(max_row, budget)
+    std.num.min(a.history.graph.max_len.to_u64(), budget)
+}
+
+priv fn author_width(name: str) -> u64 {
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b < 32 || b >= 127 { return phig.view.paint.width(name) }
+    }
+    name.len()
 }
 
 priv fn max_author_width(a: phig.app.App) -> u64 {
+    let graph: view phig.graph.Graph = a.history.graph
+    let cached = graph.times_sorted.len()
+    if cached == a.history.commits.len() {
+        return std.num.min(graph.max_author_w, AUTHOR_MAX)
+    }
     let width: u64 = 0
     for commit in a.history.commits {
-        width = std.num.max(width, phig.view.paint.width(commit.author.name))
+        width = std.num.max(width, author_width(commit.author.name))
     }
     std.num.min(width, AUTHOR_MAX)
 }
 
+priv fn digits_width(n0: u64) -> u64 {
+    let n = n0
+    let d: u64 = 1
+    while n >= 10 {
+        n /= 10
+        d += 1
+    }
+    d
+}
+
+priv fn signed_digits_width(n: i64) -> u64 {
+    if n >= 0 { return digits_width(n.to_u64()) }
+    let mag: u64 = std.i64.unsigned_abs(n)
+    digits_width(mag) + 1
+}
+
+priv fn relative_width(now: i64, then: i64) -> u64 {
+    let s = if now > then { now - then } else { 0 }
+    if s < 60 { return 3 }
+    if s < 600 { return 2 }
+    if s < 3600 { return 3 }
+    if s < 36000 { return 2 }
+    if s < 86400 { return 3 }
+    if s < 864000 { return 2 }
+    if s < 1_209_600 { return 3 }
+    if s < 5_184_000 { return 2 }
+    if s < 25_920_000 { return 3 }
+    if s < 31_536_000 { return 4 }
+    let years = (s / 31_536_000).to_u64()
+    digits_width(years) + 1
+}
+
+priv fn stamp_width(time: i64, offset: i64) -> u64 {
+    let local = std.i64.saturating_add(time, offset)
+    let days = std.i64.div_floor(local, 86_400)
+    let (year, _, _) = civil_from_days(days)
+    let year_w = if year >= 0 && year <= 9999 { 4 } else { signed_digits_width(year) }
+    year_w + 12
+}
+
+priv fn commit_date_width(commit: phig.domain.Commit, s: phig.view.paint.Scene) -> u64 {
+    match s.dates {
+        .Relative => relative_width(s.now, commit.author.time)
+        .Unix => signed_digits_width(commit.author.time)
+        .Local => stamp_width(commit.author.time, s.utc_offset)
+        .Iso => stamp_width(commit.author.time, 0)
+    }
+}
+
+priv fn any_age_in(times: [i64], now: i64, lo: u64, hi: u64) -> bool {
+    let t_hi = std.i64.saturating_sub(now, lo.to_i64())
+    let t_lo = std.i64.saturating_sub(now, hi.to_i64())
+    let n = times.len()
+    let l: u64 = 0
+    let r: u64 = n
+    while l < r {
+        let m = l + (r - l) / 2
+        if times[m] < t_lo { l = m + 1 } else { r = m }
+    }
+    l < n && times[l] <= t_hi
+}
+
+priv fn relative_max_width(times: [i64], now: i64) -> u64 {
+    if times.is_empty() { return 0 }
+    let oldest = times[0]
+    let width = relative_width(now, oldest)
+    if width < 4 && any_age_in(times, now, 300 * 86_400, 365 * 86_400 - 1) { width = 4 }
+    if width < 3 {
+        let three = any_age_in(times, now, 0, 59)
+            || any_age_in(times, now, 600, 3599)
+            || any_age_in(times, now, 36_000, 86_399)
+            || any_age_in(times, now, 864_000, 1_209_599)
+            || any_age_in(times, now, 5_184_000, 25_919_999)
+        if three { width = 3 }
+    }
+    width
+}
+
+priv fn cached_age_width(graph: view phig.graph.Graph, commits: u64, s: phig.view.paint.Scene) -> Option<u64> {
+    if graph.times_sorted.len() != commits { return .None }
+    if graph.times_sorted.is_empty() { return .Some(0) }
+    let times = graph.times_sorted.view_of()
+    let oldest = times[0]
+    let newest = times[times.len() - 1]
+    match s.dates {
+        .Relative => .Some(relative_max_width(times, s.now))
+        .Unix => .Some(std.num.max(signed_digits_width(oldest), signed_digits_width(newest)))
+        .Local => .Some(std.num.max(stamp_width(oldest, s.utc_offset), stamp_width(newest, s.utc_offset)))
+        .Iso => .Some(std.num.max(stamp_width(oldest, 0), stamp_width(newest, 0)))
+    }
+}
+
 priv fn max_age_width(a: phig.app.App, s: phig.view.paint.Scene) -> u64 {
-    let width: u64 = 0
-    for commit in a.history.commits {
-        width = std.num.max(width, phig.view.paint.width(date_text(commit, s)))
+    let graph: view phig.graph.Graph = a.history.graph
+    let width = match cached_age_width(graph, a.history.commits.len(), s) {
+        .Some(w) => w
+        .None => {
+            let fresh: u64 = 0
+            for commit in a.history.commits {
+                fresh = std.num.max(fresh, commit_date_width(commit, s))
+            }
+            fresh
+        }
     }
     let work = a.work()
-    if work > 0 { width = std.num.max(width, phig.view.paint.width(count_label(work))) }
-    width
+    if work > 0 { std.num.max(width, phig.view.paint.width(count_label(work))) } else { width }
 }
 
 priv fn choose_widths(w: u64, text_x: u64, author_w: u64, age_w: u64) -> (u64, u64, u64) {
@@ -366,12 +473,13 @@ priv fn draw_work_graph(mut g: terminal.Grid, a: phig.app.App, t: phig.theme.The
 }
 
 priv fn draw_commit_row(mut g: terminal.Grid, a: phig.app.App, s: phig.view.paint.Scene, r: phig.layout.Rect, p: Plan, y: u64, index: u64, cursor: bool, focused: bool, marked: Marking, height: u64) {
-    let commit = a.history.commits[index]
+    let commit: view phig.domain.Commit = a.history.commits[index]
     let t = s.theme
     let bg = row_bg(t, cursor, focused)
     let is_marked = mark_matches(marked, commit.id)
     draw_markers(mut g, t, r.x, y, r.w, cursor, is_marked, bg)
-    draw_graph_row(mut g, a.history.graph, index, t, r.x + GUTTER, y, p.graph_w, bg)
+    let graph: view phig.graph.Graph = a.history.graph
+    draw_graph_row(mut g, graph, index, t, r.x + GUTTER, y, p.graph_w, bg)
     let x = r.x + p.text_x
     let room = sat_sub(p.text_end, p.text_x)
     let used = draw_text_area(mut g, a, s, x, y, room, commit, index, cursor, bg, p.show_refs, height)
@@ -460,7 +568,7 @@ priv fn lane_name_of(a: phig.app.App, color: u32) -> Option<str> {
     } else { .None }
 }
 
-priv fn draw_graph_row(mut g: terminal.Grid, graph: phig.graph.Graph, index: u64, t: phig.theme.Theme, x: u64, y: u64, budget: u64, bg: terminal.Color) {
+priv fn draw_graph_row(mut g: terminal.Grid, graph: view phig.graph.Graph, index: u64, t: phig.theme.Theme, x: u64, y: u64, budget: u64, bg: terminal.Color) {
     if budget == 0 || index >= graph.rows.len() { return }
     let span = graph.rows[index]
     let start = span.start.to_u64()

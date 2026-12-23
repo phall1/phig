@@ -658,3 +658,119 @@ test "empty history still shows the uncommitted changes row" {
     assert row.contains("Uncommitted changes") && row.contains("1 file")
     assert terminal.cell_style(g, 0, 0).bg == sc.theme.cursor_bg
 }
+
+priv fn many_oid(n: u64) -> phig.domain.Oid {
+    let id = phig.domain.Oid { len: 20, raw: [0u8; 32] }
+    id.raw[0] = 0xab
+    id.raw[16] = (n / 65536 % 256).to_u8()
+    id.raw[17] = (n / 256 % 256).to_u8()
+    id.raw[18] = (n % 256).to_u8()
+    id.raw[19] = 1
+    id
+}
+
+priv fn build_many_commits(n: u64) -> Vec<phig.domain.Commit> {
+    let commits: Vec<phig.domain.Commit> = Vec.with_capacity(n)
+    for i in 0..n {
+        let ps: Vec<phig.domain.Oid> = []
+        if i + 1 < n { ps.push(many_oid(i + 1)) }
+        let who = phig.domain.Signature { name: "Ada", email: "a@x", time: 1_700_000_000 - i.to_i64() * 60, zone: "+0000" }
+        commits.push(phig.domain.Commit {
+            id: many_oid(i), parents: ps, author: who.clone(), committer: who,
+            decorations: [], subject: "commit ${i}", body: ""
+        })
+    }
+    commits
+}
+
+priv fn test_repo(head: Option<phig.domain.Oid>) -> phig.domain.Repository {
+    phig.domain.Repository {
+        root: path("/repo"), git_dir: path("/repo/.git"), bare: false,
+        format: .Sha1, git_version: "2.45.1", head, branch: .Some("main")
+    }
+}
+
+priv fn loaded_from(move commits: Vec<phig.domain.Commit>) -> phig.app.App {
+    let a = phig.app.App.new(test_repo(.Some(many_oid(0))), phig.app.Options {}, phig.keys.Bindings { by_key: Map.new() })
+    a.start(phig.app.Start.History { range: phig.app.head_range("HEAD"), label: "" })
+    let ticket = a.tickets[phig.app.Slot.History.index()]
+    a.receive(phig.app.Done { slot: .History, ticket, result: .Ok(.History { commits, more: false }) })
+    let _ = a.take_jobs()
+    a
+}
+
+priv fn loaded_many_app(n: u64) -> phig.app.App {
+    loaded_from(build_many_commits(n))
+}
+
+priv fn expected_age_width(commits: [phig.domain.Commit], s: phig.view.paint.Scene) -> u64 {
+    let width: u64 = 0
+    for commit in commits { width = std.num.max(width, phig.view.paint.width(date_text(commit, s))) }
+    width
+}
+
+priv fn expected_author_width(commits: [phig.domain.Commit]) -> u64 {
+    let width: u64 = 0
+    for commit in commits { width = std.num.max(width, phig.view.paint.width(commit.author.name)) }
+    width
+}
+
+test "cached history columns match fresh planning and refresh on appended pages" {
+    let base = 1_700_000_000
+    let c1 = mk(1, [], "one")
+    c1.author.time = base
+    let c2 = mk(2, [], "two")
+    c2.author.time = base - 310 * 86_400
+    let c3 = mk(3, [], "three")
+    c3.author.time = base - 30 * 86_400
+    c3.author.name = "A very long author name here"
+    let commits = [c1.clone(), c2.clone(), c3.clone()]
+    let a = loaded_from([c1.clone(), c2.clone(), c3.clone()])
+    assert a.history.graph.times_sorted.len() == 3
+    for sc in [
+        scene(.Relative, false, base + 3 * 3600, 0),
+        scene(.Relative, false, base + 365 * 86_400, 0),
+        scene(.Local, false, base, 14_400),
+        scene(.Iso, false, base, 0),
+        scene(.Unix, false, base, 0)
+    ] {
+        assert max_age_width(a, sc) == expected_age_width(commits, sc)
+        assert max_author_width(a) == std.num.min(expected_author_width(commits), AUTHOR_MAX)
+    }
+    a.history.more = true
+    a.load_more()
+    let ticket = a.tickets[phig.app.Slot.History.index()]
+    let c4 = mk(4, [], "four")
+    c4.author.time = base - 5 * 60
+    c4.author.name = "An even longer author name for testing"
+    a.receive(phig.app.Done { slot: .History, ticket, result: .Ok(.History { commits: [c4.clone()], more: false }) })
+    let all = [c1.clone(), c2.clone(), c3.clone(), c4.clone()]
+    assert a.history.graph.times_sorted.len() == 4
+    for sc in [
+        scene(.Relative, false, base + 3 * 3600, 0),
+        scene(.Relative, false, base + 365 * 86_400, 0),
+        scene(.Local, false, base, 14_400),
+        scene(.Iso, false, base, 0),
+        scene(.Unix, false, base, 0)
+    ] {
+        assert max_age_width(a, sc) == expected_age_width(all, sc)
+    }
+    assert max_author_width(a) == std.num.min(expected_author_width(all), AUTHOR_MAX)
+}
+
+test "a 50k commit history frame stays under a millisecond" {
+    let a = loaded_many_app(50_000)
+    let sc = scene(.Relative, false, 1_700_000_000 + 3 * 3600, 0)
+    let g = terminal.new_grid(120, 30)
+    let r = phig.layout.Rect { x: 0, y: 0, w: 120, h: 30 }
+    phig.view.history.draw(mut g, a, sc, r, true)
+    let best: u64 = 0
+    for _ in 0..5u64 {
+        let start = std.perf.now_ns()
+        phig.view.history.draw(mut g, a, sc, r, true)
+        let spent = std.perf.now_ns() - start
+        if best == 0 || spent < best { best = spent }
+    }
+    assert a.history.commits.len() == 50_000
+    assert best < 1_000_000
+}

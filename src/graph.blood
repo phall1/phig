@@ -34,6 +34,11 @@ pub struct Graph {
     pub next_color: u32 = 0
     /// Per colour, the ref name its branch tip carries, shown again when the tip is off screen.
     pub names: Vec<str> = []
+    /// The widest row pushed so far, in cells.
+    pub max_len: u32 = 0
+    /// History column-planning cache: widest author and sorted author timestamps.
+    pub max_author_w: u64 = 0
+    pub times_sorted: Vec<i64> = []
 }
 
 @derive(Copy, Eq)
@@ -45,23 +50,66 @@ pub fn Graph.clear(mut g: Graph) {
     g.open.clear()
     g.next_color = 0
     g.names.clear()
+    g.max_len = 0
+    g.max_author_w = 0
+    g.times_sorted.clear()
 }
 
 /// Adds one row per commit, continuing from the open lanes left by earlier pages.
+priv fn author_width(name: str) -> u64 {
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b < 32 || b >= 127 { return std.text.str_width(name) }
+    }
+    name.len()
+}
+
+priv fn sorted_times(commits: [phig.domain.Commit]) -> Vec<i64> {
+    let out: Vec<i64> = Vec.with_capacity(commits.len())
+    for commit in commits { out.push(commit.author.time) }
+    out.sort()
+    out
+}
+
+priv fn merge_times(left: [i64], right: [i64]) -> Vec<i64> {
+    let out: Vec<i64> = Vec.with_capacity(left.len() + right.len())
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < left.len() && j < right.len() {
+        if left[i] <= right[j] {
+            out.push(left[i])
+            i += 1
+        } else {
+            out.push(right[j])
+            j += 1
+        }
+    }
+    while i < left.len() {
+        out.push(left[i])
+        i += 1
+    }
+    while j < right.len() {
+        out.push(right[j])
+        j += 1
+    }
+    out
+}
+
 pub fn Graph.push(mut g: Graph, commits: [phig.domain.Commit]) {
     if commits.is_empty() { return }
     let lanes = std.num.max(g.open.len(), 1) + 1
     g.cells.reserve(commits.len() * lanes * 2)
     g.rows.reserve(commits.len())
+    let incoming = sorted_times(commits)
+    g.times_sorted = merge_times(g.times_sorted, incoming)
+    for commit in commits {
+        g.max_author_w = std.num.max(g.max_author_w, author_width(commit.author.name))
+    }
     for commit in commits { push_one(mut g, commit) }
 }
 
 /// The widest row so far, in cells.
-pub fn Graph.width(g: Graph) -> u64 {
-    let width: u64 = 0
-    for row in g.rows { width = std.num.max(width, row.len.to_u64()) }
-    width
-}
+pub fn Graph.width(g: Graph) -> u64 { g.max_len.to_u64() }
 
 /// The display name a commit's decorations give a lane: a local branch first, then a remote
 /// branch, then a tag. `HEAD` alone names no branch.
@@ -328,12 +376,14 @@ priv fn push_one(mut g: Graph, commit: phig.domain.Commit) {
     let node_index = start + node_col * 2
     place_node(mut g, node_index, commit.parents.len(), node_color)
     name_lane(mut g, node_color, commit.decorations)
+    let row_len = (lanes * 2).to_u32()
     g.rows.push(RowSpan {
         start: start.to_u32()
-        len: (lanes * 2).to_u32()
+        len: row_len
         node: node_index.to_u32()
         color: node_color
     })
+    if row_len > g.max_len { g.max_len = row_len }
 }
 
 priv fn trim_open(mut g: Graph) {
