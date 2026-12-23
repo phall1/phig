@@ -14,8 +14,8 @@ notice:
 ```sh
 cd tests/e2e
 
-# Compiler pinned for this workspace's Blood sources.
-B=/home/phall/.cache/phig-blood/b
+# The pinned compiler, built on first use.
+B=$(../../scripts/toolchain.sh)
 
 $B check
 $B pkg lock          # only here, inside tests/e2e
@@ -26,10 +26,10 @@ PHIG_BIN=/path/to/phig $B test --show-output   # show per-test output / skip not
 ```
 
 `smoke_tests.blood` is version-neutral (opens, sees a subject, quits, checks terminal
-restoration) and passes against the old Rust binary as well:
+restoration) and passes against phig 1 as well:
 
 ```sh
-PHIG_BIN=/home/phall/.cache/phig-blood/rust-target/release/phig $B test smoke_tests.blood
+PHIG_BIN=/path/to/phig-1.10.0/phig $B test smoke_tests.blood
 ```
 
 The remaining files target the phig 2 specification and expect a phig 2 binary.
@@ -73,22 +73,6 @@ stash + mixed/unstaged/untracked status), `Repo.dirty` (merge conflict + mixed +
 staged-only + unstaged + untracked), `Repo.sha256`, `Repo.detached`, `Repo.bare`,
 `Repo.unicode`, `Repo.renamed_binary`, `Repo.non_utf8`.
 All commit as author/committer `E2E Author <e2e@example.invalid>`.
-
-## Expected wording / behavior points
-
-These assertions follow the docs and contracts but may need wording confirmation once
-phig 2 UI text lands:
-
-- Help sheet shows action labels from `src/actions.blood` (`Move down`,
-  `Go to the top`).
-- Compare header contains `merge-base` in default merge-base mode.
-- Branches view shows ref subjects (so Esc back can be observed via
-  `merge side branch`); ref tree labels directories with a trailing `/` (`src/`).
-- Stash list renders `stash@{0}` and the stash message; Enter shows the stashed line.
-- Blame renders the author column (`E2E Author`).
-- Non-UTF-8 path escaping renders the `\x` prefix (e.g. `\xFF`).
-- `select --kind commit --format oid` writes the full OID followed by a newline.
-- `--version` starts with `phig` and contains a version number.
 
 ## Lint note
 

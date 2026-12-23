@@ -44,7 +44,7 @@ python3 scripts/benchmark.py \
   --repository /tmp/phig-benchmark \
   --commits 1000 \
   --binary blood=target/release/phig \
-  --binary baseline=/home/phall/.cache/phig-blood/rust-target/release/phig \
+  --binary baseline=/path/to/phig-1.10.0/phig \
   --json
 ```
 
@@ -57,32 +57,25 @@ first and runs it.
 
 ## Measured comparison
 
-Measured on 2026-12-23 on one Linux x86-64 host (`Linux-7.0.0-1022-gcp-x86_64-with-glibc2.43`),
-Git 2.53.0, Python 3.14.4. Candidate: phig 2.0.0 built from commit
-`5f4454d27c5a2e58dae403a04fab2ca80842a3f4` with the pinned Blood compiler,
-binary SHA-256 `a646eea2bb30626ce22652664cfc91fe1aa15cf2ae3cff3dff5ca1ac1b489dde`.
-Baseline: phig 1.10.0 release binary at
-`/home/phall/.cache/phig-blood/rust-target/release/phig`, SHA-256
-`41c49b1f32240363ac82e8a78e54c49ab002044edfc658db4e49f952ff600b32`.
-Fixture: 1,000 commits over 100 paths at commit
-`4130afd3e952b67a142d2b809970a421b517c0e3`. Each binary had 20 warm snapshot
-samples and 10 PTY samples.
+Measured on 2026-12-23 on one shared Linux x86-64 host
+(`Linux-7.0.0-1022-gcp-x86_64-with-glibc2.43`), Git 2.53.0, Python 3.14.4.
+phig 2.0.0 was built from commit `c201ee7cba7251016df36ad71bfa432060c150b8` with
+the pinned Blood compiler and `BLOOD_CPU=generic`, as release archives are.
+phig 1.10.0 is the Rust release build. Each binary had 40 warm snapshot samples
+(`--snapshot-samples 40`) and 30 terminal samples (`--pty-samples 30`).
 
-| Metric | phig 2.0.0 (candidate) | phig 1.10.0 (baseline) |
+| Metric | phig 2.0.0 | phig 1.10.0 |
 | --- | ---: | ---: |
-| Warm snapshot p50 | 13.631 ms | 19.485 ms |
-| Warm snapshot p95 | 14.231 ms | 29.512 ms |
-| First useful frame p50 | 20.970 ms | 18.347 ms |
-| First useful frame p95 | 37.332 ms | 43.641 ms |
-| Release binary size | 2.916 MiB | 3.481 MiB |
-| Peak RSS, largest of 10 PTY samples | 22.953 MiB | 24.953 MiB |
+| Warm snapshot p50 | 15.5 ms | 16.6 ms |
+| Warm snapshot p95 | 16.7 ms | 30.9 ms |
+| First useful frame p50 | 16.0 ms | 21.5 ms |
+| First useful frame p95 | 18.7 ms | 29.4 ms |
+| Release binary size | 3.03 MiB | 3.48 MiB |
+| Peak RSS, largest terminal sample | 25.0 MiB | 23.0 MiB |
 
-Both binaries met the harness gates (snapshot p95 at most 500 ms, first-frame
-p95 at most 1000 ms, size at most 15 MiB). The candidate had lower snapshot
-times, lower first-frame p95, and a smaller binary; its first-frame p50 was
-2.623 ms higher than the baseline in this run. The harness measures the two
-binaries one after the other rather than alternating them, and each metric came
-from a single run, so small differences are within host and cache variation.
+Both binaries met the harness gates. phig 2 uses about 2 MiB more memory at
+peak. The harness measures the binaries one after the other and other work was
+running on the host, so small differences are within its variation.
 
 ## What these numbers cover
 

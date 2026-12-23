@@ -62,8 +62,8 @@ priv fn test_status(entries: u64, ahead: u64, behind: u64) -> phig.domain.Status
 priv fn test_app(cols: u64, rows: u64) -> phig.app.App {
     phig.app.App {
         repo: phig.domain.Repository {
-            root: test_path("/home/phall/workspace/phig"),
-            git_dir: test_path("/home/phall/workspace/phig/.git"),
+            root: test_path("/home/me/phig"),
+            git_dir: test_path("/home/me/phig/.git"),
             bare: false,
             format: .Sha1,
             git_version: "2.45.0",

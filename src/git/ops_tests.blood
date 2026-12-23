@@ -831,7 +831,7 @@ test "repository local filters never run and overrides travel with the session" 
     }
 }
 
-test "working blobs keep non-UTF-8 roots and names and reject symlinked intermediate directories" {
+test "working blobs reject symlinked intermediate directories" {
     provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.ProcSys, std.os.Libc } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("phig-wblob")?
         defer std.r#test.TempDir.close_quiet(move td)
@@ -855,8 +855,22 @@ test "working blobs keep non-UTF-8 roots and names and reject symlinked intermed
             phig.git.Failure { kind, detail, .. } => kind is .Io && detail.contains("symbolic link"),
         }
         assert refused
+    }
+}
 
-        // Non-UTF-8 repository root and file name.
+test "working blobs keep non-UTF-8 roots and names" {
+    // APFS refuses such names.
+    if std.os.target_os() == 1u8 { return }
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.ProcSys, std.os.Libc } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("phig-wblob")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let repo_dir: str = std.r#test.TempDir.join(td, "repo")?
+        init_repo(repo_dir)
+        write_file(std.path.join(repo_dir, "a.txt"), "base\n")
+        commit_all(repo_dir, "base")
+        let c: phig.git.Client = phig.git.Client {}
+        let repo: phig.domain.Repository = discover(c, repo_dir)?
+
         let moved_bytes: Vec<u8> = std.bytes.of_str(std.r#test.TempDir.path(td))
         moved_bytes.push_byte('/')
         moved_bytes.push_str("repo-")
