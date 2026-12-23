@@ -47,6 +47,32 @@ pub fn run(c: phig.git.Client, cwd: str, args: [std.bytes.Bytes], limit: u64, wh
     supervise(move child, limit, what, c.timeout_ns, stop)?
 }
 
+/// Starts both commands and returns both answers, or `None` without a diagnostic when either
+/// could not start or finish cleanly; callers then rerun them one at a time for the exact error.
+/// Each child gets its own process-group budget from spawn, so a timeout still ends both.
+pub fn run_pair(c: phig.git.Client, cwd: str, args1: [std.bytes.Bytes], args2: [std.bytes.Bytes], limit: u64, what1: str, what2: str) -> Option<(Output, Output)> needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    if c.timeout_ns == 0 { return Option.None }
+    for a in args1 { if has_nul(a.view_of()) { return Option.None } }
+    for a in args2 { if has_nul(a.view_of()) { return Option.None } }
+    let child1: std.sys.IoChild = spawn_git(c, cwd, args1, what1) catch { _ => return Option.None }
+    let child2: std.sys.IoChild = spawn_git(c, cwd, args2, what2) catch {
+        _ => {
+            std.sys.IoChild.abort(move child1)
+            return Option.None
+        },
+    }
+    let out1: Output = supervise(move child1, limit, what1, c.timeout_ns, { => false }) catch {
+        _ => {
+            std.sys.IoChild.abort(move child2)
+            return Option.None
+        },
+    }
+    let out2: Output = supervise(move child2, limit, what2, c.timeout_ns, { => false }) catch {
+        _ => return Option.None,
+    }
+    Option.Some { value: (out1, out2) }
+}
+
 priv fn has_nul(bytes: [u8]) -> bool {
     for i in 0..bytes.len() {
         if bytes[i] == 0u8 { return true }
