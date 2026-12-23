@@ -34,13 +34,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y clang lld shellcheck
       - uses: extractions/setup-just@v4
-      - name: Cache Blood toolchain
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cache/phig/toolchains
-            ~/.cache/phig/sources
-          key: phig-blood-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('blood.rev') }}
+      - uses: ./.github/actions/blood
       - name: Check
         run: just check
       - name: Shell lint
@@ -71,13 +65,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y clang lld
       - uses: extractions/setup-just@v4
-      - name: Cache Blood toolchain
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cache/phig/toolchains
-            ~/.cache/phig/sources
-          key: phig-blood-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('blood.rev') }}
+      - uses: ./.github/actions/blood
       - name: Performance regression gate
         env:
           TMPDIR: ${{ runner.temp }}

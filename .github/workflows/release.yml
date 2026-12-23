@@ -61,13 +61,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y clang lld
-      - name: Cache Blood toolchain
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cache/phig/toolchains
-            ~/.cache/phig/sources
-          key: phig-blood-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('blood.rev') }}
+      - uses: ./.github/actions/blood
       - name: Build binary and generated docs
         env:
           VERSION: ${{ needs.verify.outputs.version }}
@@ -124,13 +118,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y clang lld gcc-aarch64-linux-gnu libc6-dev-arm64-cross
-      - name: Cache Blood toolchain
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cache/phig/toolchains
-            ~/.cache/phig/sources
-          key: phig-blood-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('blood.rev') }}
+      - uses: ./.github/actions/blood
       - name: Cross-build binary
         run: |
           set -euo pipefail
@@ -175,13 +163,7 @@ jobs:
       id-token: write
     steps:
       - uses: actions/checkout@v4
-      - name: Cache Blood toolchain
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cache/phig/toolchains
-            ~/.cache/phig/sources
-          key: phig-blood-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('blood.rev') }}
+      - uses: ./.github/actions/blood
       - name: Build arm64 and x86-64 binaries
         run: |
           set -euo pipefail

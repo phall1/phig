@@ -1,0 +1,17 @@
+name: Pinned Blood compiler
+description: Restores or builds the compiler pinned by blood.rev, and keeps it even when a later step fails.
+runs:
+  using: composite
+  steps:
+    - id: cache
+      uses: actions/cache/restore@v4
+      with:
+        path: ~/.cache/phig/toolchains
+        key: blood-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('blood.rev', 'scripts/toolchain.sh') }}
+    - shell: bash
+      run: scripts/toolchain.sh
+    - if: steps.cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v4
+      with:
+        path: ~/.cache/phig/toolchains
+        key: blood-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('blood.rev', 'scripts/toolchain.sh') }}

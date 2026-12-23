@@ -23,8 +23,7 @@ workflows). Pushing a `v*` tag runs `.github/workflows/release.yml`.
 
 The build jobs use the Blood compiler pinned by `blood.rev`, built from source
 by `scripts/toolchain.sh` with the checksummed v0.0.19 seed. CI and Release
-cache `~/.cache/phig/toolchains` and `~/.cache/phig/sources` keyed by
-`blood.rev`. `scripts/check-pins.sh` fails if `blood.rev` and the `rev:` pins
+cache `~/.cache/phig/toolchains` through `.github/actions/blood`. `scripts/check-pins.sh` fails if `blood.rev` and the `rev:` pins
 in the package files disagree.
 
 The workflow creates the GitHub Release, uploads any missing assets, and never

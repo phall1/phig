@@ -109,8 +109,19 @@ if [ "$dry_run" -eq 1 ]; then
   exit 0
 fi
 
-if is_complete "$dir" "$rev"; then
+# Prints the wrapper once the packages the lock files name are in place, as a fresh clone needs.
+finish() {
+  for package in "$root" "$root/tests/e2e"; do
+    (cd "$package" && "$wrapper" pkg fetch >/dev/null) || {
+      echo "toolchain: could not fetch the packages of $package" >&2
+      exit 1
+    }
+  done
   printf '%s\n' "$wrapper"
+}
+
+if is_complete "$dir" "$rev"; then
+  finish
   exit 0
 fi
 
@@ -232,4 +243,4 @@ printf '%s\n' "$rev" >"$staging/.complete"
 rm -rf "$dir"
 mv "$staging" "$dir"
 staging=
-printf '%s\n' "$wrapper"
+finish
