@@ -7,11 +7,11 @@ Package {
     src: "src"
     entry: "phig.main"
     deps: [
-        Dep { name: "terminal", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "e5e99c765d1155bba0c70ffe6b7ab56bcdf22c55", path: "pkg/terminal" }, caps: [.Env], allow_ffi: true }
-        Dep { name: "ui.tokens", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "e5e99c765d1155bba0c70ffe6b7ab56bcdf22c55", path: "pkg/ui/tokens" } }
-        Dep { name: "fuzzy", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "e5e99c765d1155bba0c70ffe6b7ab56bcdf22c55", path: "pkg/fuzzy" } }
-        Dep { name: "syntax", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "e5e99c765d1155bba0c70ffe6b7ab56bcdf22c55", path: "pkg/syntax" } }
-        Dep { name: "toml", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "e5e99c765d1155bba0c70ffe6b7ab56bcdf22c55", path: "pkg/toml" } }
+        Dep { name: "terminal", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "ce84cafff4390e15050e4d773a48c27b2e9544f9", path: "pkg/terminal" }, caps: [.Env], allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "ce84cafff4390e15050e4d773a48c27b2e9544f9", path: "pkg/ui/tokens" } }
+        Dep { name: "fuzzy", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "ce84cafff4390e15050e4d773a48c27b2e9544f9", path: "pkg/fuzzy" } }
+        Dep { name: "syntax", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "ce84cafff4390e15050e4d773a48c27b2e9544f9", path: "pkg/syntax" } }
+        Dep { name: "toml", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "ce84cafff4390e15050e4d773a48c27b2e9544f9", path: "pkg/toml" } }
     ]
     ffi: Ffi {}
 }

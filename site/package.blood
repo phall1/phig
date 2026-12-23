@@ -5,7 +5,7 @@ Package {
     src: "src"
     deps: [
         Dep { name: "phig", source: .Path { path: ".." }, caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio, .Tty], allow_ffi: true }
-        Dep { name: "terminal", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "e5e99c765d1155bba0c70ffe6b7ab56bcdf22c55", path: "pkg/terminal" }, caps: [.Env], allow_ffi: true }
+        Dep { name: "terminal", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "ce84cafff4390e15050e4d773a48c27b2e9544f9", path: "pkg/terminal" }, caps: [.Env], allow_ffi: true }
     ]
     ffi: Ffi { symbols: ["phig_site_*"] }
 }
