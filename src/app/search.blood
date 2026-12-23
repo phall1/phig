@@ -175,7 +175,7 @@ priv fn App.resume_forward(mut a: App, from: u64) {
         return
     }
     a.search.waiting = 0
-    let first: Option<u64> = if rows > 0 { a.find(query.clone(), 0, 1) } else { .None }
+    let first: Option<u64> = if rows > 0 { a.find(query, 0, 1) } else { .None }
     match first {
         .Some(row) => {
             a.search.missed = false
@@ -197,7 +197,7 @@ priv fn App.resume_backward(mut a: App) {
     a.search.waiting = 0
     let query = a.search.query.clone()
     let rows = a.list_rows()
-    let last: Option<u64> = if rows > 0 { a.find(query.clone(), rows - 1, -1) } else { .None }
+    let last: Option<u64> = if rows > 0 { a.find(query, rows - 1, -1) } else { .None }
     match last {
         .Some(row) => {
             a.search.missed = false
