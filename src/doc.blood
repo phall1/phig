@@ -118,7 +118,7 @@ const BODY_MAX_COLS: u64 = 96
 const FOLD_CHANGED_LIMIT: u64 = 2000
 const BLAME_WIDE: u64 = 30
 const BLAME_NARROW: u64 = 18
-const BLAME_NARROW_UNDER: u64 = 90
+const BLAME_NARROW_UNDER: u64 = 80
 
 const KIND_OTHER: u8 = 0
 const KIND_CONTEXT: u8 = 1
@@ -206,16 +206,16 @@ pub fn Doc.text_cols(d: Doc) -> u64 {
     match d.subject {
         .File { .. } | .Blame { .. } => d.width.saturating_sub(gutter),
         .Commit { .. } | .Compare { .. } | .Working { .. } => {
-            if split_active(d) { d.width.saturating_sub(gutter) / 2 } else { d.width.saturating_sub(gutter) }
+            if split_active(d) { (d.width.saturating_sub(1) / 2).saturating_sub(gutter) } else { d.width.saturating_sub(gutter) }
         }
     }
 }
 
 /// Columns taken by line-number gutters, signs and dividers before code text begins.
 /// Unified: two right-aligned numbers (at least 3 digits) each followed by a space, then a sign
-/// column and a space. Split: per side a number, space, sign and space, with one divider column
-/// between the sides. File: one number column and two columns. Blame: an attribution column
-/// (30 columns, narrowing to 18 below 90 columns), one number column and two columns.
+/// column and a space. Split: what one side takes, a number, space, sign and space; one divider
+/// column stands between the sides. File: one number column and two columns. Blame: an attribution column
+/// (30 columns, narrowing to 18 below 80 columns), one number column and two columns.
 pub fn Doc.gutter_cols(d: Doc) -> u64 {
     match d.subject {
         .File { .. } => number_cols(d) + 2,
@@ -225,7 +225,7 @@ pub fn Doc.gutter_cols(d: Doc) -> u64 {
         }
         .Commit { .. } | .Compare { .. } | .Working { .. } => {
             let nw = number_cols(d)
-            if split_active(d) { 2 * (nw + 3) + 1 } else { 2 * (nw + 1) + 2 }
+            if split_active(d) { nw + 3 } else { 2 * (nw + 1) + 2 }
         }
     }
 }
@@ -1449,6 +1449,19 @@ pub fn Doc.hunk_at(d: Doc, row: u64) -> Option<u32> {
 pub fn Doc.place(d: Doc) -> Option<Place> {
     if d.rows.is_empty() { return .None }
     let idx = std.num.min(d.cursor, d.rows.len() - 1)
+    if place_row(d, idx) is .Some(p) { return .Some(p) }
+    place_only(d)
+}
+
+/// Off any file's rows there is still no doubt when the document has just one file.
+priv fn place_only(d: Doc) -> Option<Place> {
+    match d.subject {
+        .File { path, .. } | .Blame { path, .. } => .Some(Place { path: path.clone(), line: 1, old: false })
+        .Commit { .. } | .Compare { .. } | .Working { .. } => if d.diff.files.len() == 1 { place_file_row(d, 0) } else { .None }
+    }
+}
+
+priv fn place_row(d: Doc, idx: u64) -> Option<Place> {
     let r = d.rows[idx]
     match r.kind {
         .Line => place_line(d, idx, r.a, false)

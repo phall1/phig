@@ -211,11 +211,19 @@ pub fn Session.write_bytes(mut s: Session, data: [u8]) needs { pty.PtySys, std.o
 pub fn Session.keys(mut s: Session, text: str) needs { pty.PtySys, std.os.Libc } {
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len)
     for c: u32 in text.chars() {
-        let ev: vt.KeyEvent = vt.KeyEvent { key: .Char(c) }
+        let ev: vt.KeyEvent = typed(c)
         let encoded: std.bytes.Bytes = s.term.encode_key(ev, vt.OptionAsAlt.None)
         out.push_bytes(encoded.view_of())
     }
     s.write_bytes(out.view_of())
+}
+
+/// `c` as a US keyboard sends it: the unshifted key with Shift held where that is what types it.
+priv fn typed(c: u32) -> vt.KeyEvent {
+    if c >= 'A' && c <= 'Z' { return vt.KeyEvent { key: .Char(c + 32), mods: vt.KeyMods { shift: true, ..vt.KeyMods.none() }, shifted_key: .Some(c), text: std.text.from_scalar(c) } }
+    let plain: u32 = match c { '?' => '/', ':' => ';', '{' => '[', '}' => ']', '+' => '=', '|' => 92, '(' => '9', ')' => '0', _ => c }
+    if plain == c { return vt.KeyEvent { key: .Char(c) } }
+    vt.KeyEvent { key: .Char(plain), mods: vt.KeyMods { shift: true, ..vt.KeyMods.none() }, shifted_key: .Some(c), text: std.text.from_scalar(c) }
 }
 
 priv fn key_from_name(name: str) -> Option<(vt.Key, vt.KeyMods)> {
@@ -277,6 +285,10 @@ priv fn key_from_fname(name: str) -> Option<(vt.Key, vt.KeyMods)> {
 
 /// Presses one key named as in configuration: `enter`, `esc`, `ctrl-c`, `shift-tab`, `f5`, `j`.
 pub fn Session.key(mut s: Session, name: str) needs { pty.PtySys, std.os.Libc } {
+    if name.len() == 1 {
+        s.keys(name)
+        return
+    }
     match key_from_name(name) {
         .Some(pair) => {
             let ev: vt.KeyEvent = vt.KeyEvent { key: pair.0, mods: pair.1 }

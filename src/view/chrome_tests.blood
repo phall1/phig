@@ -171,30 +171,27 @@ test "header draws tabs, count and context on one row" {
     assert row_text(g, 1) == " ".repeat(120)
 }
 
-test "header collapses inactive tabs before yielding right context" {
-    let a = test_app(60, 16)
+test "header shortens every inactive tab at once" {
+    let a = test_app(59, 16)
     a.tab = .Changes
     a.changes.status = .Some(test_status(4, 2, 1))
     let s = test_scene(false)
-    let g = terminal.new_grid(60, 16)
-    header(mut g, a, s, header_rect(60))
+    let g = terminal.new_grid(59, 16)
+    header(mut g, a, s, header_rect(59))
     let row = row_text(g, 0)
-    assert row.contains("1 History")
-    assert row.contains("2 Branches")
-    assert row.contains("3 Changes 4")
-    assert row.contains("4")
+    assert row.starts_with("1  2  3 Changes 4  4  5 ")
     assert !row.contains("4 Files")
     assert !row.contains("5 Stashes")
     assert row.contains("phig")
     assert row.contains("main")
     assert row.contains("↑2 ↓1")
     assert tab_at(a, 0) == .Some(.History)
-    assert tab_at(a, 9) is .None
-    assert tab_at(a, 11) == .Some(.Refs)
-    assert tab_at(a, 23) == .Some(.Changes)
-    assert tab_at(a, 36) == .Some(.Files)
-    assert tab_at(a, 37) is .None
-    assert tab_at(a, 59) is .None
+    assert tab_at(a, 1) is .None
+    assert tab_at(a, 3) == .Some(.Refs)
+    assert tab_at(a, 6) == .Some(.Changes)
+    assert tab_at(a, 19) == .Some(.Files)
+    assert tab_at(a, 20) is .None
+    assert tab_at(a, 58) is .None
 }
 
 test "header reaches tiny widths without overlap" {
@@ -475,7 +472,6 @@ test "standard sizes read back cleanly in every mode" {
             assert std.text.str_width(hrow) == w
             assert std.text.str_width(frow) == w
             assert hrow.contains("3 Changes 4")
-            assert hrow.contains("phig")
             assert hrow.contains("main")
             assert frow.ends_with("1/4")
             for c in hrow.chars() {

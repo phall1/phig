@@ -225,3 +225,13 @@ test "bad overrides name the text and both actions" {
     let twice: str = build_err([("open", "x"), ("open", "y")])
     assert twice.contains("open") && twice.contains("more than once")
 }
+
+test "a shifted symbol is the symbol alone, whichever way the terminal reports it" {
+    let typed: [u32] = ['?', ':', '{', '}', '+', '|']
+    for c in typed {
+        let kitty = terminal.Event.Key { code: c, mods: terminal.MOD_SHIFT, kind: terminal.KEY_PRESS, key: '/', us_key: .None }
+        assert phig.keys.from_event(kitty) == .Some(phig.keys.Key { code: c })
+    }
+    let tab = terminal.Event.Key { code: terminal.KEY_TAB, mods: terminal.MOD_SHIFT, kind: terminal.KEY_PRESS, key: terminal.KEY_TAB, us_key: .None }
+    assert phig.keys.from_event(tab) == .Some(phig.keys.Key { code: terminal.KEY_TAB, mods: phig.keys.SHIFT })
+}

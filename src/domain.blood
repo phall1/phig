@@ -158,6 +158,10 @@ pub struct Ref {
     pub is_head: bool
 }
 
+/// What to hand Git for this ref: its full name, which no other ref shares, or its commit when the
+/// name is not text.
+pub fn Ref.rev(r: Ref) -> str { std.text.from_utf8_slice(r.full.bytes) ?? r.commit().hex() }
+
 /// The commit a ref leads to.
 pub fn Ref.commit(r: Ref) -> Oid { r.peeled ?? r.target }
 

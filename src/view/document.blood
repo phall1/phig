@@ -321,24 +321,6 @@ priv fn safe(s: str) -> str {
     phig.text.visible(b)
 }
 
-priv fn short_rev(rev: str) -> str {
-    let clean = safe(rev)
-    if clean.len() <= 8 { return clean }
-    let all_hex = true
-    for i in 0..8 {
-        let b = clean.byte(i)
-        let hex = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
-        if !hex { all_hex = false }
-    }
-    if all_hex {
-        let out = ""
-        out.push(clean[..8])
-        out
-    } else {
-        clean
-    }
-}
-
 priv fn pad2(n: u64) -> str {
     if n < 10 { "0${n}" } else { "${n}" }
 }
@@ -862,13 +844,13 @@ priv fn draw_meta_path(
         .File { rev, path } => {
             let at = draw_path(mut g, t, x, y, room, path.display, on(t.strong, bg), query)
             if at < right && rev.len() > 0 {
-                let _ = put_piece(mut g, t, at, y, right, " at ${short_rev(rev)}", t.muted, bg, query)
+                let _ = put_piece(mut g, t, at, y, right, " at ${phig.text.rev_name(rev)}", t.muted, bg, query)
             }
         }
         .Blame { rev, path } => {
             let at = draw_path(mut g, t, x, y, room, path.display, on(t.strong, bg), query)
             if at < right && rev.len() > 0 {
-                let _ = put_piece(mut g, t, at, y, right, " at ${short_rev(rev)}", t.muted, bg, query)
+                let _ = put_piece(mut g, t, at, y, right, " at ${phig.text.rev_name(rev)}", t.muted, bg, query)
             }
         }
         _ => ()
@@ -950,23 +932,12 @@ priv fn draw_compare_title(
     head: str,
     mode: phig.domain.CompareMode,
 ) {
-    let at = x
-    if mode is .MergeBase {
-        let at1 = put_piece(mut g, t, at, y, right, "merge base of ", t.muted, bg, query)
-        let at2 = put_piece(mut g, t, at1, y, right, safe(base), t.strong, bg, query)
-        let at3 = put_piece(mut g, t, at2, y, right, " and ", t.muted, bg, query)
-        let at4 = put_piece(mut g, t, at3, y, right, safe(head), t.strong, bg, query)
-        let at5 = advance_clamped(at4, 1, right)
-        let at6 = put_arrow(mut g, t, at5, y, right, on(t.muted, bg))
-        let at7 = advance_clamped(at6, 1, right)
-        let _ = put_fitted(mut g, t, at7, y, right - at7, safe(head), on(t.strong, bg), query)
-    } else {
-        let at1 = put_piece(mut g, t, at, y, right, safe(base), t.strong, bg, query)
-        let at2 = advance_clamped(at1, 1, right)
-        let at3 = put_arrow(mut g, t, at2, y, right, on(t.muted, bg))
-        let at4 = advance_clamped(at3, 1, right)
-        let _ = put_fitted(mut g, t, at4, y, right - at4, safe(head), on(t.strong, bg), query)
-    }
+    let after_base = put_piece(mut g, t, x, y, right, phig.text.rev_name(base), t.strong, bg, query)
+    let arrow = advance_clamped(after_base, 1, right)
+    let head_x = advance_clamped(put_arrow(mut g, t, arrow, y, right, on(t.muted, bg)), 1, right)
+    let end = put_fitted(mut g, t, head_x, y, right - head_x, phig.text.rev_name(head), on(t.strong, bg), query)
+    let how = match mode { .MergeBase => "since they split (merge-base)", .Exact => "exactly" }
+    let _ = put_fitted(mut g, t, advance_clamped(end, 2, right), y, right - advance_clamped(end, 2, right), how, on(t.muted, bg), query)
 }
 
 priv fn draw_path_title(
@@ -982,7 +953,7 @@ priv fn draw_path_title(
 ) {
     let at = draw_path(mut g, t, x, y, right - x, path, on(t.strong, bg), query)
     if at < right && rev.len() > 0 {
-        let _ = put_piece(mut g, t, at, y, right, " at ${short_rev(rev)}", t.muted, bg, query)
+        let _ = put_piece(mut g, t, at, y, right, " at ${phig.text.rev_name(rev)}", t.muted, bg, query)
     }
 }
 
@@ -1030,7 +1001,7 @@ priv fn draw_title(
             if d.commit is .Some(c) {
                 let _ = put_fitted(mut g, t, at, y, right - at, safe(c.subject), on(t.strong, bg), query)
             } else {
-                let _ = put_fitted(mut g, t, at, y, right - at, safe(rev), on(t.strong, bg), query)
+                let _ = put_fitted(mut g, t, at, y, right - at, phig.text.rev_name(rev), on(t.strong, bg), query)
             }
         }
         .Compare { base, head, mode } => {
@@ -1139,6 +1110,8 @@ priv fn draw_stat(
 struct CountWidths {
     add: u64
     rem: u64
+    /// The most lines any one file changed.
+    largest: u64
 }
 
 @derive(Copy)
@@ -1150,21 +1123,26 @@ struct Cols {
 priv fn count_widths(d: phig.doc.Doc) -> CountWidths {
     let aw: u64 = 1
     let rw: u64 = 1
+    let largest: u64 = 0
     for f in d.diff.files {
+        largest = std.num.max(largest, f.added.to_u64() + f.removed.to_u64())
         aw = std.num.max(aw, decimal_digits(f.added.to_u64()))
         rw = std.num.max(rw, decimal_digits(f.removed.to_u64()))
     }
-    CountWidths { add: aw, rem: rw }
+    CountWidths { add: aw, rem: rw, largest }
 }
 
-priv fn bar_cells(added: u64, removed: u64) -> (u64, u64) {
+/// How many of the bar's cells a file fills: all of them for the largest change in the document,
+/// a share of that for the rest, split between additions and removals.
+priv fn bar_cells(added: u64, removed: u64, largest: u64) -> (u64, u64) {
     let total = added + removed
-    if total == 0 { return (0, 0) }
-    let ac = (added * BAR_CELLS + total / 2) / total
+    if total == 0 || largest == 0 { return (0, 0) }
+    let filled = std.num.clamp((total * BAR_CELLS + largest / 2) / largest, 1, BAR_CELLS)
+    if added > 0 && removed > 0 { filled = std.num.max(filled, 2) }
+    let ac = (added * filled + total / 2) / total
     if added > 0 && ac == 0 { ac = 1 }
-    if removed > 0 && ac >= BAR_CELLS { ac = BAR_CELLS - 1 }
-    let rc = BAR_CELLS - ac
-    (ac, rc)
+    if removed > 0 && ac >= filled { ac = filled - 1 }
+    (ac, filled - ac)
 }
 
 priv fn draw_filestat(
@@ -1198,7 +1176,7 @@ priv fn draw_filestat(
         let _ = draw_counts_at(mut g, t, counts_x, y, counts_right, cw.add, cw.rem, f.added.to_u64(), f.removed.to_u64(), bg)
     }
     if bar_x >= x && bar_x + BAR_CELLS <= right {
-        let (ac, rc) = bar_cells(f.added.to_u64(), f.removed.to_u64())
+        let (ac, rc) = bar_cells(f.added.to_u64(), f.removed.to_u64(), cw.largest)
         for j in 0..BAR_CELLS {
             if j < ac + rc {
                 let style = if j < ac { on(t.added, bg) } else { on(t.removed, bg) }
@@ -1999,7 +1977,7 @@ priv fn draw_blame_row(
     let line = d.blame[idx]
     let x = r.x + 2
     let right = r.x + r.w
-    let attr: u64 = if d.width < 90 { 18 } else { 30 }
+    let attr: u64 = if d.width < 80 { 18 } else { 30 }
     let gcols = cols.gutter
     let digits = if gcols > attr + 2 { gcols - attr - 2 } else { 0 }
     let text_x = std.num.min(x + gcols, right)

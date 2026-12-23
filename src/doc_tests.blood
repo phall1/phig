@@ -302,8 +302,8 @@ test "gutter_cols and text_cols match unified, split, source and blame formulas"
     assert d.gutter_cols() == 2 * (nw + 1) + 2
     assert d.text_cols() == 120 - d.gutter_cols()
     d.layout(120, Look { split: true })
-    assert d.gutter_cols() == 2 * (nw + 3) + 1
-    assert d.text_cols() == (120 - d.gutter_cols()) / 2
+    assert d.gutter_cols() == nw + 3
+    assert d.text_cols() == (120 - 1) / 2 - d.gutter_cols()
     // Below 100 columns split does not apply.
     d.layout(99, Look { split: true })
     assert d.gutter_cols() == 2 * (nw + 1) + 2
@@ -648,7 +648,7 @@ test "zero dimensions, loading and empty diffs never trap" {
         assert d.top <= d.cursor || (d.rows.len() == 0 && d.top == 0 && d.cursor == 0)
         // No interaction can upset the empty document.
         assert d.file_at(0) is .None
-        assert d.place() is .None
+        assert d.place() is .None || d.subject is .File { .. } || d.subject is .Blame { .. }
     }
 }
 

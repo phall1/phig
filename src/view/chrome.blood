@@ -141,9 +141,9 @@ priv fn header_fields(a: phig.app.App, ascii: bool) -> Vec<HeaderField> {
     let out: Vec<HeaderField> = []
     let repo = last_component(a.repo.root.display)
     if !repo.is_empty() {
-        out.push(HeaderField { kind: .Repo, text: repo, priority: 6 })
+        out.push(HeaderField { kind: .Repo, text: repo, priority: 5 })
     }
-    out.push(HeaderField { kind: .Branch, text: branch_text(a), priority: 5 })
+    out.push(HeaderField { kind: .Branch, text: branch_text(a), priority: 6 })
     let sync = sync_text(a, ascii)
     if !sync.is_empty() {
         out.push(HeaderField { kind: .Sync, text: sync, priority: 3 })
@@ -228,18 +228,15 @@ priv fn layout_tabs(a: phig.app.App, width: u64) -> Vec<TabSlot> {
     if width == 0 || a.select is .Some(_) { return slots }
     let active_idx = tab_index(a.tab)
     let levels: [u8; 5] = [2, 2, 2, 2, 2]
-    let right_w = fields_width(header_fields(a, false).view_of())
-    for offset in 0..5 {
-        if header_fits(a, levels, right_w, width) { break }
-        let idx = 4 - offset
-        if idx == active_idx { continue }
-        if levels[idx] == 2 { levels[idx] = 1 }
+    // Names matter more than where we are, so only the branch is held back for the right side.
+    let right_w = phig.view.paint.width(branch_text(a))
+    if !header_fits(a, levels, right_w, width) {
+        for i in 0..5 { if i != active_idx { levels[i] = 1 } }
     }
     for offset in 0..5 {
         if header_fits(a, levels, right_w, width) { break }
         let idx = 4 - offset
-        if idx == active_idx { continue }
-        if levels[idx] == 1 { levels[idx] = 0 }
+        if idx != active_idx { levels[idx] = 0 }
     }
     if levels[active_idx] == 2 && phig.view.paint.width(tab_label(a, a.tab)) > width {
         levels[active_idx] = 1

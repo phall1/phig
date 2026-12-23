@@ -73,6 +73,6 @@ pub fn App.choose(mut a: App, move p: Picker) {
             a.docs[i].go_file(index.to_u32(), a.doc_height())
             a.focus = .Doc
         }
-        .CompareWith => a.compare_from(a.refs.refs[index].commit().hex())
+        .CompareWith => a.compare_from(a.refs.refs[index].rev())
     }
 }

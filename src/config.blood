@@ -250,6 +250,15 @@ priv fn want_bool(move v: toml.Value, at: Where, section: str, key: str) -> bool
     }
 }
 
+/// A boolean, or phig 1's names for the same two choices.
+priv fn want_clipboard(move v: toml.Value, at: Where) -> bool fails { Error } {
+    match move v {
+        .Bool(b) => b,
+        .Str(s) => if s == "osc52" { true } else if s == "off" { false } else { fail enum_error(at, "ui.clipboard", "true or false (or \"osc52\" or \"off\")", s) },
+        other => fail type_error(at, "ui", "clipboard", "a boolean", other),
+    }
+}
+
 priv fn want_int(move v: toml.Value, at: Where, section: str, key: str) -> i64 fails { Error } {
     match move v {
         .Int(n) => n,
@@ -289,7 +298,7 @@ priv fn parse_ui(mut config: Config, at: Where, move entries: Vec<toml.Entry>) f
         } else if key == "mouse" {
             config.mouse = want_bool(move value, at, "ui", "mouse")?
         } else if key == "clipboard" {
-            config.clipboard = want_bool(move value, at, "ui", "clipboard")?
+            config.clipboard = want_clipboard(move value, at)?
         } else if key == "syntax" {
             config.syntax = want_bool(move value, at, "ui", "syntax")?
         } else if key == "date" {
@@ -460,6 +469,8 @@ priv fn parse_keys(mut config: Config, at: Where, move entries: Vec<toml.Entry>)
     for e in move entries {
         let toml.Entry { key, value } = e
         let action: str = key
+        // phig 1's separate "parent directory" action; `back` does that now.
+        if action == "ascend" { continue }
         let text_key: str = want_str(move value, at, "keys", action)?
         let line: u64 = find_line(at.text, "keys", action)
         keys.push((action, text_key))

@@ -19,7 +19,8 @@ pub struct Bindings {
 
 priv const MOD_KEY_MASK: u8 = CTRL | ALT | SHIFT
 
-/// Folds SHIFT into the typed character for letters, as terminal events report them, and makes
+/// Drops SHIFT where the typed character already shows it (`J`, `?`, `{`: the Kitty encoding sends
+/// both), and makes
 /// Ctrl chords the lowercase letter plus CTRL under both legacy and Kitty encodings.
 priv fn normalize_key(k: Key) -> Key {
     let c: u32 = k.code
@@ -38,7 +39,8 @@ priv fn normalize_key(k: Key) -> Key {
         }
         return Key { code: c, mods: k.mods & (CTRL | ALT) }
     }
-    k
+    if c <= ' ' || is_named(c) { return k }
+    Key { code: c, mods: k.mods & (CTRL | ALT) }
 }
 
 priv fn modifier_flag(part: str) -> Option<u8> {

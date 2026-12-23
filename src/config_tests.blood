@@ -302,3 +302,12 @@ test "init creates real parent directories and writes atomically" {
         assert phig.config.load(Option<str>.Some(path.clone()), false)?.path == Option<str>.Some(path)
     }
 }
+
+test "a phig 1 configuration still loads" {
+    let c = phig.config.parse("version = 1\n[ui]\npreview = true\nclipboard = \"osc52\"\n[theme]\nselection_bg = \"reset\"\n[keys]\nascend = \"u\"\nquit = \"Q\"\n", "cfg.toml")?
+    assert c.clipboard && c.theme.selection_bg == "reset"
+    assert c.keys.len() == 1 && c.keys[0].0 == "quit"
+    let off = phig.config.parse("version = 1\n[ui]\nclipboard = \"off\"\n", "cfg.toml")?
+    assert !off.clipboard
+    assert parse_error("version = 1\n[ui]\nclipboard = \"on\"\n") == "cfg.toml:3: ui.clipboard must be true or false (or \"osc52\" or \"off\"), not \"on\""
+}

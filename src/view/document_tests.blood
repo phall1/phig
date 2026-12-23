@@ -376,7 +376,7 @@ test "title: compare labels, working sides and file path labels" {
     ])
     exact.cursor = 99
     draw(mut g, exact, a, s, phig.layout.Rect { x: 0, y: 0, w: 70, h: 1 }, true)
-    assert std.text.trim_end(row_span(g, 2, 68, 0)) == "main → feature"
+    assert std.text.trim_end(row_span(g, 2, 68, 0)) == "main → feature  exactly"
     assert terminal.cell_style(g, 2, 0) == s.theme.strong
     assert terminal.cell_style(g, 7, 0) == s.theme.muted
     assert terminal.cell_style(g, 9, 0) == s.theme.strong
@@ -386,7 +386,7 @@ test "title: compare labels, working sides and file path labels" {
     ])
     merged.cursor = 99
     draw(mut g, merged, a, s, phig.layout.Rect { x: 0, y: 1, w: 70, h: 1 }, true)
-    assert std.text.trim_end(row_span(g, 2, 68, 1)) == "merge base of main and feature → feature"
+    assert std.text.trim_end(row_span(g, 2, 68, 1)) == "main → feature  since they split (merge-base)"
 
     let w1 = make_doc(move .Working { path: .None, side: phig.git.Side.All }, 68, [
         phig.doc.Row { kind: .Title },
@@ -628,8 +628,8 @@ test "file stat: change letter, path, compressed rename, right-aligned counts an
     assert terminal.cell_style(g, 4, 1) == s.theme.muted
     assert terminal.cell_style(g, 16, 1) == s.theme.text
     assert row_span(g, 63, 6, 1) == "+ 1 −0"
-    assert row_span(g, 70, 10, 1) == "██████████"
-    assert terminal.cell_style(g, 79, 1) == s.theme.added
+    assert row_span(g, 70, 10, 1) == "█         "
+    assert terminal.cell_style(g, 70, 1) == s.theme.added
 
     assert row_span(g, 2, 1, 2) == "D"
     assert terminal.cell_style(g, 2, 2) == s.theme.removed
@@ -1160,13 +1160,15 @@ test "loading and failed documents leave the pane to the blank helper instead of
     d.loading = true
     let g = terminal.new_grid(80, 2)
     draw(mut g, d, a, s, phig.layout.Rect { x: 0, y: 0, w: 80, h: 2 }, true)
-    assert std.text.trim_end(row_span(g, 2, 78, 0)) == ""
+    assert row_span(g, 0, 80, 0).trim() == "Loading"
+    assert row_span(g, 0, 80, 1).trim() == ""
 
     d.loading = false
     d.failure = .Some(phig.git.Failure { kind: .Io, what: "read history", detail: "boom" })
     let g2 = terminal.new_grid(80, 2)
     draw(mut g2, d, a, s, phig.layout.Rect { x: 0, y: 0, w: 80, h: 2 }, true)
-    assert std.text.trim_end(row_span(g2, 2, 78, 0)) == ""
+    assert !row_span(g2, 0, 80, 0).contains("Hidden") && !row_span(g2, 0, 80, 1).contains("Hidden")
+    assert row_span(g2, 0, 80, 1).trim() == "boom"
 }
 
 test "drawing into a non-origin rect stays inside it and handles wide characters" {
@@ -1355,7 +1357,7 @@ test "ascii glyphs and monochrome split fallbacks" {
     cmp.cursor = 99
     let g = terminal.new_grid(42, 1)
     draw(mut g, cmp, a, sa, phig.layout.Rect { x: 0, y: 0, w: 42, h: 1 }, true)
-    assert std.text.trim_end(row_span(g, 2, 40, 0)) == "a > b"
+    assert std.text.trim_end(row_span(g, 2, 40, 0)) == "a > b  exactly"
 
     let d = make_doc(move .Commit { rev: "HEAD", parent: 0, title: "" }, 18, [
         phig.doc.Row { kind: .File, a: 0 },

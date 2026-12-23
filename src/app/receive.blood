@@ -21,10 +21,14 @@ priv fn App.accept_loaded(mut a: App, slot: Slot, move loaded: phig.git.Loaded) 
     match move loaded {
         .History { commits, more } => a.accept_history(move commits, more)
         .Refs { refs } => {
-            let kept = if a.refs.cursor.at < a.refs.refs.len() { a.refs.refs[a.refs.cursor.at].full.clone() } else { phig.domain.Path.of([]) }
+            let kept: Option<phig.domain.Path> = if a.refs.cursor.at < a.refs.refs.len() { .Some(a.refs.refs[a.refs.cursor.at].full.clone()) } else { .None }
             a.refs.refs = refs
             a.refs.feed = loaded_feed()
-            if a.refs.refs.find_index({ r => r.full == kept }) is .Some(i) { a.refs.cursor.at = i }
+            let rest = match kept {
+                .Some(name) => a.refs.refs.find_index({ r => r.full == name })
+                .None => a.refs.refs.find_index({ r => r.is_head })
+            }
+            if rest is .Some(i) { a.refs.cursor.at = i }
             a.refill_picker()
         }
         .Status { status } => a.accept_status(move status)

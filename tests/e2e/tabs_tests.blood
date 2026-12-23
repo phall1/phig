@@ -84,12 +84,12 @@ test "changes: Enter opens the diff and d switches between staged and unstaged s
         let (x, y) = s.expect_find("mixed.txt")?
         s.click(x, y)
         s.key("enter")
-        let first_index: u64 = match s.wait_any(["staged mixed token", "unstaged mixed token"], 3000u64) {
+        let first_index: u64 = match s.wait_any(["+ staged mixed token", "+ unstaged mixed token"], 3000u64) {
             .Some(i) => i,
             .None => fail failure_for(s, "opening mixed.txt showed neither staged nor unstaged content"),
         }
-        let first_token: str = if first_index == 0u64 { "staged mixed token" } else { "unstaged mixed token" }
-        let other_token: str = if first_index == 0u64 { "unstaged mixed token" } else { "staged mixed token" }
+        let first_token: str = if first_index == 0u64 { "+ staged mixed token" } else { "+ unstaged mixed token" }
+        let other_token: str = if first_index == 0u64 { "+ unstaged mixed token" } else { "+ staged mixed token" }
         s.expect_text(first_token, 1000u64)?
 
         s.key("d")

@@ -118,3 +118,13 @@ priv fn matches_fold(hay: [u8], needle: [u8], at: u64) -> bool {
 }
 
 pub fn contains_fold(hay: str, needle: str) -> bool { find_fold(std.bytes.of_str(hay), std.bytes.of_str(needle), 0) is .Some(_) }
+
+/// A revision as people say it: object IDs cut to eight digits, branch and tag names without
+/// their `refs/` families.
+pub fn rev_name(rev: str) -> str {
+    for family in ["refs/heads/", "refs/remotes/", "refs/tags/"] {
+        if rev.starts_with(family) { return visible(std.bytes.of_str(rev[family.len()..])) }
+    }
+    if rev.len() >= 12 && std.bytes.of_str(rev).all({ b => (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') }) { return rev[..8].clone() }
+    visible(std.bytes.of_str(rev))
+}

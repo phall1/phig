@@ -279,7 +279,7 @@ priv fn App.open_in_list(mut a: App) {
 
 priv fn App.open_ref(mut a: App, at: u64) {
     let r = a.refs.refs[at]
-    let range = head_range(r.commit().hex())
+    let range = head_range(r.rev())
     let label = r.short.display.clone()
     a.walk(move range, move label, [])
 }

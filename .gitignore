@@ -7,7 +7,7 @@
 *.gate.lock*
 
 # Blood store and local build output
-/.blood/
+.blood/
 /target/
 /dist/
 __pycache__/

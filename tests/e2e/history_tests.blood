@@ -18,7 +18,7 @@ test "startup shows only history; Enter opens the commit beside the list at 140 
 
         s.key("enter")
         s.expect_text("known changed line", 3000u64)?
-        s.expect_text("@@", 1500u64)?
+        s.expect_text("line 1", 1500u64)?
         // 140 columns: the list remains visible next to the open commit.
         s.expect_text("second commit", 1000u64)?
 
@@ -30,7 +30,7 @@ test "startup shows only history; Enter opens the commit beside the list at 140 
         s.key("esc")
         s.expect_text("second commit", 3000u64)?
         s.expect_gone("known changed line", 3000u64)?
-        s.expect_gone("@@", 1500u64)?
+        s.expect_gone("line 1", 1500u64)?
 
         s.key("q")
         s.expect_exit(0u64, 5000u64)?
@@ -225,13 +225,13 @@ test "T opens the changed-file tree and Esc returns to the patch" {
         s.expect_text("navigation commit", 5000u64)?
         s.key("enter")
         s.expect_text("first hunk marker", 3000u64)?
-        s.expect_no_text("other.txt")?
+        s.expect_text("base commit", 1500u64)?
 
         s.key("T")
-        s.expect_text("big.txt", 1500u64)?
+        s.expect_gone("base commit", 2000u64)?
         s.expect_text("other.txt", 1500u64)?
         s.key("esc")
-        s.expect_gone("other.txt", 2000u64)?
+        s.expect_text("base commit", 2000u64)?
         s.expect_text("first hunk marker", 1500u64)?
     }
 }

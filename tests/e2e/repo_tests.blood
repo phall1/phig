@@ -64,6 +64,8 @@ test "bare repository opens its history" {
         s.key("enter")
         s.expect_text("bare commit line", 3000u64)?
         s.key("q")
+        s.expect_gone("bare commit line", 3000u64)?
+        s.key("q")
         s.expect_exit(0u64, 5000u64)?
         s.expect_restored()?
     }

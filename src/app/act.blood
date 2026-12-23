@@ -292,7 +292,7 @@ priv fn App.current_rev(a: App) -> Option<Mark> {
     if a.tab is .Refs {
         if at >= a.refs.refs.len() { return .None }
         let name = a.refs.refs[at].short.display.clone()
-        return .Some(Mark { rev: a.refs.refs[at].commit().hex(), label: name })
+        return .Some(Mark { rev: a.refs.refs[at].rev(), label: name })
     }
     if a.tab is .Stashes || !(a.tab is .History) { return .None }
     let .Some(i) = a.commit_at(at) else { return .None }
