@@ -355,7 +355,7 @@ directory or opens a file.
 | `{`, `(` | `previous-file` | Previous changed file. |
 | `]` | `next-hunk` | Next change. |
 | `[` | `previous-hunk` | Previous change. |
-| `f` | `file-picker` | Jump to a changed file with a picker. |
+| `f` | `file-picker` | With a diff open, jump to a changed file. Otherwise find any file in the revision on screen. |
 | `T` | `toggle-diff-tree` | Show or hide the changed-file tree. |
 | `a` | `fold` | Fold or unfold the file or tree node at the cursor. |
 | `-` | `diff-tree-collapse-all` | Fold everything. |

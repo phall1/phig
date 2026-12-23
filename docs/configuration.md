@@ -72,7 +72,7 @@ and `[keys]`.
 | `algorithm` | `"histogram"` | `"myers"`, `"minimal"`, `"patience"`, `"histogram"` | Git diff algorithm. |
 | `whitespace` | `"show"` | `"show"`, `"ignore-all"`, `"ignore-space-change"`, `"ignore-eol"` | Whitespace handling. The ignore values pass Git's matching flag and keep patch rows aligned with the filtered diff. |
 | `view` | `"unified"` | `"unified"`, `"split"` | Initial patch layout. `S` toggles it at runtime. Side-by-side is used only when the document text area is at least 100 columns wide; otherwise it stays unified until there is room or `F` gives the document full width. |
-| `wrap` | `true` | `true`, `false` | Wrap long patch, source, and blame lines into continuation rows. `W` toggles it at runtime. With wrapping off, long lines clip with an ellipsis. Commit message bodies always soft-wrap. |
+| `wrap` | `true` | `true`, `false` | Wrap long patch, source, and blame lines into continuation rows, at a space where one is near. `W` toggles it at runtime. With wrapping off, long lines clip with an ellipsis. Commit message bodies always soft-wrap. |
 
 ## `[compare]`
 
@@ -176,12 +176,10 @@ differences to know:
 - `ui.mouse` now defaults to `true`. Set `ui.mouse = false` if you relied on
   mouse capture being off. Mouse capture also turns off when the alternate
   screen is off.
-- The removed action name `ascend` is ignored in `[keys]`. Other removed action
-  names from phig 1 (`diff-tree-collapse`, `diff-tree-expand`, and `retry`) are
-  not recognized in `[keys]`; remove those lines if present. Current names are
-  listed in [reference.md](reference.md#interactive-keys).
+- Action names phig 1 had and phig 2 does not (`ascend`, `diff-tree-collapse`,
+  `diff-tree-expand`, and `retry`) are ignored in `[keys]`.
 - `"reset"` is accepted in theme color fields such as `theme.selection_bg`.
-- Unknown fields, unknown action names other than `ascend`, invalid values, and
+- Unknown fields, action names phig never had, invalid values, and
   key conflicts still fail validation with exit 2.
 
 Configuration never enables Git mutation, repository-controlled helpers,

@@ -51,6 +51,8 @@ Run `phig` inside a repository. Startup shows only the history list.
   the selected commit ID or path.
 - When the working tree is dirty, the first history row is
   `Uncommitted changes` with its changed-file count; `Enter` opens its diff.
+- `f` finds any file: type part of its path. With a diff open it jumps between
+  the changed files.
 - `F` gives the open document full width. `S` toggles side-by-side patches when
   the document has at least 100 columns. `T` opens the changed-file tree.
 

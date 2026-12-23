@@ -43,8 +43,8 @@ version such as `2.0.0` or `v2.0.0`. The installer validates the version,
 downloads `phig-cli-<target>.tar.xz` and its `.sha256` sidecar over TLS, verifies
 the SHA-256 checksum, extracts only `phig`, and atomically replaces
 `$install_dir/phig`. `--prefix DIR` installs into `DIR/bin`. Without `--prefix`,
-the installer uses its built-in user bin directory; pass `--prefix` when you
-want a fixed destination. `--yes` is accepted for non-interactive scripts; the
+it installs into `~/.local/bin`, or into `~/.cargo/bin` when an earlier phig is
+already there. `--yes` is accepted for non-interactive scripts; the
 installer never prompts. It never uses sudo and is safe to rerun to update.
 `install.sh --help` has no side effects.
 

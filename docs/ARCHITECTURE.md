@@ -33,15 +33,21 @@ CLI / config / launch
 | `phig.domain` | `src/domain.blood` | Byte-preserving repository records and identities. No terminal, Git, or JSON types. |
 | `phig.git` | `src/git.blood`, `src/git/{ops,process,parse,patch}.blood` | Repository discovery, Git argument construction, process supervision, output parsers, and patch parsing into typed records. |
 | `phig.app` | `src/app.blood`, `src/app/*.blood` | Pure state machine: tabs, lists, documents, focus, overlays, selection mode, search, pickers, hints, effect requests, and stale-answer handling. |
-| `phig.doc` | `src/doc.blood` | One-row document model, layout, wrapping, navigation, folds, anchors, search, and place lookup. |
+| `phig.doc` | `src/doc.blood`, `src/doc/*.blood` | One-row document model, layout, wrapping, navigation, folds, anchors, search, and place lookup. |
 | `phig.filetree`, `phig.graph`, `phig.words`, `phig.fuzzy_rank` | `src/{filetree,graph,words,fuzzy_rank}.blood` | Changed-file tree, commit graph layout, changed-word spans, and fuzzy ranking. |
 | `phig.text`, `phig.highlight` | `src/{text,highlight}.blood` | Escaping repository bytes into safe display text, ages, and file-extension language lookup. |
 | `phig.pool` | `src/pool.blood` | Three workers, per-slot newest-ticket board, cancellation predicate, and answer channel. |
 | `phig.term` | `src/term.blood` | Terminal host lifecycle, input decoding and bursts, timers, signals, resize, job dispatch, answer draining, and frame presentation. |
-| `phig.view` | `src/view.blood`, `src/view/{paint,chrome,history,lists,document,overlay}.blood` | Pure rendering of the header, footer, lists, documents, and overlays into a `terminal.Grid`. |
+| `phig.view` | `src/view.blood`, `src/view/{paint,chrome,history,lists,document,overlay}.blood`, `src/view/document/*.blood` | Pure rendering of the header, footer, lists, documents, and overlays into a `terminal.Grid`. |
 | `phig.layout`, `phig.theme` | `src/{layout,theme}.blood` | Pane rectangles for a terminal size and resolved colors and glyphs for a theme, color depth, and ASCII choice. |
 | `phig.protocol` | `src/protocol.blood`, `src/protocol/encode.blood` | `phig/1` snapshot and selection encoding plus target loading. Encoders are pure. |
 | `phig.manpage`, `phig.selfupdate` | `src/{manpage,selfupdate}.blood` | roff manual pages from the shared command docs, and explicit release checks and updates. |
+
+The website in `site/` is a second package that depends on this one. Its
+programs record Git's answers about a repository (`capture`), write the page
+(`page`), and run `phig.app` and `phig.view` in the browser as WebAssembly
+(`demo`), which works because neither needs anything from the outside. `just
+site` writes `site/dist`; see [site/README.md](../site/README.md).
 
 The package manifest `package.blood` pins the Blood compiler commit and the
 Blood packages it uses: `terminal`, `ui.tokens`, `fuzzy`, `syntax`, and `toml`.

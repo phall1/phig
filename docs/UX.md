@@ -301,6 +301,13 @@ path and `+N −M` counts. `Enter` unfolds the file if needed, jumps to its
 banner, and moves focus to the document. If the document has no diff, `f`
 shows a notice.
 
+### File finder
+
+`f` with no diff open lists every file in the revision on screen: the one the
+Files tab shows, the highlighted commit's, or HEAD for uncommitted changes. Type
+part of a path and press `Enter` to open that file. The picker opens at once and
+fills when Git answers; the list is kept until `R` reloads.
+
 ### Compare picker
 
 `c` without a mark opens a picker of refs. Rows show the ref name and kind

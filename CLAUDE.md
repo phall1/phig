@@ -58,30 +58,41 @@ This protocol applies when ending a Beads implementation workflow. It is subordi
 <!-- END BEADS INTEGRATION -->
 
 
-## Build & Test
+## Build and validation
 
 ```bash
-just check      # format, clippy, tests, and doc tests
-just security   # dependency advisory/license/source policy
-just run --help # run the development binary
+just check      # pins, Blood check, lint, and unit tests
+just lint-shell # shellcheck install.sh and scripts
+just build      # target/release/phig with the pinned Blood compiler
+PHIG_BIN="$PWD/target/release/phig" just e2e
+just bench      # release benchmark against scripts/benchmark.py
 ```
 
-## Architecture Overview
+`scripts/toolchain.sh` prints the pinned compiler wrapper used by the justfile.
+Set `B=$(scripts/toolchain.sh)` and use `"$B" check` or
+`"$B" test src/<name>_tests.blood` for a focused run.
 
-Phig is a Rust/Ratatui terminal Git browser. The terminal thread owns a
-functional app reducer and never blocks on Git. A bounded worker layer invokes
-the installed Git with explicit argv and returns typed domain records. TUI,
-configuration, and machine JSON are adapters around the same core. Read
-`docs/PRODUCT.md`, `docs/ARCHITECTURE.md`, and `docs/UX.md` before changing
-product or architectural boundaries.
+## Architecture
 
-## Conventions & Patterns
+Phig is a Blood terminal Git browser. The terminal thread owns a pure reducer
+and never waits on Git. Three worker tasks run the installed Git with explicit
+argument vectors and return typed records. Effectful modules name their
+services with `needs`; the application core, document model, actions, keys,
+layout, and protocol encoders declare none. TUI, configuration, CLI, and
+machine JSON are adapters around the same core. Read `docs/PRODUCT.md`,
+`docs/ARCHITECTURE.md`, and `docs/UX.md` before changing product or
+architectural boundaries.
+
+## Project rules
 
 - Preserve the small read-only inspection product boundary; do not add Git
   mutation or embedded agent behavior without a new approved design.
 - Never invoke Git through a shell or render repository control characters
-  directly.
+  directly; use the visible-text helpers and explicit argv.
 - Keep machine-mode stdout byte-clean; diagnostics belong on stderr.
 - Keep TUI coordinates out of domain and protocol types.
 - Add parser/reducer tests and an integration or UI-path test for behavior.
-- Use semantic actions for keybindings and command-palette entries.
+- Use semantic actions from `src/actions.blood` for keybindings and
+  command-palette entries.
+- Run builds and checks through the pinned Blood compiler
+  (`scripts/toolchain.sh`); do not rely on an unpinned `blood` from `PATH`.

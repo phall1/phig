@@ -159,10 +159,12 @@ if [ -n "$prefix" ]; then
   install_dir=$prefix/bin
 elif [ -n "${PHIG_CLI_UNMANAGED_INSTALL-}" ]; then
   install_dir=$PHIG_CLI_UNMANAGED_INSTALL
-elif [ -n "${CARGO_HOME-}" ]; then
-  install_dir=$CARGO_HOME/bin
-elif [ -n "${HOME-}" ]; then
+elif [ -n "${CARGO_HOME-}" ] && [ -x "$CARGO_HOME/bin/phig" ]; then
+  install_dir=$CARGO_HOME/bin # where earlier installers put it
+elif [ -n "${HOME-}" ] && [ -x "$HOME/.cargo/bin/phig" ]; then
   install_dir=$HOME/.cargo/bin
+elif [ -n "${HOME-}" ]; then
+  install_dir=$HOME/.local/bin
 else
   echo "install.sh: HOME is unset; pass --prefix DIR" >&2
   exit 1

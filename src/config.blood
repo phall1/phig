@@ -463,14 +463,16 @@ priv fn parse_theme(mut config: Config, at: Where, move entries: Vec<toml.Entry>
     }
 }
 
+/// Actions phig 1 had that other keys do now; old files naming them still load.
+priv const RETIRED: [str; 4] = ["ascend", "diff-tree-collapse", "diff-tree-expand", "retry"]
+
 priv fn parse_keys(mut config: Config, at: Where, move entries: Vec<toml.Entry>) fails { Error } {
     let keys: Vec<(str, str)> = Vec.with_capacity(entries.len())
     let lines: Vec<u64> = Vec.with_capacity(entries.len())
     for e in move entries {
         let toml.Entry { key, value } = e
         let action: str = key
-        // phig 1's separate "parent directory" action; `back` does that now.
-        if action == "ascend" { continue }
+        if RETIRED.contains(action) { continue }
         let text_key: str = want_str(move value, at, "keys", action)?
         let line: u64 = find_line(at.text, "keys", action)
         keys.push((action, text_key))

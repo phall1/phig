@@ -2,8 +2,8 @@
 
 GitHub Releases are the distribution authority. The version is
 `package.blood`'s `version:` field and `src/cli.blood`'s `VERSION` constant.
-`.github/workflows/release-tag.yml` watches `main`: when the version has no
-`vX.Y.Z` tag yet, it verifies the two files agree and pushes the tag using
+Nothing is released by merging. Running `.github/workflows/release-tag.yml` by
+hand checks that the two agree and pushes the `vX.Y.Z` tag with
 `RELEASE_PLEASE_TOKEN` (tags pushed with `GITHUB_TOKEN` do not start other
 workflows). Pushing a `v*` tag runs `.github/workflows/release.yml`.
 
@@ -25,7 +25,7 @@ The build jobs use the Blood compiler pinned by `blood.rev`, built from source
 by `scripts/toolchain.sh` with the checksummed v0.0.19 seed. CI and Release
 cache `~/.cache/phig/toolchains` and `~/.cache/phig/sources` keyed by
 `blood.rev`. `scripts/check-pins.sh` fails if `blood.rev` and the `rev:` pins
-in `package.blood` disagree.
+in the package files disagree.
 
 The workflow creates the GitHub Release, uploads any missing assets, and never
 replaces an existing asset. `notify-tap.yml` follows a successful Release run
@@ -36,9 +36,10 @@ fifteen-minute poll is the backup if the dispatch is skipped.
 
 1. Change `version:` in `package.blood` and `VERSION` in `src/cli.blood`, update
    `CHANGELOG.md`, and merge to `main`.
-2. Wait for `release-tag` to push `vX.Y.Z`, then for the Release workflow:
+2. Run `release-tag`, then wait for the Release workflow:
 
    ```sh
+   gh workflow run release-tag.yml --repo phall1/phig --ref main
    gh release view vX.Y.Z --repo phall1/phig
    gh release download vX.Y.Z --repo phall1/phig --dir /tmp/phig-release
    (cd /tmp/phig-release && shasum -a 256 -c phig-cli-aarch64-apple-darwin.tar.xz.sha256)

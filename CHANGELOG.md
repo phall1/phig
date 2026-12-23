@@ -13,6 +13,9 @@ All notable changes to phig are documented here. The format follows
 - Mouse clicks and wheel scrolling are on by default when the alternate screen is active: click header tabs, list and document rows, picker choices, and scroll the pane under the pointer. `--no-alt-screen` or `ui.mouse = false` turns mouse capture off.
 - History shows an `Uncommitted changes` row with the changed-file count above the newest commit when the working tree is dirty. `Enter` opens the combined working-tree diff.
 - New actions and default keys: `o` opens the whole file at the current line, `H` walks the file's history, `W` toggles line wrapping, `a` folds the file at the cursor, `R`/`F5` reloads from Git, `h`/`l` go back/open, `Ctrl+P` opens the command palette, `Ctrl+F`/`Ctrl+B` page down/up, and `1` through `5` select views.
+- `f` with no diff open finds any file in the revision on screen: type part of a path and press `Enter`.
+- Long lines wrap at a space where one is near, not in the middle of a word.
+- A website, <https://phig.phall.io>, where the same program runs in the page.
 - Additional default aliases: `|` for side by side, `)` and `(` for next/previous file, and `=` for unfold all.
 - Diff review additions: per-file stat rows with change bars before multi-file patches, foldable file banners (`a`, `-`, `+`, `=`), a sticky file banner while scrolling inside a file, and `W` wrapping for patch, source, and blame lines.
 
@@ -39,7 +42,8 @@ All notable changes to phig are documented here. The format follows
 
 ### Upgrade notes
 
-- A phig 1 configuration file with `version = 1` still loads. `ui.preview` is accepted and ignored. `ui.clipboard` accepts booleans as well as `"osc52"` and `"off"`. `[keys] ascend` is ignored. Other removed action names from phig 1 (`diff-tree-collapse`, `diff-tree-expand`, and `retry`) must be removed from `[keys]` or validation exits 2.
+- `install.sh` now installs into `~/.local/bin` unless `~/.cargo/bin` (or `$CARGO_HOME/bin`) already holds phig. `--prefix` still chooses another place.
+- A phig 1 configuration file with `version = 1` still loads. `ui.preview` is accepted and ignored. `ui.clipboard` accepts booleans as well as `"osc52"` and `"off"`. `[keys]` entries for actions that no longer exist (`ascend`, `diff-tree-collapse`, `diff-tree-expand`, and `retry`) are ignored.
 - Set `ui.mouse = false` if you relied on mouse capture being off, or `ui.alternate_screen = false` to stay on the normal screen and keep scrollback.
 - Scripts using `snapshot`, `select`, `version --json`, commands, options, or exit codes need no changes. `phig/1` output and fixtures are unchanged from phig 1.
 - Update custom keybindings that relied on `Tab`/`Shift-Tab` stepping files or `Esc` quitting at the root. `docs/reference.md` lists every action and its current default keys.
