@@ -1,0 +1,1625 @@
+/// The phig command line: argv parsing, the one-screen help, and shell completion scripts.
+///
+/// `parse` takes the arguments after the program name, exactly as `std.os.args_bytes()` returns
+/// them, and either answers one `Request` or fails with a complete `Usage` message. Path operands
+/// after a literal `--` keep their raw bytes; every other argument must be UTF-8.
+namespace phig.cli
+
+/// The release version named by `--version`, `version` and the manual pages.
+pub const VERSION: str = "2.0.0"
+
+/// The program name people type.
+pub const NAME: str = "phig"
+
+/// Why parsing stopped without a request: help, version or a usage error.
+///
+/// `text` is complete, ends in a newline, and belongs on stdout when `code == 0` and stderr when
+/// `code == 2`.
+@derive(Eq, Show)
+pub struct Usage {
+    pub text: str
+    pub code: u8
+}
+
+/// One row of help or manual text: the left column and what it does.
+pub struct HelpItem {
+    pub name: str
+    pub about: str
+}
+
+/// One command's public description, shared by help, completions and the manual pages.
+pub struct CommandDoc {
+    /// Space-separated words below the root (`"snapshot log"`), empty for `phig` itself.
+    pub path: str
+    /// Manual page base name (`"phig-snapshot-log"`).
+    pub file: str
+    /// Uppercase manual title (`"PHIG-SNAPSHOT-LOG"`).
+    pub title: str
+    pub usage: str
+    pub about: str
+    pub details: str
+    pub arguments: Vec<HelpItem>
+    pub options: Vec<HelpItem>
+    pub commands: Vec<HelpItem>
+    pub examples: Vec<HelpItem>
+}
+
+/// What the interactive browser opens on.
+pub enum Start {
+    Log { range: phig.domain.Range }
+    Show { rev: str, paths: Vec<phig.domain.Path> }
+    Compare { base: Option<str>, head: str, paths: Vec<phig.domain.Path> }
+    Diff { left: str, right: str, paths: Vec<phig.domain.Path> }
+    Refs
+    Status
+    Tree { rev: str, path: Option<phig.domain.Path> }
+    Blame { rev: str, path: phig.domain.Path }
+    Stash
+    /// A bare word the caller resolves as a revision, range or path.
+    Guess { word: str }
+}
+
+/// What a `snapshot` request captures.
+pub enum Target {
+    Log { range: phig.domain.Range }
+    Show { rev: str, paths: Vec<phig.domain.Path> }
+    Compare { base: Option<str>, head: str, paths: Vec<phig.domain.Path> }
+    Diff { left: str, right: str, paths: Vec<phig.domain.Path> }
+    Refs
+    Status
+    Tree { rev: str, path: Option<phig.domain.Path> }
+    Blame { rev: str, path: phig.domain.Path }
+    Stash
+}
+
+/// What the command line asks phig to do.
+pub enum Command {
+    Browse { view: Start }
+    Snapshot { target: Target, offset: u64 }
+    Select {
+        kind: phig.app.SelectKind
+        json: bool
+        rev: str
+        base: Option<str>
+        paths: Vec<phig.domain.Path>
+    }
+    ConfigPath
+    ConfigInit { force: bool }
+    ConfigCheck
+    Completions { shell: str }
+    Manpage { dir: Option<str> }
+    Update { check: bool }
+    Version { json: bool }
+}
+
+/// A validated command line.
+pub struct Request {
+    /// Repository or a path inside one (`--repo`, `-C`; default `.`).
+    pub repo: str = "."
+    /// Configuration file from `--config` or `with_env` (`PHIG_CONFIG`).
+    pub config: Option<str> = .None
+    pub no_config: bool = false
+    /// Alternate-screen preference; `--no-alt-screen` makes it false.
+    pub alt_screen: bool = true
+    pub command: Command
+}
+
+/// Fills `config` from `PHIG_CONFIG` when the command line did not name one.
+/// An explicit `--config` wins; `--no-config` is reported separately in `no_config`.
+pub fn with_env(mut r: Request, phig_config: Option<str>) -> Request {
+    if r.config is .None && !r.no_config {
+        r.config = phig_config.clone()
+    }
+    r.clone()
+}
+
+priv fn item(name: str, about: str) -> HelpItem {
+    HelpItem { name: name.clone(), about: about.clone() }
+}
+
+priv fn doc_base(path: str, file: str, title: str, usage: str, about: str) -> CommandDoc {
+    CommandDoc {
+        path: path.clone(),
+        file: file.clone(),
+        title: title.clone(),
+        usage: usage.clone(),
+        about: about.clone(),
+        details: "",
+        arguments: [],
+        options: [],
+        commands: [],
+        examples: [],
+    }
+}
+
+priv fn scope_items() -> Vec<HelpItem> {
+    [
+        item("--all", "include every ref: local branches, remotes, tags and HEAD"),
+        item("--branches", "include every local branch"),
+        item("--remotes", "include every remote-tracking branch"),
+        item("--tags", "include every tag"),
+    ]
+}
+
+priv fn snapshot_options() -> Vec<HelpItem> {
+    [
+        item("--format json", "output format; json is the only format"),
+        item("--offset N", "start at this deterministic item offset (default: 0)"),
+    ]
+}
+
+/// The global options shared by every command.
+pub fn global_options() -> Vec<HelpItem> {
+    [
+        item("-C, --repo PATH", "repository or path inside one (default: .)"),
+        item("--config PATH", "load configuration from this exact file (env: PHIG_CONFIG)"),
+        item("--no-config", "ignore all configuration files and use the built-in defaults"),
+        item("--no-alt-screen", "render on the normal screen, keeping terminal scrollback"),
+        item("-h, --help", "show help"),
+        item("-V, --version", "print the version"),
+    ]
+}
+
+priv fn root_doc() -> CommandDoc {
+    let d = doc_base(
+        "",
+        "phig",
+        "PHIG",
+        "phig [OPTIONS] [COMMAND] [ARGS...]",
+        "a fast, read-only terminal Git history and diff browser.",
+    )
+    d.details = "Bare `phig` browses history from HEAD. `phig WORD` guesses a revision, A..B range or path; `phig PATH...` limits history to those paths. Ref scope flags widen only history walks."
+    d.examples = [
+        item("phig", "browse history from HEAD"),
+        item("phig log --all", "history across every branch, tag and remote"),
+        item("phig show HEAD", "open one commit and its diff"),
+        item("phig compare main", "compare a branch to its merge base with HEAD"),
+        item("phig diff v1 HEAD", "compare two exact revisions"),
+        item("phig blame -- src/main.rs", "line-by-line authorship for one file"),
+    ]
+    d.options = [
+        item("-C, --repo PATH", "repository or path inside one (default: .)"),
+        item("--config PATH", "load configuration from this exact file (env: PHIG_CONFIG)"),
+        item("--no-config", "ignore all configuration files and use the built-in defaults"),
+        item("--no-alt-screen", "render on the normal screen, keeping terminal scrollback"),
+    ]
+    d.options.append_move(move scope_items())
+    d.options.push(item("-h, --help", "show this help"))
+    d.options.push(item("-V, --version", "print the version"))
+    d
+}
+
+priv fn log_doc() -> CommandDoc {
+    let d = doc_base(
+        "log",
+        "phig-log",
+        "PHIG-LOG",
+        "phig log [REV] [-- PATH...]",
+        "Browse commit history (the default command).",
+    )
+    d.details = "Without REV, walks HEAD. With a ref scope flag and no REV, walks exactly the scope: `phig --remotes` does not fold HEAD back in. Named revisions and paths are literal and paths must follow `--`."
+    d.arguments = [
+        item("REV", "revision to walk (default: HEAD, or the selected scope when no REV is given)"),
+        item("-- PATH...", "limit history to these literal paths"),
+    ]
+    d.options = scope_items()
+    d
+}
+
+priv fn show_doc() -> CommandDoc {
+    let d = doc_base("show", "phig-show", "PHIG-SHOW", "phig show [REV] [-- PATH...]", "Open one commit and its diff.")
+    d.arguments = [
+        item("REV", "revision to show (default: HEAD)"),
+        item("-- PATH...", "limit the diff to these literal paths"),
+    ]
+    d
+}
+
+priv fn compare_doc() -> CommandDoc {
+    let d = doc_base(
+        "compare",
+        "phig-compare",
+        "PHIG-COMPARE",
+        "phig compare [BASE] [HEAD] [-- PATH...]",
+        "Compare a branch to its merge base with HEAD.",
+    )
+    d.details = "Uses merge-base semantics. When BASE is omitted, the upstream or a conservative merge-base candidate is inferred. Use `phig diff` for two exact endpoints."
+    d.arguments = [
+        item("BASE", "base ref; inferred from upstream, main or master when omitted"),
+        item("HEAD", "head revision (default: HEAD)"),
+        item("-- PATH...", "limit the comparison to these literal paths"),
+    ]
+    d
+}
+
+priv fn diff_doc() -> CommandDoc {
+    let d = doc_base(
+        "diff",
+        "phig-diff",
+        "PHIG-DIFF",
+        "phig diff LEFT RIGHT [-- PATH...]",
+        "Compare two exact revision endpoints.",
+    )
+    d.arguments = [
+        item("LEFT", "left endpoint"),
+        item("RIGHT", "right endpoint"),
+        item("-- PATH...", "limit the comparison to these literal paths"),
+    ]
+    d
+}
+
+priv fn refs_doc() -> CommandDoc {
+    let d = doc_base("refs", "phig-refs", "PHIG-REFS", "phig refs", "Browse local, remote and tag refs.")
+    d.details = "Alias: `phig branches`."
+    d
+}
+
+priv fn status_doc() -> CommandDoc {
+    let d = doc_base("status", "phig-status", "PHIG-STATUS", "phig status", "Inspect working-tree and index status without mutation.")
+    d.details = "Alias: `phig changes`."
+    d
+}
+
+priv fn tree_doc() -> CommandDoc {
+    let d = doc_base("tree", "phig-tree", "PHIG-TREE", "phig tree [REV] [-- PATH]", "Browse a revision's tree.")
+    d.details = "Alias: `phig files`. At most one path selects a directory or file to list."
+    d.arguments = [
+        item("REV", "revision to list (default: HEAD)"),
+        item("-- PATH", "directory or file to list (optional; at most one)"),
+    ]
+    d
+}
+
+priv fn blame_doc() -> CommandDoc {
+    let d = doc_base("blame", "phig-blame", "PHIG-BLAME", "phig blame [REV] -- PATH", "Inspect line attribution for one path.")
+    d.arguments = [
+        item("REV", "revision to blame (default: HEAD)"),
+        item("-- PATH", "required exactly one path after `--`"),
+    ]
+    d
+}
+
+priv fn stash_doc() -> CommandDoc {
+    let d = doc_base("stash", "phig-stash", "PHIG-STASH", "phig stash", "Inspect stash entries and their patches.")
+    d.details = "Alias: `phig stashes`."
+    d
+}
+
+priv fn config_doc() -> CommandDoc {
+    let d = doc_base("config", "phig-config", "PHIG-CONFIG", "phig config <path|init|check>", "Print or create the XDG configuration.")
+    d.commands = [
+        item("path", "print the effective configuration path"),
+        item("init [--force]", "write the documented default configuration"),
+        item("check", "parse and validate the effective configuration"),
+    ]
+    d
+}
+
+priv fn config_path_doc() -> CommandDoc {
+    doc_base("config path", "phig-config-path", "PHIG-CONFIG-PATH", "phig config path", "Print the effective configuration path.")
+}
+
+priv fn config_init_doc() -> CommandDoc {
+    let d = doc_base("config init", "phig-config-init", "PHIG-CONFIG-INIT", "phig config init [--force]", "Write the documented default configuration.")
+    d.details = "Refuses to overwrite an existing file unless `--force` is given."
+    d.options = [item("--force", "overwrite an existing configuration file")]
+    d
+}
+
+priv fn config_check_doc() -> CommandDoc {
+    doc_base("config check", "phig-config-check", "PHIG-CONFIG-CHECK", "phig config check", "Parse and validate the effective configuration.")
+}
+
+priv fn snapshot_doc() -> CommandDoc {
+    let d = doc_base(
+        "snapshot",
+        "phig-snapshot",
+        "PHIG-SNAPSHOT",
+        "phig snapshot [--format json] [--offset N] TARGET [ARGS...]",
+        "Emit a bounded, deterministic phig/1 JSON snapshot.",
+    )
+    d.details = "Writes one compact UTF-8 JSON object plus LF. `--format` and `--offset` may appear anywhere within snapshot. Nonzero offsets are rejected by singleton targets."
+    d.options = snapshot_options()
+    d.commands = [
+        item("log [REV] [-- PATH...]", "snapshot of commit history; accepts ref scope flags"),
+        item("show [REV] [-- PATH...]", "snapshot of one commit and its diff"),
+        item("compare [BASE] [HEAD] [-- PATH...]", "snapshot of a merge-base comparison"),
+        item("diff LEFT RIGHT [-- PATH...]", "snapshot of exact endpoints"),
+        item("refs", "snapshot of local, remote and tag refs"),
+        item("status", "snapshot of working-tree and index status"),
+        item("tree [REV] [-- PATH]", "snapshot of a revision's tree"),
+        item("blame [REV] -- PATH", "snapshot of line attribution"),
+        item("stash", "snapshot of stash entries"),
+    ]
+    d
+}
+
+priv fn snapshot_target_doc(target: str) -> CommandDoc {
+    let d: CommandDoc = if target == "log" {
+        let log = doc_base("snapshot log", "phig-snapshot-log", "PHIG-SNAPSHOT-LOG", "phig snapshot log [REV] [-- PATH...]", "Snapshot of commit history.")
+        log.arguments = [
+            item("REV", "revision to walk (default: HEAD, or the selected scope)"),
+            item("-- PATH...", "limit history to these literal paths"),
+        ]
+        log
+    } else if target == "show" {
+        let show = doc_base("snapshot show", "phig-snapshot-show", "PHIG-SNAPSHOT-SHOW", "phig snapshot show [REV] [-- PATH...]", "Snapshot of one commit and its diff.")
+        show.arguments = [item("REV", "revision to show (default: HEAD)"), item("-- PATH...", "limit the diff to these paths")]
+        show
+    } else if target == "compare" {
+        let cmp = doc_base("snapshot compare", "phig-snapshot-compare", "PHIG-SNAPSHOT-COMPARE", "phig snapshot compare [BASE] [HEAD] [-- PATH...]", "Snapshot of a merge-base comparison.")
+        cmp.arguments = [item("BASE", "base ref (inferred when omitted)"), item("HEAD", "head revision (default: HEAD)"), item("-- PATH...", "limit to these paths")]
+        cmp
+    } else if target == "diff" {
+        let diff = doc_base("snapshot diff", "phig-snapshot-diff", "PHIG-SNAPSHOT-DIFF", "phig snapshot diff LEFT RIGHT [-- PATH...]", "Snapshot of exact revision endpoints.")
+        diff.arguments = [item("LEFT", "left endpoint"), item("RIGHT", "right endpoint"), item("-- PATH...", "limit to these paths")]
+        diff
+    } else if target == "refs" {
+        doc_base("snapshot refs", "phig-snapshot-refs", "PHIG-SNAPSHOT-REFS", "phig snapshot refs", "Snapshot of local, remote and tag refs.")
+    } else if target == "status" {
+        doc_base("snapshot status", "phig-snapshot-status", "PHIG-SNAPSHOT-STATUS", "phig snapshot status", "Snapshot of working-tree and index status.")
+    } else if target == "tree" {
+        let tree = doc_base("snapshot tree", "phig-snapshot-tree", "PHIG-SNAPSHOT-TREE", "phig snapshot tree [REV] [-- PATH]", "Snapshot of a revision's tree.")
+        tree.arguments = [item("REV", "revision to list (default: HEAD)"), item("-- PATH", "optional directory or file")]
+        tree
+    } else if target == "blame" {
+        let blame = doc_base("snapshot blame", "phig-snapshot-blame", "PHIG-SNAPSHOT-BLAME", "phig snapshot blame [REV] -- PATH", "Snapshot of line attribution.")
+        blame.arguments = [item("REV", "revision to blame (default: HEAD)"), item("-- PATH", "required exactly one path")]
+        blame
+    } else {
+        doc_base("snapshot stash", "phig-snapshot-stash", "PHIG-SNAPSHOT-STASH", "phig snapshot stash", "Snapshot of stash entries.")
+    }
+    d.options.append_move(move snapshot_options())
+    if target == "log" { d.options.append_move(move scope_items()) }
+    d
+}
+
+priv fn select_doc() -> CommandDoc {
+    let d = doc_base(
+        "select",
+        "phig-select",
+        "PHIG-SELECT",
+        "phig select --kind KIND [--format json|oid] [--base BASE] [REV] [-- PATH...]",
+        "Interactively select one exact object.",
+    )
+    d.details = "Opens the TUI on /dev/tty, leaving stdout for the accepted result. Enter accepts; q or Escape cancels with exit 1 and empty stdout. Line selection requires exactly one path after `--`."
+    d.options = [
+        item("--kind KIND", "required: commit, ref, file, hunk, line or compare"),
+        item("--format FORMAT", "json (default) or oid"),
+        item("--base BASE", "comparison base for --kind compare"),
+    ]
+    d.arguments = [
+        item("REV", "revision to inspect (default: HEAD)"),
+        item("-- PATH...", "literal path operands; line requires exactly one"),
+    ]
+    d
+}
+
+priv fn completions_doc() -> CommandDoc {
+    let d = doc_base("completions", "phig-completions", "PHIG-COMPLETIONS", "phig completions SHELL", "Generate shell completions.")
+    d.arguments = [item("SHELL", "bash, zsh, fish, elvish or powershell")]
+    d
+}
+
+priv fn manpage_doc() -> CommandDoc {
+    let d = doc_base("manpage", "phig-manpage", "PHIG-MANPAGE", "phig manpage [--output-dir DIR]", "Print the phig manual page.")
+    d.details = "Without `--output-dir`, prints phig(1) to stdout. With it, writes the root and every subcommand page into DIR."
+    d.options = [item("--output-dir DIR", "write phig.1 and every page into this directory")]
+    d
+}
+
+priv fn update_doc() -> CommandDoc {
+    let d = doc_base("update", "phig-update", "PHIG-UPDATE", "phig update [--check]", "Check for or install the latest release.")
+    d.options = [item("--check", "check for a newer stable release without installing it")]
+    d
+}
+
+priv fn version_doc() -> CommandDoc {
+    let d = doc_base("version", "phig-version", "PHIG-VERSION", "phig version [--json]", "Print version information.")
+    d.options = [item("--json", "emit a phig/1 version JSON object")]
+    d
+}
+
+priv fn help_doc() -> CommandDoc {
+    let d = doc_base("help", "phig-help", "PHIG-HELP", "phig help [COMMAND...]", "Show the overview or details for one command.")
+    d.details = "With no words, prints the one-screen overview. With a command name or path such as `help snapshot log`, prints that command's details."
+    d.arguments = [item("COMMAND...", "command words to describe (optional)")]
+    d
+}
+
+/// Every command description, root first and then each subcommand in help order.
+pub fn docs() -> Vec<CommandDoc> {
+    let out: Vec<CommandDoc> = []
+    out.push(root_doc())
+    out.push(log_doc())
+    out.push(show_doc())
+    out.push(compare_doc())
+    out.push(diff_doc())
+    out.push(refs_doc())
+    out.push(status_doc())
+    out.push(tree_doc())
+    out.push(blame_doc())
+    out.push(stash_doc())
+    out.push(config_doc())
+    out.push(config_path_doc())
+    out.push(config_init_doc())
+    out.push(config_check_doc())
+    out.push(snapshot_doc())
+    for target in ["log", "show", "compare", "diff", "refs", "status", "tree", "blame", "stash"] {
+        out.push(snapshot_target_doc(target))
+    }
+    out.push(select_doc())
+    out.push(completions_doc())
+    out.push(manpage_doc())
+    out.push(update_doc())
+    out.push(version_doc())
+    out.push(help_doc())
+    out
+}
+
+priv fn find_doc(path: str) -> Option<CommandDoc> {
+    for d in docs() {
+        if d.path == path { return .Some(d.clone()) }
+    }
+    .None
+}
+
+/// Help for one command path (`"log"`, `"snapshot log"`, `"config init"`); `.None` when unknown.
+pub fn command_help(path: str) -> Option<str> {
+    if path.len() == 0 { return .Some(help()) }
+    match find_doc(path) {
+        .Some(d) => .Some(render_help(d)),
+        .None => .None,
+    }
+}
+
+/// The one-screen overview printed by `phig --help` and `phig help`.
+pub fn help() -> str {
+    match find_doc("") {
+        .Some(d) => render_root(d),
+        .None => "phig - a fast, read-only terminal Git history and diff browser\n",
+    }
+}
+
+priv fn push_row(mut out: str, left: str, right: str, width: u64) {
+    out.push("  ")
+    out.push(left)
+    let pad: u64 = if left.len() < width { width - left.len() } else { 2u64 }
+    for _ in 0..pad { out.push_byte(' ') }
+    if left.len() >= width { out.push("  ") }
+    out.push(right)
+    out.push("\n")
+}
+
+priv fn push_rows(mut out: str, items: Vec<HelpItem>) {
+    let widest: u64 = 0
+    for it in items { if it.name.len() > widest { widest = it.name.len() } }
+    for it in items { push_row(mut out, it.name, it.about, widest + 2u64) }
+}
+
+priv fn root_label(path: str) -> str {
+    if path == "log" { "log [REV] [-- PATH...]" }
+    else if path == "show" { "show [REV] [-- PATH...]" }
+    else if path == "compare" { "compare [BASE] [HEAD] [-- PATH...]" }
+    else if path == "diff" { "diff LEFT RIGHT [-- PATH...]" }
+    else if path == "refs" { "refs (branches)" }
+    else if path == "status" { "status (changes)" }
+    else if path == "tree" { "tree [REV] [-- PATH] (files)" }
+    else if path == "blame" { "blame [REV] -- PATH" }
+    else if path == "stash" { "stash (stashes)" }
+    else if path == "config" { "config path|init|check" }
+    else if path == "snapshot" { "snapshot TARGET [--offset N]" }
+    else if path == "select" { "select --kind KIND [REV]" }
+    else if path == "completions" { "completions SHELL" }
+    else if path == "manpage" { "manpage [--output-dir DIR]" }
+    else if path == "update" { "update [--check]" }
+    else if path == "version" { "version [--json]" }
+    else if path == "help" { "help [COMMAND]" }
+    else { path.clone() }
+}
+
+priv fn root_commands_help() -> Vec<HelpItem> {
+    let out: Vec<HelpItem> = []
+    for c in docs() {
+        if c.path == "" || c.path.contains(" ") { continue }
+        out.push(item(root_label(c.path), c.about))
+    }
+    out
+}
+
+priv fn render_root(d: CommandDoc) -> str {
+    let out: str = std.text.with_capacity(2048)
+    out.push("${NAME} ${VERSION} - ${d.about}\n\n")
+    out.push("Common:\n")
+    push_rows(mut out, d.examples)
+    out.push("\nCommands:\n")
+    push_rows(mut out, root_commands_help())
+    out.push("\nOptions:\n")
+    push_rows(mut out, d.options)
+    out.push("\nFriendly forms:\n")
+    push_rows(mut out, [
+        item("phig WORD", "guess a revision, A..B/A...B range or path"),
+        item("phig PATH...", "browse history limited to those paths"),
+    ])
+    out.push("\nRun `phig help COMMAND` for details.\n")
+    out
+}
+
+priv fn render_help(d: CommandDoc) -> str {
+    let out: str = std.text.with_capacity(1536)
+    out.push("${d.usage}\n\n${d.about}\n")
+    if d.details.len() > 0 { out.push("\n${d.details}\n") }
+    if d.arguments.len() > 0 {
+        out.push("\nArguments:\n")
+        push_rows(mut out, d.arguments)
+    }
+    if d.options.len() > 0 {
+        out.push("\nOptions:\n")
+        push_rows(mut out, d.options)
+    }
+    if d.commands.len() > 0 {
+        out.push("\nCommands:\n")
+        push_rows(mut out, d.commands)
+    }
+    if d.examples.len() > 0 {
+        out.push("\nExamples:\n")
+        push_rows(mut out, d.examples)
+    }
+    out.push("\nGlobal options:\n")
+    push_rows(mut out, global_options())
+    if d.path != "log" && !d.path.starts_with("snapshot log") && d.path != "snapshot" && d.path != "" {
+        out.push("\nHistory scope flags (--all, --branches, --remotes, --tags) do not apply to this command.\n")
+    }
+    out.push("\nRun `phig help` for the command overview.\n")
+    out
+}
+
+// ---- parsing ----
+
+@derive(Copy, Eq)
+priv enum Stage {
+    Root, Guess, Log, Show, Compare, Diff, Refs, Status, Tree, Blame, Stash,
+    Config, ConfigPath, ConfigInit, ConfigCheck,
+    Snapshot, SnapshotLog, SnapshotShow, SnapshotCompare, SnapshotDiff,
+    SnapshotRefs, SnapshotStatus, SnapshotTree, SnapshotBlame, SnapshotStash,
+    Select, Completions, Manpage, Update, Version, Help,
+}
+
+priv struct Scan {
+    repo: str = "."
+    config: Option<str> = .None
+    no_config: bool = false
+    no_alt_screen: bool = false
+    scope: phig.domain.RefScope = phig.domain.RefScope {}
+    format: Option<str> = .None
+    offset: u64 = 0
+    force: bool = false
+    json_flag: bool = false
+    kind: Option<phig.app.SelectKind> = .None
+    base: Option<str> = .None
+    dir: Option<str> = .None
+    update_check: bool = false
+    stage: Stage = .Root
+    words: Vec<str> = []
+    raw_paths: Vec<phig.domain.Path> = []
+    paths_mode: bool = false
+}
+
+priv fn stage_path(st: Stage) -> str {
+    match st {
+        .Root | .Guess => ""
+        .Log => "log"
+        .Show => "show"
+        .Compare => "compare"
+        .Diff => "diff"
+        .Refs => "refs"
+        .Status => "status"
+        .Tree => "tree"
+        .Blame => "blame"
+        .Stash => "stash"
+        .Config => "config"
+        .ConfigPath => "config path"
+        .ConfigInit => "config init"
+        .ConfigCheck => "config check"
+        .Snapshot => "snapshot"
+        .SnapshotLog => "snapshot log"
+        .SnapshotShow => "snapshot show"
+        .SnapshotCompare => "snapshot compare"
+        .SnapshotDiff => "snapshot diff"
+        .SnapshotRefs => "snapshot refs"
+        .SnapshotStatus => "snapshot status"
+        .SnapshotTree => "snapshot tree"
+        .SnapshotBlame => "snapshot blame"
+        .SnapshotStash => "snapshot stash"
+        .Select => "select"
+        .Completions => "completions"
+        .Manpage => "manpage"
+        .Update => "update"
+        .Version => "version"
+        .Help => "help"
+    }
+}
+
+priv fn refuse(message: str) -> Usage {
+    Usage { text: message.clone(), code: 2 }
+}
+
+priv fn help_for_stage(st: Stage) -> str {
+    let path = stage_path(st)
+    command_help(path) ?? help()
+}
+
+priv fn version_text() -> str { "${NAME} ${VERSION}\n" }
+
+priv fn stop_help(st: Stage) -> u64 fails { Usage } {
+    fail Usage { text: help_for_stage(st), code: 0 }
+}
+
+priv fn stop_version() -> u64 fails { Usage } {
+    fail Usage { text: version_text(), code: 0 }
+}
+
+priv fn is_raw(b: std.bytes.Bytes, lit: [u8]) -> bool {
+    std.bytes.eq(b.view_of(), lit)
+}
+
+priv fn is_option(token: str) -> bool {
+    token.len() > 1 && token.starts_with("-")
+}
+
+priv fn arg_text(args: [std.bytes.Bytes], i: u64) -> str fails { Usage } {
+    let bytes: [u8] = args[i].view_of()
+    try { std.bytes.to_str(bytes)? } catch {
+        std.Malformed { .. } => fail refuse("argument ${i + 1} is not valid UTF-8; only paths after `--` may be raw bytes\n"),
+    }
+}
+
+priv fn eq_value(token: str, name: str) -> Option<str> {
+    let prefix = "${name}="
+    if token.starts_with(prefix) { .Some(token[prefix.len()..token.len()].clone()) } else { .None }
+}
+
+priv fn is_option_like_raw(b: std.bytes.Bytes) -> bool {
+    let v: [u8] = b.view_of()
+    if std.bytes.starts_with(v, b"--") { return true }
+    std.bytes.eq(v, b"-h") || std.bytes.eq(v, b"-V") || std.bytes.eq(v, b"-C")
+}
+
+priv fn take_value(args: [std.bytes.Bytes], i: u64, option: str, value_name: str) -> (u64, str) fails { Usage } {
+    if i + 1 >= args.len() || is_option_like_raw(args[i + 1]) {
+        fail refuse("option `${option}` needs ${value_name}\nTry `phig --help` for the command line.\n")
+    }
+    let text = arg_text(args, i + 1)?
+    (i + 2, text)
+}
+
+priv fn option_stage_name(st: Stage) -> str {
+    let path = stage_path(st)
+    if path.len() == 0 { NAME.clone() } else { "phig ${path}" }
+}
+
+priv fn unsupported_option(name: str, st: Stage) -> Usage {
+    let cmd = option_stage_name(st)
+    refuse("option `${name}` is not supported by `${cmd}`\nTry `${cmd} --help` for the options it accepts.\n")
+}
+
+priv fn unknown_option(token: str, st: Stage) -> Usage {
+    let cmd = option_stage_name(st)
+    refuse("unknown option `${token}` for `${cmd}`\nTry `${cmd} --help` for the options it accepts.\n")
+}
+
+priv fn global_option(args: [std.bytes.Bytes], i: u64, token: str, mut st: Scan) -> Option<u64> fails { Usage } {
+    if token == "--help" || token == "-h" { return .Some(stop_help(st.stage)?) }
+    if token == "--version" || token == "-V" { return .Some(stop_version()?) }
+    if token == "--no-config" { st.no_config = true; return .Some(i + 1) }
+    if token == "--no-alt-screen" { st.no_alt_screen = true; return .Some(i + 1) }
+    if token == "--all" { st.scope.all = true; return .Some(i + 1) }
+    if token == "--branches" { st.scope.branches = true; return .Some(i + 1) }
+    if token == "--remotes" { st.scope.remotes = true; return .Some(i + 1) }
+    if token == "--tags" { st.scope.tags = true; return .Some(i + 1) }
+    if token == "--repo" {
+        let (next, value) = take_value(args, i, "--repo", "PATH")?
+        st.repo = value
+        return .Some(next)
+    }
+    match eq_value(token, "--repo") {
+        .Some(value) => { st.repo = value; return .Some(i + 1) },
+        .None => (),
+    }
+    if token == "--config" {
+        let (next, value) = take_value(args, i, "--config", "PATH")?
+        st.config = .Some(value)
+        return .Some(next)
+    }
+    match eq_value(token, "--config") {
+        .Some(value) => { st.config = .Some(value); return .Some(i + 1) },
+        .None => (),
+    }
+    if token == "-C" {
+        let (next, value) = take_value(args, i, "-C", "PATH")?
+        st.repo = value
+        return .Some(next)
+    }
+    if token.starts_with("-C=") {
+        st.repo = token[3..token.len()].clone()
+        return .Some(i + 1)
+    }
+    if token.starts_with("-C") && token.len() > 2 {
+        st.repo = token[2..token.len()].clone()
+        return .Some(i + 1)
+    }
+    .None
+}
+
+priv fn snapshot_stage(st: Stage) -> bool {
+    match st {
+        .Snapshot | .SnapshotLog | .SnapshotShow | .SnapshotCompare | .SnapshotDiff
+        | .SnapshotRefs | .SnapshotStatus | .SnapshotTree | .SnapshotBlame | .SnapshotStash => true,
+        _ => false,
+    }
+}
+
+priv fn parse_offset(text: str) -> u64 fails { Usage } {
+    try { std.num.parse_u64(text)? } catch {
+        std.Malformed { .. } => fail refuse("invalid value `${text}` for `--offset`; expected a non-negative whole number\n"),
+        std.Overflow {} => fail refuse("invalid value `${text}` for `--offset`; value is too large\n"),
+    }
+}
+
+priv fn parse_kind(text: str) -> Option<phig.app.SelectKind> {
+    if text == "commit" { .Some(.Commit) }
+    else if text == "ref" { .Some(.Ref) }
+    else if text == "file" { .Some(.File) }
+    else if text == "hunk" { .Some(.Hunk) }
+    else if text == "line" { .Some(.Line) }
+    else if text == "compare" { .Some(.Compare) }
+    else { .None }
+}
+
+priv fn format_option(args: [std.bytes.Bytes], i: u64, token: str, mut st: Scan) -> Option<u64> fails { Usage } {
+    if token == "--format" {
+        if !snapshot_stage(st.stage) && !(st.stage is .Select) { fail unsupported_option("--format", st.stage) }
+        let (next, value) = take_value(args, i, "--format", "FORMAT")?
+        apply_format(value, mut st)?
+        return .Some(next)
+    }
+    match eq_value(token, "--format") {
+        .Some(value) => {
+            if !snapshot_stage(st.stage) && !(st.stage is .Select) { fail unsupported_option("--format", st.stage) }
+            apply_format(value, mut st)?
+            .Some(i + 1)
+        },
+        .None => .None,
+    }
+}
+
+priv fn apply_format(value: str, mut st: Scan) fails { Usage } {    if st.stage is .Select {
+        if value != "json" && value != "oid" {
+            fail refuse("invalid value `${value}` for `--format`; expected json or oid\n")
+        }
+        st.format = .Some(value.clone())
+        return
+    }
+    if value != "json" {
+        fail refuse("invalid value `${value}` for `--format`; expected json\n")
+    }
+    st.format = .Some(value.clone())
+}
+
+priv fn snapshot_offset_option(args: [std.bytes.Bytes], i: u64, token: str, mut st: Scan) -> Option<u64> fails { Usage } {
+    if token == "--offset" {
+        if !snapshot_stage(st.stage) { fail unsupported_option("--offset", st.stage) }
+        let (next, value) = take_value(args, i, "--offset", "N")?
+        st.offset = parse_offset(value)?
+        return .Some(next)
+    }
+    match eq_value(token, "--offset") {
+        .Some(value) => {
+            if !snapshot_stage(st.stage) { fail unsupported_option("--offset", st.stage) }
+            st.offset = parse_offset(value)?
+            .Some(i + 1)
+        },
+        .None => .None,
+    }
+}
+
+priv fn select_option(args: [std.bytes.Bytes], i: u64, token: str, mut st: Scan) -> Option<u64> fails { Usage } {
+    if token == "--kind" {
+        if !(st.stage is .Select) { fail unsupported_option("--kind", st.stage) }
+        let (next, value) = take_value(args, i, "--kind", "KIND")?
+        apply_kind(value, mut st)?
+        return .Some(next)
+    }
+    match eq_value(token, "--kind") {
+        .Some(value) => {
+            if !(st.stage is .Select) { fail unsupported_option("--kind", st.stage) }
+            apply_kind(value, mut st)?
+            return .Some(i + 1)
+        },
+        .None => (),
+    }
+    if token == "--base" {
+        if !(st.stage is .Select) { fail unsupported_option("--base", st.stage) }
+        let (next, value) = take_value(args, i, "--base", "BASE")?
+        st.base = .Some(value)
+        return .Some(next)
+    }
+    match eq_value(token, "--base") {
+        .Some(value) => {
+            if !(st.stage is .Select) { fail unsupported_option("--base", st.stage) }
+            st.base = .Some(value)
+            .Some(i + 1)
+        },
+        .None => .None,
+    }
+}
+
+priv fn apply_kind(value: str, mut st: Scan) fails { Usage } {
+    match parse_kind(value) {
+        .Some(kind) => st.kind = .Some(kind),
+        .None => fail refuse("invalid value `${value}` for `--kind`; expected commit, ref, file, hunk, line or compare\n"),
+    }
+}
+
+priv fn simple_flag_option(token: str, flag: str, i: u64, mut st: Scan) -> Option<u64> fails { Usage } {
+    if token == flag {
+        apply_simple_flag(flag, mut st)?
+        return .Some(i + 1)
+    }
+    match eq_value(token, flag) {
+        .Some(_) => {
+            if !flag_allowed(flag, st.stage) { fail unsupported_option(flag, st.stage) }
+            fail refuse("option `${flag}` takes no value\n")
+        },
+        .None => .None,
+    }
+}
+
+priv fn flag_allowed(flag: str, st: Stage) -> bool {
+    if flag == "--force" { st is .ConfigInit }
+    else if flag == "--json" { st is .Version }
+    else if flag == "--check" { st is .Update }
+    else { false }
+}
+
+priv fn apply_simple_flag(flag: str, mut st: Scan) fails { Usage } {
+    if flag == "--force" {
+        if !(st.stage is .ConfigInit) { fail unsupported_option("--force", st.stage) }
+        st.force = true
+    } else if flag == "--json" {
+        if !(st.stage is .Version) { fail unsupported_option("--json", st.stage) }
+        st.json_flag = true
+    } else if flag == "--check" {
+        if !(st.stage is .Update) { fail unsupported_option("--check", st.stage) }
+        st.update_check = true
+    }
+}
+
+priv fn manpage_option(args: [std.bytes.Bytes], i: u64, token: str, mut st: Scan) -> Option<u64> fails { Usage } {
+    if token == "--output-dir" {
+        if !(st.stage is .Manpage) { fail unsupported_option("--output-dir", st.stage) }
+        let (next, value) = take_value(args, i, "--output-dir", "DIR")?
+        st.dir = .Some(value)
+        return .Some(next)
+    }
+    match eq_value(token, "--output-dir") {
+        .Some(value) => {
+            if !(st.stage is .Manpage) { fail unsupported_option("--output-dir", st.stage) }
+            st.dir = .Some(value)
+            .Some(i + 1)
+        },
+        .None => .None,
+    }
+}
+
+priv fn handle_option(args: [std.bytes.Bytes], i: u64, token: str, mut st: Scan) -> u64 fails { Usage } {
+    match global_option(args, i, token, mut st)? {
+        .Some(next) => return next,
+        .None => (),
+    }
+    match format_option(args, i, token, mut st)? {
+        .Some(next) => return next,
+        .None => (),
+    }
+    match snapshot_offset_option(args, i, token, mut st)? {
+        .Some(next) => return next,
+        .None => (),
+    }
+    match select_option(args, i, token, mut st)? {
+        .Some(next) => return next,
+        .None => (),
+    }
+    for flag in ["--force", "--json", "--check"] {
+        if token == flag || token.starts_with("${flag}=") {
+            let opt = simple_flag_option(token, flag, i, mut st)?
+            match opt {
+                .Some(next) => return next,
+                .None => (),
+            }
+        }
+    }
+    match manpage_option(args, i, token, mut st)? {
+        .Some(next) => return next,
+        .None => (),
+    }
+    fail unknown_option(token, st.stage)
+}
+
+priv fn handle_word(i: u64, token: str, mut st: Scan) -> u64 fails { Usage } {
+    match st.stage {
+        .Root => enter_root(token, mut st),
+        .Config => enter_config(token, mut st)?,
+        .Snapshot => enter_snapshot(token, mut st)?,
+        _ => st.words.push(token.clone()),
+    }
+    i + 1
+}
+
+priv fn enter_root(token: str, mut st: Scan) {
+    if token == "log" { st.stage = .Log }
+    else if token == "show" { st.stage = .Show }
+    else if token == "compare" { st.stage = .Compare }
+    else if token == "diff" { st.stage = .Diff }
+    else if token == "refs" || token == "branches" { st.stage = .Refs }
+    else if token == "status" || token == "changes" { st.stage = .Status }
+    else if token == "tree" || token == "files" { st.stage = .Tree }
+    else if token == "blame" { st.stage = .Blame }
+    else if token == "stash" || token == "stashes" { st.stage = .Stash }
+    else if token == "config" { st.stage = .Config }
+    else if token == "snapshot" { st.stage = .Snapshot }
+    else if token == "select" { st.stage = .Select }
+    else if token == "completions" { st.stage = .Completions }
+    else if token == "manpage" { st.stage = .Manpage }
+    else if token == "update" { st.stage = .Update }
+    else if token == "version" { st.stage = .Version }
+    else if token == "help" { st.stage = .Help }
+    else {
+        st.stage = .Guess
+        st.words.push(token.clone())
+    }
+}
+
+priv fn enter_config(token: str, mut st: Scan) fails { Usage } {
+    if token == "path" { st.stage = .ConfigPath }
+    else if token == "init" { st.stage = .ConfigInit }
+    else if token == "check" { st.stage = .ConfigCheck }
+    else {
+        let near = closest_of(token, ["path", "init", "check"])
+        fail refuse("unknown config command `${token}`; did you mean \"${near}\"?\nTry `phig help config` to see path, init and check.\n")
+    }
+}
+
+priv fn enter_snapshot(token: str, mut st: Scan) fails { Usage } {
+    if token == "log" { st.stage = .SnapshotLog }
+    else if token == "show" { st.stage = .SnapshotShow }
+    else if token == "compare" { st.stage = .SnapshotCompare }
+    else if token == "diff" { st.stage = .SnapshotDiff }
+    else if token == "refs" || token == "branches" { st.stage = .SnapshotRefs }
+    else if token == "status" || token == "changes" { st.stage = .SnapshotStatus }
+    else if token == "tree" || token == "files" { st.stage = .SnapshotTree }
+    else if token == "blame" { st.stage = .SnapshotBlame }
+    else if token == "stash" || token == "stashes" { st.stage = .SnapshotStash }
+    else {
+        let near = closest_of(token, [
+            "log", "show", "compare", "diff", "refs", "status", "tree", "blame", "stash",
+        ])
+        fail refuse("unknown snapshot target `${token}`; did you mean \"${near}\"?\nTry `phig help snapshot` to see every target.\n")
+    }
+}
+
+/// Reads arguments after the program name, as `std.os.args_bytes()` returns them.
+pub fn parse(args: [std.bytes.Bytes]) -> Request fails { Usage } {
+    let st = Scan {}
+    let i: u64 = 0
+    while i < args.len() {
+        if st.paths_mode {
+            st.raw_paths.push(phig.domain.Path.of(args[i].view_of()))
+            i += 1
+            continue
+        }
+        if is_raw(args[i], b"--") {
+            st.paths_mode = true
+            i += 1
+            continue
+        }
+        let token: str = arg_text(args, i)?
+        if is_option(token) {
+            i = handle_option(args, i, token, mut st)?
+        } else {
+            i = handle_word(i, token, mut st)?
+        }
+    }
+    finish(mut st)?
+}
+
+priv fn finish(mut st: Scan) -> Request fails { Usage } {
+    match st.stage {
+        .Root => finish_root(mut st)?,
+        .Guess => finish_guess(mut st)?,
+        .Log | .Show | .Compare | .Diff | .Refs | .Status | .Tree | .Blame | .Stash => finish_browse(mut st)?,
+        .Config | .ConfigPath | .ConfigInit | .ConfigCheck => finish_config(mut st)?,
+        .Snapshot | .SnapshotLog | .SnapshotShow | .SnapshotCompare | .SnapshotDiff
+        | .SnapshotRefs | .SnapshotStatus | .SnapshotTree | .SnapshotBlame | .SnapshotStash => finish_snapshot(mut st)?,
+        .Select => finish_select(mut st)?,
+        .Completions => finish_completions(mut st)?,
+        .Help => finish_help(mut st)?,
+        .Manpage | .Update | .Version => finish_misc(mut st)?,
+    }
+}
+
+priv fn build_request(st: Scan, move command: Command) -> Request {
+    Request {
+        repo: st.repo.clone(),
+        config: st.config.clone(),
+        no_config: st.no_config,
+        alt_screen: !st.no_alt_screen,
+        command,
+    }
+}
+
+priv fn log_rev(explicit: Option<str>, scope: phig.domain.RefScope) -> Option<str> {
+    if explicit is .Some(_) { return explicit.clone() }
+    if scope.is_empty() { .Some("HEAD") } else { .None }
+}
+
+priv fn reject_scope(scope: phig.domain.RefScope, command: str) fails { Usage } {
+    if scope.is_empty() { return }
+    let flag: str = if scope.all { "--all" }
+        else if scope.branches { "--branches" }
+        else if scope.remotes { "--remotes" }
+        else { "--tags" }
+    fail refuse("`${flag}` is not supported by `${command}`; scope flags only widen history walks.\nTry `phig log ${flag}` instead, or drop `${flag}`.\n")
+}
+
+priv fn finish_root(mut st: Scan) -> Request fails { Usage } {
+    let paths = std.mem.take(mut st.raw_paths)
+    if paths.len() > 0 {
+        fail refuse("unexpected argument after `--` for bare `phig`\nTry `phig log -- PATH` for a path filter.\n")
+    }
+    let rev = log_rev(.None, st.scope)
+    let range = phig.domain.Range { rev, scope: st.scope, paths: [] }
+    let command = Command.Browse { view: .Log { range } }
+    build_request(st, move command)
+}
+
+priv fn finish_browse(mut st: Scan) -> Request fails { Usage } {
+    let words = std.mem.take(mut st.words)
+    let paths = std.mem.take(mut st.raw_paths)
+    let scope = st.scope
+    let target = parse_target(st.stage, move words, move paths, scope)?
+    let view = start_from_target(move target)
+    let command = Command.Browse { view }
+    build_request(st, move command)
+}
+
+priv fn finish_snapshot(mut st: Scan) -> Request fails { Usage } {
+    if st.stage is .Snapshot {
+        fail refuse("`phig snapshot` needs a target: log, show, compare, diff, refs, status, tree, blame or stash\nTry `phig snapshot log` or `phig help snapshot`.\n")
+    }
+    let words = std.mem.take(mut st.words)
+    let paths = std.mem.take(mut st.raw_paths)
+    let scope = st.scope
+    let target = parse_target(st.stage, move words, move paths, scope)?
+    let offset = st.offset
+    let command = Command.Snapshot { target, offset }
+    build_request(st, move command)
+}
+
+priv fn start_from_target(move target: Target) -> Start {
+    match move target {
+        .Log { range } => .Log { range },
+        .Show { rev, paths } => .Show { rev, paths },
+        .Compare { base, head, paths } => .Compare { base, head, paths },
+        .Diff { left, right, paths } => .Diff { left, right, paths },
+        .Refs => .Refs,
+        .Status => .Status,
+        .Tree { rev, path } => .Tree { rev, path },
+        .Blame { rev, path } => .Blame { rev, path },
+        .Stash => .Stash,
+    }
+}
+
+priv fn unexpected_argument(name: str, word: str) -> Usage {
+    refuse("unexpected argument `${word}` in `phig ${name}`\nTry `phig ${name} --help`; paths must follow `--`.\n")
+}
+
+priv fn reject_paths(name: str, paths: Vec<phig.domain.Path>) fails { Usage } {
+    if paths.len() > 0 {
+        fail refuse("unexpected argument after `--` for `phig ${name}`\nTry `phig ${name} --help` for usage.\n")
+    }
+}
+
+priv fn parse_log_target(name: str, words: Vec<str>, move paths: Vec<phig.domain.Path>, scope: phig.domain.RefScope) -> Target fails { Usage } {
+    if words.len() > 1 { fail unexpected_argument(name, words[1].clone()) }
+    let rev = log_rev(if words.len() == 1 { .Some(words[0].clone()) } else { .None }, scope)
+    .Log { range: phig.domain.Range { rev, scope, paths } }
+}
+
+priv fn parse_show_target(name: str, words: Vec<str>, move paths: Vec<phig.domain.Path>) -> Target fails { Usage } {
+    if words.len() > 1 { fail unexpected_argument(name, words[1].clone()) }
+    let rev: str = if words.len() == 1 { words[0].clone() } else { "HEAD" }
+    .Show { rev, paths }
+}
+
+priv fn parse_compare_target(name: str, words: Vec<str>, move paths: Vec<phig.domain.Path>) -> Target fails { Usage } {
+    if words.len() > 2 { fail unexpected_argument(name, words[2].clone()) }
+    let base: Option<str> = if words.len() >= 1 { .Some(words[0].clone()) } else { .None }
+    let head: str = if words.len() >= 2 { words[1].clone() } else { "HEAD" }
+    .Compare { base, head, paths }
+}
+
+priv fn parse_diff_target(name: str, words: Vec<str>, move paths: Vec<phig.domain.Path>) -> Target fails { Usage } {
+    if words.len() < 2 {
+        fail refuse("`phig ${name}` needs LEFT and RIGHT revisions\nTry `phig ${name} main HEAD` or `phig ${name} --help`.\n")
+    }
+    if words.len() > 2 { fail unexpected_argument(name, words[2].clone()) }
+    .Diff { left: words[0].clone(), right: words[1].clone(), paths }
+}
+
+priv fn parse_tree_target(name: str, words: Vec<str>, move paths: Vec<phig.domain.Path>) -> Target fails { Usage } {
+    if words.len() > 1 { fail unexpected_argument(name, words[1].clone()) }
+    if paths.len() > 1 { fail refuse("`phig ${name}` accepts at most one path after `--`\nTry `phig ${name} HEAD -- PATH`.\n") }
+    let rev: str = if words.len() == 1 { words[0].clone() } else { "HEAD" }
+    let path: Option<phig.domain.Path> = if paths.len() == 1 { .Some(paths[0].clone()) } else { .None }
+    .Tree { rev, path }
+}
+
+priv fn parse_blame_target(name: str, words: Vec<str>, move paths: Vec<phig.domain.Path>) -> Target fails { Usage } {
+    if words.len() > 1 { fail unexpected_argument(name, words[1].clone()) }
+    if paths.len() != 1 {
+        fail refuse("`phig ${name}` requires exactly one path after `--`; got ${paths.len()}\nTry `phig ${name} HEAD -- PATH`.\n")
+    }
+    let rev: str = if words.len() == 1 { words[0].clone() } else { "HEAD" }
+    .Blame { rev, path: paths[0].clone() }
+}
+
+priv fn reject_target_words(name: str, words: Vec<str>, paths: Vec<phig.domain.Path>) fails { Usage } {
+    if words.len() > 0 { fail unexpected_argument(name, words[0].clone()) }
+    reject_paths(name, paths)?
+}
+
+priv fn parse_target(stage: Stage, move words: Vec<str>, move paths: Vec<phig.domain.Path>, scope: phig.domain.RefScope) -> Target fails { Usage } {
+    let name = stage_path(stage)
+    if !(stage is .Log || stage is .SnapshotLog) { reject_scope(scope, name)? }
+    if stage is .Log || stage is .SnapshotLog {
+        parse_log_target(name, words, move paths, scope)?
+    } else if stage is .Show || stage is .SnapshotShow {
+        parse_show_target(name, words, move paths)?
+    } else if stage is .Compare || stage is .SnapshotCompare {
+        parse_compare_target(name, words, move paths)?
+    } else if stage is .Diff || stage is .SnapshotDiff {
+        parse_diff_target(name, words, move paths)?
+    } else if stage is .Refs || stage is .SnapshotRefs {
+        reject_target_words(name, words, paths)?
+        .Refs
+    } else if stage is .Status || stage is .SnapshotStatus {
+        reject_target_words(name, words, paths)?
+        .Status
+    } else if stage is .Tree || stage is .SnapshotTree {
+        parse_tree_target(name, words, move paths)?
+    } else if stage is .Blame || stage is .SnapshotBlame {
+        parse_blame_target(name, words, move paths)?
+    } else if stage is .Stash || stage is .SnapshotStash {
+        reject_target_words(name, words, paths)?
+        .Stash
+    } else {
+        fail refuse("unknown snapshot target\n")
+    }
+}
+
+priv fn finish_config(mut st: Scan) -> Request fails { Usage } {
+    let name = stage_path(st.stage)
+    reject_scope(st.scope, name)?
+    require_no_operands(mut st, name)?
+    if st.stage is .Config {
+        fail refuse("`phig config` needs a subcommand: path, init or check\nTry `phig help config`.\n")
+    }
+    if st.stage is .ConfigPath {
+        let command = Command.ConfigPath
+        return build_request(st, move command)
+    }
+    if st.stage is .ConfigInit {
+        let command = Command.ConfigInit { force: st.force }
+        return build_request(st, move command)
+    }
+    let command = Command.ConfigCheck
+    build_request(st, move command)
+}
+
+priv fn require_no_operands(mut st: Scan, name: str) fails { Usage } {
+    let words = std.mem.take(mut st.words)
+    if words.len() > 0 { fail unexpected_argument(name, words[0].clone()) }
+    let paths = std.mem.take(mut st.raw_paths)
+    reject_paths(name, paths)?
+}
+
+priv fn finish_select(mut st: Scan) -> Request fails { Usage } {
+    reject_scope(st.scope, "select")?
+    let words = std.mem.take(mut st.words)
+    let paths = std.mem.take(mut st.raw_paths)
+    if words.len() > 1 { fail unexpected_argument("select", words[1].clone()) }
+    let kind: phig.app.SelectKind = match st.kind {
+        .Some(k) => k,
+        .None => fail refuse("`phig select` needs --kind: commit, ref, file, hunk, line or compare\nTry `phig select --kind commit --format oid`.\n"),
+    }
+    if kind is .Line && paths.len() != 1 {
+        fail refuse("line selection requires exactly one path after `--`; got ${paths.len()}\nTry `phig select --kind line HEAD -- PATH`.\n")
+    }
+    let rev: str = if words.len() == 1 { words[0].clone() } else { "HEAD" }
+    let json: bool = match st.format { .Some(f) => f == "json", .None => true }
+    let base = std.mem.take(mut st.base)
+    let command = Command.Select { kind, json, rev, base, paths }
+    build_request(st, move command)
+}
+
+priv fn finish_completions(mut st: Scan) -> Request fails { Usage } {
+    reject_scope(st.scope, "completions")?
+    let words = std.mem.take(mut st.words)
+    reject_paths("completions", std.mem.take(mut st.raw_paths))?
+    if words.len() == 0 {
+        fail refuse("`phig completions` needs a shell: bash, zsh, fish, elvish or powershell\nTry `phig completions bash`.\n")
+    }
+    if words.len() > 1 { fail unexpected_argument("completions", words[1].clone()) }
+    let shell = words[0].clone()
+    if !is_shell(shell) {
+        fail refuse("unknown shell `${shell}` for `phig completions`; expected bash, zsh, fish, elvish or powershell\n")
+    }
+    let command = Command.Completions { shell }
+    build_request(st, move command)
+}
+
+priv fn finish_help(mut st: Scan) -> Request fails { Usage } {
+    reject_scope(st.scope, "help")?
+    let paths = std.mem.take(mut st.raw_paths)
+    reject_paths("help", paths)?
+    let words = std.mem.take(mut st.words)
+    if words.len() == 0 { fail Usage { text: help(), code: 0 } }
+    match help_topic_path(words) {
+        .Some(path) => fail Usage { text: command_help(path) ?? help(), code: 0 },
+        .None => {
+            let shown = join_words(words)
+            let near = closest_command(shown)
+            fail refuse("unknown help topic `${shown}`; did you mean \"${near}\"?\nTry `phig help` for the command list.\n")
+        },
+    }
+}
+
+priv fn finish_misc(mut st: Scan) -> Request fails { Usage } {
+    let name = stage_path(st.stage)
+    reject_scope(st.scope, name)?
+    require_no_operands(mut st, name)?
+    if st.stage is .Manpage {
+        let command = Command.Manpage { dir: std.mem.take(mut st.dir) }
+        return build_request(st, move command)
+    }
+    if st.stage is .Update {
+        let command = Command.Update { check: st.update_check }
+        return build_request(st, move command)
+    }
+    let command = Command.Version { json: st.json_flag }
+    build_request(st, move command)
+}
+
+// ---- friendly guesses and suggestions ----
+
+priv fn path_from_str(s: str) -> phig.domain.Path {
+    let bytes: Vec<u8> = std.bytes.of_str(s)
+    phig.domain.Path.of(bytes)
+}
+
+priv fn paths_from_words(move words: Vec<str>) -> Vec<phig.domain.Path> {
+    let out: Vec<phig.domain.Path> = Vec.with_capacity(words.len())
+    for word in move words { out.push(path_from_str(word)) }
+    out
+}
+
+priv fn looks_like_path(w: str) -> bool {
+    if w == "." || w == ".." { return true }
+    if w.starts_with("/") || w.starts_with("./") || w.starts_with("../") || w.starts_with("~/") { return true }
+    if w.contains("/") { return true }
+    if w.contains("..") { return false }
+    w.contains(".")
+}
+
+priv fn all_look_like_paths(words: Vec<str>) -> bool {
+    for w in words { if !looks_like_path(w) { return false } }
+    true
+}
+
+priv fn join_words(words: Vec<str>) -> str {
+    let out = ""
+    for w in words {
+        if out.len() > 0 { out.push(" ") }
+        out.push(w)
+    }
+    out
+}
+
+priv fn finish_guess(mut st: Scan) -> Request fails { Usage } {
+    let paths = std.mem.take(mut st.raw_paths)
+    if paths.len() > 0 {
+        fail refuse("unexpected argument after `--` after a guessed word\nTry `phig log -- PATH` for a path filter.\n")
+    }
+    let words = std.mem.take(mut st.words)
+    if words.len() == 1 { return finish_guess_one(st, words[0].clone())? }
+    finish_guess_many(st, move words)?
+}
+
+priv fn finish_guess_one(st: Scan, word: str) -> Request fails { Usage } {
+    let scope = st.scope
+    if scope.is_empty() {
+        if !looks_like_path(word) {
+            match nearest_within(word, 2u64) {
+                .Some(near) => fail refuse("unknown command `${word}`; did you mean \"${near}\"?\nTry `phig --help` to see every command.\n"),
+                .None => (),
+            }
+        }
+        let command = Command.Browse { view: .Guess { word: word.clone() } }
+        return build_request(st, move command)
+    }
+    if looks_like_path(word) {
+        let list: Vec<phig.domain.Path> = [path_from_str(word)]
+        let range = phig.domain.Range { rev: .None, scope, paths: list }
+        let command = Command.Browse { view: .Log { range } }
+        return build_request(st, move command)
+    }
+    let range = phig.domain.Range { rev: .Some(word.clone()), scope, paths: [] }
+    let command = Command.Browse { view: .Log { range } }
+    build_request(st, move command)
+}
+
+priv fn finish_guess_many(st: Scan, move words: Vec<str>) -> Request fails { Usage } {
+    if all_look_like_paths(words) {
+        let filenames = paths_from_words(move words)
+        let rev: Option<str> = if st.scope.is_empty() { .Some("HEAD") } else { .None }
+        let range = phig.domain.Range { rev, scope: st.scope, paths: filenames }
+        let command = Command.Browse { view: .Log { range } }
+        return build_request(st, move command)
+    }
+    let first = words[0].clone()
+    let phrase = join_words(words)
+    let near = closest_command(phrase)
+    fail refuse("unknown command `${first}`; did you mean \"${near}\"?\nTry `phig --help` to see every command.\n")
+}
+
+priv fn canonical_word(word: str) -> str {
+    if word == "branches" { "refs" }
+    else if word == "changes" { "status" }
+    else if word == "stashes" { "stash" }
+    else if word == "files" { "tree" }
+    else { word.clone() }
+}
+
+priv fn help_topic_path(words: Vec<str>) -> Option<str> {
+    if words.len() == 0 { return .Some("") }
+    let out: str = ""
+    for i in 0..words.len() {
+        if i > 0 { out.push(" ") }
+        out.push(canonical_word(words[i]))
+    }
+    match find_doc(out) {
+        .Some(_) => .Some(out),
+        .None => .None,
+    }
+}
+
+priv fn command_candidates() -> Vec<str> {
+    [
+        "log", "show", "compare", "diff", "refs", "branches", "status", "changes",
+        "tree", "files", "blame", "stash", "stashes", "config", "snapshot", "select",
+        "completions", "manpage", "update", "version", "help",
+        "config path", "config init", "config check",
+        "snapshot log", "snapshot show", "snapshot compare", "snapshot diff",
+        "snapshot refs", "snapshot status", "snapshot tree", "snapshot blame", "snapshot stash",
+    ]
+}
+
+priv fn nearest_within(text: str, limit: u64) -> Option<str> {
+    let best = ""
+    let best_d: u64 = limit + 1
+    for cand in command_candidates() {
+        match std.text.damerau_levenshtein(text, cand, limit) {
+            .Some(d) => {
+                if d < best_d { best_d = d; best = cand.clone() }
+            },
+            .None => (),
+        }
+    }
+    if best.len() == 0 { .None } else { .Some(best) }
+}
+
+priv fn closest_command(text: str) -> str {
+    match nearest_within(text, 64u64) {
+        .Some(cand) => cand,
+        .None => "log",
+    }
+}
+
+priv fn closest_of(text: str, options: [str]) -> str {
+    let best = options[0].clone()
+    let best_d: u64 = 65u64
+    for cand in options {
+        match std.text.damerau_levenshtein(text, cand, 64u64) {
+            .Some(d) => {
+                if d < best_d { best_d = d; best = cand.clone() }
+            },
+            .None => (),
+        }
+    }
+    best
+}
+
+// ---- shell completions ----
+
+/// Whether `shell` names a completion target this program can emit.
+pub fn is_shell(shell: str) -> bool {
+    shell == "bash" || shell == "zsh" || shell == "fish" || shell == "elvish" || shell == "powershell"
+}
+
+/// A shell completion script for `shell`: bash, zsh, fish, elvish or powershell.
+pub fn completions(shell: str) -> str fails { Usage } {
+    if shell == "bash" { return cli.complete(completion_spec(), cli.Shell.Bash) }
+    if shell == "zsh" { return cli.complete(completion_spec(), cli.Shell.Zsh) }
+    if shell == "fish" { return cli.complete(completion_spec(), cli.Shell.Fish) }
+    if shell == "elvish" { return elvish_script() }
+    if shell == "powershell" { return powershell_script() }
+    fail refuse("unknown shell `${shell}` for `phig completions`; expected bash, zsh, fish, elvish or powershell\n")
+}
+
+priv fn add_flag(mut s: cli.Spec, cmd: cli.CmdId, field: str, short: str, long: str, help: str) {
+    let role = cli.ArgRole.Flag { short: short.clone(), long: long.clone() }
+    let _ = cli.arg(mut s, cmd, field.clone(), cli.Kind.Flag, cli.Attrs { role, help: help.clone() })
+}
+
+priv fn add_option(mut s: cli.Spec, cmd: cli.CmdId, field: str, short: str, long: str, value_name: str, help: str, complete: str) {
+    let role = cli.ArgRole.Option { short: short.clone(), long: long.clone(), value_name: value_name.clone() }
+    let _ = cli.arg(mut s, cmd, field.clone(), cli.Kind.One, cli.Attrs { role, help: help.clone(), complete: complete.clone() })
+}
+
+priv fn add_choice_option(mut s: cli.Spec, cmd: cli.CmdId, field: str, long: str, value_name: str, help: str, choices: Vec<str>) {
+    let role = cli.ArgRole.Option { long: long.clone(), value_name: value_name.clone() }
+    let _ = cli.arg(mut s, cmd, field.clone(), cli.Kind.One, cli.Attrs { role, help: help.clone(), choices: choices.clone() })
+}
+
+priv fn add_positional(mut s: cli.Spec, cmd: cli.CmdId, field: str, kind: cli.Kind, value_name: str, help: str, complete: str) {
+    let role = cli.ArgRole.Positional { value_name: value_name.clone() }
+    let _ = cli.arg(mut s, cmd, field.clone(), kind, cli.Attrs { role, help: help.clone(), complete: complete.clone() })
+}
+
+priv fn add_choices_positional(mut s: cli.Spec, cmd: cli.CmdId, field: str, kind: cli.Kind, value_name: str, help: str, complete: str, choices: Vec<str>) {
+    let role = cli.ArgRole.Positional { value_name: value_name.clone() }
+    let _ = cli.arg(mut s, cmd, field.clone(), kind, cli.Attrs { role, help: help.clone(), complete: complete.clone(), choices: choices.clone() })
+}
+
+priv fn add_global_completion_args(mut s: cli.Spec, root: cli.CmdId) {
+    add_option(mut s, root, "repo", "C", "repo", "PATH", "repository or path inside one (default: .)", "dirs")
+    add_option(mut s, root, "config", "", "config", "PATH", "load configuration from this exact file", "files")
+    add_flag(mut s, root, "no_config", "", "no-config", "ignore all configuration files")
+    add_flag(mut s, root, "no_alt_screen", "", "no-alt-screen", "render on the normal screen, keeping scrollback")
+    add_flag(mut s, root, "all", "", "all", "include every ref")
+    add_flag(mut s, root, "branches", "", "branches", "include every local branch")
+    add_flag(mut s, root, "remotes", "", "remotes", "include every remote-tracking branch")
+    add_flag(mut s, root, "tags", "", "tags", "include every tag")
+}
+
+priv fn add_paths_arg(mut s: cli.Spec, cmd: cli.CmdId) {
+    add_positional(mut s, cmd, "paths", cli.Kind.Many, "PATH", "literal paths after --", "files")
+}
+
+priv fn add_rev_paths_args(mut s: cli.Spec, cmd: cli.CmdId) {
+    add_positional(mut s, cmd, "rev", cli.Kind.Maybe, "REV", "revision (default: HEAD)", "none")
+    add_paths_arg(mut s, cmd)
+}
+
+priv fn add_browse_commands(mut s: cli.Spec) {
+    let log = cli.sub(mut s, cli.ROOT_CMD, "log", "browse commit history (default)")
+    add_rev_paths_args(mut s, log)
+    let show = cli.sub(mut s, cli.ROOT_CMD, "show", "open one commit and its diff")
+    add_rev_paths_args(mut s, show)
+    let cmp = cli.sub(mut s, cli.ROOT_CMD, "compare", "compare a branch to its merge base with HEAD")
+    add_positional(mut s, cmp, "base", cli.Kind.Maybe, "BASE", "base ref", "none")
+    add_positional(mut s, cmp, "head", cli.Kind.Maybe, "HEAD", "head revision (default: HEAD)", "none")
+    add_paths_arg(mut s, cmp)
+    let diff = cli.sub(mut s, cli.ROOT_CMD, "diff", "compare two exact revision endpoints")
+    add_positional(mut s, diff, "left", cli.Kind.One, "LEFT", "left endpoint", "none")
+    add_positional(mut s, diff, "right", cli.Kind.One, "RIGHT", "right endpoint", "none")
+    add_paths_arg(mut s, diff)
+    let _ = cli.sub_aliased(mut s, cli.ROOT_CMD, "refs", ["branches"], "browse local, remote and tag refs")
+    let _ = cli.sub_aliased(mut s, cli.ROOT_CMD, "status", ["changes"], "inspect working-tree and index status")
+    let tree = cli.sub_aliased(mut s, cli.ROOT_CMD, "tree", ["files"], "browse a revision's tree")
+    add_positional(mut s, tree, "rev", cli.Kind.Maybe, "REV", "revision (default: HEAD)", "none")
+    add_positional(mut s, tree, "path", cli.Kind.Maybe, "PATH", "optional path", "files")
+    let blame = cli.sub(mut s, cli.ROOT_CMD, "blame", "inspect line attribution for one path")
+    add_positional(mut s, blame, "rev", cli.Kind.Maybe, "REV", "revision (default: HEAD)", "none")
+    add_positional(mut s, blame, "path", cli.Kind.One, "PATH", "required path after --", "files")
+    let _ = cli.sub_aliased(mut s, cli.ROOT_CMD, "stash", ["stashes"], "inspect stash entries")
+}
+
+priv fn add_config_commands(mut s: cli.Spec) {
+    let config = cli.sub(mut s, cli.ROOT_CMD, "config", "print or create the XDG configuration")
+    let _ = cli.sub(mut s, config, "path", "print the effective configuration path")
+    let init = cli.sub(mut s, config, "init", "write the documented default configuration")
+    add_flag(mut s, init, "force", "", "force", "overwrite an existing configuration file")
+    let _ = cli.sub(mut s, config, "check", "parse and validate the effective configuration")
+}
+
+priv fn add_snapshot_target(mut s: cli.Spec, snapshot: cli.CmdId, name: str) {
+    let target = cli.sub(mut s, snapshot, name.clone(), "snapshot of ${name}")
+    if name == "log" || name == "show" {
+        add_rev_paths_args(mut s, target)
+    } else if name == "compare" {
+        add_positional(mut s, target, "base", cli.Kind.Maybe, "BASE", "base ref", "none")
+        add_positional(mut s, target, "head", cli.Kind.Maybe, "HEAD", "head revision (default: HEAD)", "none")
+        add_paths_arg(mut s, target)
+    } else if name == "diff" {
+        add_positional(mut s, target, "left", cli.Kind.One, "LEFT", "left endpoint", "none")
+        add_positional(mut s, target, "right", cli.Kind.One, "RIGHT", "right endpoint", "none")
+        add_paths_arg(mut s, target)
+    } else if name == "tree" {
+        add_positional(mut s, target, "rev", cli.Kind.Maybe, "REV", "revision (default: HEAD)", "none")
+        add_positional(mut s, target, "path", cli.Kind.Maybe, "PATH", "optional path", "files")
+    } else if name == "blame" {
+        add_positional(mut s, target, "rev", cli.Kind.Maybe, "REV", "revision (default: HEAD)", "none")
+        add_positional(mut s, target, "path", cli.Kind.One, "PATH", "required path after --", "files")
+    }
+}
+
+priv fn add_snapshot_commands(mut s: cli.Spec) {
+    let snapshot = cli.sub(mut s, cli.ROOT_CMD, "snapshot", "emit a deterministic phig/1 JSON snapshot")
+    add_choice_option(mut s, snapshot, "format", "format", "FORMAT", "output format", ["json"])
+    add_option(mut s, snapshot, "offset", "", "offset", "N", "start at this item offset", "none")
+    for name in ["log", "show", "compare", "diff", "refs", "status", "tree", "blame", "stash"] {
+        add_snapshot_target(mut s, snapshot, name)
+    }
+}
+
+priv fn add_tool_commands(mut s: cli.Spec) {
+    let select = cli.sub(mut s, cli.ROOT_CMD, "select", "interactively select one exact object")
+    add_choice_option(mut s, select, "kind", "kind", "KIND", "selection kind", ["commit", "ref", "file", "hunk", "line", "compare"])
+    add_choice_option(mut s, select, "format", "format", "FORMAT", "result format", ["json", "oid"])
+    add_option(mut s, select, "base", "", "base", "BASE", "comparison base", "none")
+    add_positional(mut s, select, "rev", cli.Kind.Maybe, "REV", "revision (default: HEAD)", "none")
+    add_paths_arg(mut s, select)
+    let comp = cli.sub(mut s, cli.ROOT_CMD, "completions", "generate shell completions")
+    add_choices_positional(mut s, comp, "shell", cli.Kind.One, "SHELL", "shell to complete for", "bash zsh fish elvish powershell", ["bash", "zsh", "fish", "elvish", "powershell"])
+    let man = cli.sub(mut s, cli.ROOT_CMD, "manpage", "print the phig manual page")
+    add_option(mut s, man, "output_dir", "", "output-dir", "DIR", "write every page into DIR", "dirs")
+    let update = cli.sub(mut s, cli.ROOT_CMD, "update", "check for or install the latest release")
+    add_flag(mut s, update, "check", "", "check", "check only without installing")
+    let version = cli.sub(mut s, cli.ROOT_CMD, "version", "print version information")
+    add_flag(mut s, version, "json", "", "json", "emit a phig/1 version JSON object")
+    let help = cli.sub(mut s, cli.ROOT_CMD, "help", "show the overview or details for one command")
+    add_positional(mut s, help, "words", cli.Kind.Many, "COMMAND", "command words", "log show compare diff refs status tree blame stash config snapshot select completions manpage update version help")
+}
+
+priv fn completion_spec() -> cli.Spec {
+    let s: cli.Spec = cli.root(NAME.clone(), "a fast, read-only terminal Git history and diff browser")
+    add_global_completion_args(mut s, cli.ROOT_CMD)
+    add_browse_commands(mut s)
+    add_config_commands(mut s)
+    add_snapshot_commands(mut s)
+    add_tool_commands(mut s)
+    cli.with_version(move s, "${NAME} ${VERSION}")
+}
+
+priv fn elvish_script() -> str {
+    let out = "# Elvish completion for phig -- generated by phig ${VERSION}\n"
+    out.push("set edit:completion:arg-completer[phig] = {|@words|\n")
+    out.push("    put log show compare diff refs status tree blame stash config snapshot select completions manpage update version help\n")
+    out.push("    put --repo --config --no-config --no-alt-screen --all --branches --remotes --tags --help --version\n")
+    out.push("}\n")
+    out
+}
+
+priv fn powershell_script() -> str {
+    let out = "# PowerShell completion for phig -- generated by phig ${VERSION}\n"
+    out.push("Register-ArgumentCompleter -Native -CommandName phig -ScriptBlock {\n")
+    out.push("    param($$wordToComplete, $$commandAst, $$cursorPosition)\n")
+    out.push("    $$words = @('log','show','compare','diff','refs','status','tree','blame','stash','config','snapshot','select','completions','manpage','update','version','help')\n")
+    out.push("    $$options = @('--repo','-C','--config','--no-config','--no-alt-screen','--all','--branches','--remotes','--tags','--help','-h','--version','-V')\n")
+    out.push("    @($$words + $$options) | Where-Object { $$_ -like \"$$wordToComplete*\" } | ForEach-Object {\n")
+    out.push("        [System.Management.Automation.CompletionResult]::new($$_, $$_, 'ParameterValue', $$_)\n")
+    out.push("    }\n")
+    out.push("}\n")
+    out
+}

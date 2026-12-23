@@ -1,0 +1,231 @@
+/// Man(7) roff pages generated from the same command descriptions the command line prints.
+namespace phig.manpage
+
+priv const DATE: str = "2026-08-19"
+
+/// The roff page for `name` (`phig.1`, or `phig` without the section), or `.None` when unknown.
+pub fn page(name: str) -> Option<str> {
+    let base: str = if name.ends_with(".1") { name[0..name.len() - 2].clone() } else { name.clone() }
+    for d in phig.cli.docs() {
+        if d.file == base { return .Some(render_doc(d)) }
+    }
+    .None
+}
+
+/// Every page as `(file name, roff text)`, root first (`phig.1`, `phig-log.1`, ...).
+pub fn all() -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for d in phig.cli.docs() {
+        out.push(("${d.file}.1", render_doc(d)))
+    }
+    out
+}
+
+/// Append the roff `\[uXXXX]` escape for a non-ASCII scalar, four or six hex digits.
+priv fn push_roff_scalar(mut out: str, cp: u32) {
+    let hex = "0123456789ABCDEF"
+    out.push("\\[u")
+    if cp > 0xffffu32 {
+        for shift in [20u32, 16, 12, 8, 4, 0] {
+            let n: u32 = (cp >> shift) & 15u32
+            out.push_byte(hex.byte(n.to_u64()) & 127u8)
+        }
+    } else {
+        for shift in [12u32, 8, 4, 0] {
+            let n: u32 = (cp >> shift) & 15u32
+            out.push_byte(hex.byte(n.to_u64()) & 127u8)
+        }
+    }
+    out.push("]")
+}
+
+/// Escape roff text: backslashes, hyphens, non-ASCII scalars and a leading control character.
+priv fn roff_line(line: str) -> str {
+    let body = ""
+    let i: u64 = 0
+    while i < line.len() {
+        let d = std.text.decode_char(line, i)
+        let cp: u32 = d.c
+        if cp == '\\' { body.push("\\\\") }
+        else if cp == '-' { body.push("\\-") }
+        else if cp < 128u32 { body.push_byte(cp.to_u8()) }
+        else { push_roff_scalar(mut body, cp) }
+        i += d.len
+    }
+    if body.starts_with(".") || body.starts_with("'") { "\\&${body}" } else { body }
+}
+
+/// Escape every line of `text` for roff, keeping line breaks.
+priv fn roff(text: str) -> str {
+    let out = ""
+    let first = true
+    for line in text.lines() {
+        if !first { out.push("\n") }
+        out.push(roff_line(line))
+        first = false
+    }
+    out
+}
+
+priv fn push_about(mut out: str, about: str) {
+    out.push(roff(about))
+    if !about.ends_with(".") { out.push(".") }
+    out.push("\n")
+}
+
+priv fn global_items() -> Vec<phig.cli.HelpItem> {
+    phig.cli.global_options()
+}
+
+priv fn top_level_commands() -> Vec<phig.cli.HelpItem> {
+    let out: Vec<phig.cli.HelpItem> = []
+    for d in phig.cli.docs() {
+        if d.path.len() == 0 || d.path.contains(" ") { continue }
+        let text = d.about.clone()
+        if d.path == "refs" { text.push(" Alias: branches.") }
+        else if d.path == "status" { text.push(" Alias: changes.") }
+        else if d.path == "tree" { text.push(" Alias: files.") }
+        else if d.path == "stash" { text.push(" Alias: stashes.") }
+        out.push(phig.cli.HelpItem { name: d.path.clone(), about: text })
+    }
+    out
+}
+
+priv fn push_header(mut out: str, d: phig.cli.CommandDoc) {
+    out.push(".TH ${d.title} 1 \"${DATE}\" \"${phig.cli.NAME} ${phig.cli.VERSION}\" \"phig Manual\"\n")
+    out.push(".SH NAME\n")
+    out.push("${roff_line(d.file)} \\- ${roff_line(d.about)}\n")
+    out.push(".SH SYNOPSIS\n")
+    out.push(".B ${roff_line(d.usage)}\n")
+}
+
+priv fn push_description(mut out: str, d: phig.cli.CommandDoc) {
+    out.push(".SH DESCRIPTION\n")
+    out.push(".PP\n")
+    push_about(mut out, d.about)
+    if d.details.len() > 0 {
+        out.push(".PP\n")
+        push_about(mut out, d.details)
+    }
+}
+
+priv fn push_items(mut out: str, items: Vec<phig.cli.HelpItem>) {
+    for it in items {
+        out.push(".TP\n")
+        out.push(".B ${roff_line(it.name)}\n")
+        push_about(mut out, it.about)
+    }
+}
+
+priv fn push_commands(mut out: str, items: Vec<phig.cli.HelpItem>) {
+    out.push(".SH COMMANDS\n")
+    push_items(mut out, items)
+}
+
+priv fn push_options(mut out: str, d: phig.cli.CommandDoc) {
+    let opts: Vec<phig.cli.HelpItem> = d.options.clone()
+    if d.path.len() > 0 { opts.append_move(move global_items()) }
+    if opts.len() == 0 { return }
+    out.push(".SH OPTIONS\n")
+    push_items(mut out, opts)
+}
+
+priv fn join_keys(keys: Vec<str>) -> str {
+    let out = ""
+    let first = true
+    for k in keys {
+        if !first { out.push(", ") }
+        out.push(k)
+        first = false
+    }
+    out
+}
+
+priv fn group_label(g: phig.actions.Group) -> str {
+    match g {
+        .Move => "Movement"
+        .Open => "Open and navigate"
+        .Views => "Views"
+        .Diff => "Diffs"
+        .Find => "Find"
+        .Compare => "Compare"
+        .Other => "Other"
+    }
+}
+
+priv fn push_keys(mut out: str) {
+    out.push(".SH KEYS\n")
+    out.push(".PP\nDefault keys before any [keys] remap in the configuration file.\n")
+    let commands = phig.actions.commands()
+    for group in [
+        phig.actions.Group.Move, phig.actions.Group.Open, phig.actions.Group.Views,
+        phig.actions.Group.Diff, phig.actions.Group.Find, phig.actions.Group.Compare,
+        phig.actions.Group.Other,
+    ] {
+        out.push(".SS ${roff_line(group_label(group))}\n")
+        for c in commands {
+            if c.group != group { continue }
+            out.push(".TP\n")
+            out.push(".B ${roff_line(c.name)}\n")
+            let text = c.label.clone()
+            if c.keys.len() > 0 {
+                text.push(" (")
+                text.push(join_keys(c.keys))
+                text.push(")")
+            }
+            push_about(mut out, text)
+        }
+    }
+}
+
+priv fn push_files(mut out: str) {
+    out.push(".SH FILES\n")
+    out.push(".TP\n.B $$XDG_CONFIG_HOME/phig/config.toml\nUser configuration when XDG_CONFIG_HOME is set.\n")
+    out.push(".TP\n.B $$HOME/.config/phig/config.toml\nUser configuration when XDG_CONFIG_HOME is unset.\n")
+}
+
+priv fn push_env(mut out: str) {
+    out.push(".SH ENVIRONMENT\n")
+    out.push(".TP\n.B PHIG_CONFIG\nConfiguration file used when --config is omitted; --no-config ignores it.\n")
+    out.push(".TP\n.B XDG_CONFIG_HOME\nBase directory for the default configuration path.\n")
+    out.push(".TP\n.B NO_COLOR\nDisable color when ui.color is auto.\n")
+    out.push(".TP\n.B TERM\nA dumb terminal selects ASCII glyphs when ui.glyphs is auto.\n")
+}
+
+priv fn push_exit(mut out: str) {
+    out.push(".SH EXIT STATUS\n")
+    out.push(".TP\n.B 0\nSuccess.\n")
+    out.push(".TP\n.B 1\nClean cancellation or no selection.\n")
+    out.push(".TP\n.B 2\nInvalid command line or configuration.\n")
+    out.push(".TP\n.B 3\nRepository unavailable.\n")
+    out.push(".TP\n.B 4\nUnsupported Git, platform or context, or no controlling terminal.\n")
+    out.push(".TP\n.B 5\nGit operation failed.\n")
+    out.push(".TP\n.B 6\nUpdate unavailable or failed.\n")
+    out.push(".TP\n.B 70\nInternal or terminal invariant failure.\n")
+    out.push(".TP\n.B 128+N\nTerminated by signal N, when representable.\n")
+}
+
+priv fn push_root_extras(mut out: str) {
+    push_keys(mut out)
+    push_files(mut out)
+    push_env(mut out)
+    push_exit(mut out)
+}
+
+priv fn render_doc(d: phig.cli.CommandDoc) -> str {
+    let out = std.text.with_capacity(4096)
+    push_header(mut out, d)
+    push_description(mut out, d)
+    if d.path.len() == 0 {
+        push_commands(mut out, top_level_commands())
+    } else if d.commands.len() > 0 {
+        push_commands(mut out, d.commands)
+    }
+    if d.arguments.len() > 0 {
+        out.push(".SH ARGUMENTS\n")
+        push_items(mut out, d.arguments)
+    }
+    push_options(mut out, d)
+    if d.path.len() == 0 { push_root_extras(mut out) }
+    out
+}
