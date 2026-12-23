@@ -81,6 +81,9 @@ test "changes separated only by whitespace or one tiny token merge" {
     let (or2, nr2) = changed("keep a.b", "keep x.y")
     assert or2 == [(5u64, 8u64)]
     assert nr2 == [(5u64, 8u64)]
+    let (orw, nrw) = changed("keep a . b", "keep x . y")
+    assert orw == [(5u64, 10u64)]
+    assert nrw == [(5u64, 10u64)]
     let (or3, nr3) = changed("keep a foo b", "keep x foo y")
     assert or3 == [(5u64, 6u64), (11u64, 12u64)]
     assert nr3 == [(5u64, 6u64), (11u64, 12u64)]

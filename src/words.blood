@@ -86,23 +86,17 @@ priv fn count_shared(old: str, old_tokens: [Token], from: u64, to: u64) -> u64 {
     total
 }
 
-@inline
-priv fn is_all_space_gap(line: str, tokens: [Token], from: u64, to: u64) -> bool {
-    for i in from..to {
-        let t: Token = tokens[i]
-        if !is_space_byte(line.byte(t.start)) { return false }
-    }
-    true
-}
-
+/// A gap of whitespace alone, or whitespace around at most one unchanged token of <= 2 bytes.
 priv fn should_merge(line: str, tokens: [Token], previous: u64, current: u64) -> bool {
     if current == previous + 1u64 { return true }
-    if is_all_space_gap(line, tokens, previous + 1u64, current) { return true }
-    if current == previous + 2u64 {
-        let gap: Token = tokens[previous + 1u64]
-        return gap.end - gap.start <= 2u64
+    let nonspace: u64 = 0u64
+    for i in previous + 1u64..current {
+        let t: Token = tokens[i]
+        if is_space_byte(line.byte(t.start)) { continue }
+        nonspace += 1u64
+        if nonspace > 1u64 || t.end - t.start > 2u64 { return false }
     }
-    false
+    true
 }
 
 priv fn note_change(
