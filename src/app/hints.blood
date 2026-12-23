@@ -10,7 +10,7 @@ pub fn App.hints(a: App) -> Vec<(phig.actions.Action, str)> {
         .History => [(.Open, "open"), (.Search, "search"), (.Compare, "compare"), (.Peek, "peek"), (.Palette, "commands")]
         .Refs => [(.Open, "show history"), (.Compare, "compare"), (.Search, "search"), (.Copy, "copy name"), (.Palette, "commands")]
         .Changes => [(.Open, "open"), (.Peek, "peek"), (.Blame, "blame"), (.Refresh, "reload"), (.Palette, "commands")]
-        .Files => [(.Open, "open"), (.Back, "up"), (.Blame, "blame"), (.FileHistory, "history"), (.Palette, "commands")]
+        .Files => [(.Open, "open"), (.FilePicker, "find file"), (.Back, "up"), (.Blame, "blame"), (.FileHistory, "history"), (.Palette, "commands")]
         .Stashes => [(.Open, "open"), (.Peek, "peek"), (.Copy, "copy id"), (.Palette, "commands")]
     }
 }

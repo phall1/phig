@@ -72,6 +72,29 @@ test "question mark help lists keys and Esc closes it" {
     }
 }
 
+test "f on Files finds any file in the revision, including nested ones" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.sys.SleepSys } {
+        let .Some(bin) = require_bin() else { return }
+        let r: Repo = Repo.linear("phig-e2e-find-any-file")?
+        defer Repo.close_quiet(move r)
+        let root: str = Repo.path(r)
+        let s: Session = Session.open(bin, [], root, 120u64, 30u64)?
+        defer Session.close_quiet(move s)
+
+        s.expect_text("third commit", 5000u64)?
+        s.key("4")
+        s.expect_text("src/", 3000u64)?
+        s.expect_no_text("main.rs")?
+        s.key("f")
+        s.expect_text("Type part of a path", 3000u64)?
+        s.keys("main")
+        s.expect_text("src/main.rs", 3000u64)?
+        s.key("enter")
+        s.expect_text("known changed line", 3000u64)?
+        s.expect_gone("Type part of a path", 2000u64)?
+    }
+}
+
 test "c compares with a branch picked from the picker" {
     provide { std.sys.Host, pty.PtySys, std.os.Libc, std.sys.SleepSys } {
         let .Some(bin) = require_bin() else { return }

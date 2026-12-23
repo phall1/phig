@@ -45,7 +45,7 @@ priv struct PickerLayout {
 pub fn draw(mut g: terminal.Grid, a: phig.app.App, s: phig.view.paint.Scene) {
     match a.overlay {
         .Help { top } => draw_help(mut g, a, s, top),
-        .Picker { picker } => draw_picker(mut g, s, picker),
+        .Picker { picker } => draw_picker(mut g, a, s, picker),
         .None => ()
         .Search { .. } => ()
     }
@@ -423,12 +423,12 @@ priv fn picker_layout(cols: u64, rows: u64, picker: phig.app.Picker) -> Option<P
     }
 }
 
-priv fn draw_picker(mut g: terminal.Grid, s: phig.view.paint.Scene, picker: phig.app.Picker) {
+priv fn draw_picker(mut g: terminal.Grid, a: phig.app.App, s: phig.view.paint.Scene, picker: phig.app.Picker) {
     let .Some(layout) = picker_layout(g.cols, g.rows, picker) else { return }
     paint_surface(mut g, s, layout.surface)
     draw_prompt(mut g, s, picker, layout)
     if picker.choices.is_empty() {
-        draw_picker_empty(mut g, s, picker, layout)
+        draw_picker_empty(mut g, a, s, picker, layout)
     } else {
         draw_choices(mut g, s, picker, layout)
     }
@@ -473,6 +473,7 @@ priv fn draw_query(
         let placeholder = match picker.kind {
             .Commands => "Type a command"
             .Files => "Type part of a path"
+            .AnyFile => "Type part of a path"
             .CompareWith => "Compare with which branch, tag or commit?"
         }
         if qmax > 0 {
@@ -498,18 +499,44 @@ priv fn set_query_cursor(mut g: terminal.Grid, r: phig.layout.Rect, col: u64, y:
     terminal.set_cursor(mut g, cx, y, true)
 }
 
-priv fn draw_picker_empty(mut g: terminal.Grid, s: phig.view.paint.Scene, picker: phig.app.Picker, layout: PickerLayout) {
+priv fn draw_picker_empty(mut g: terminal.Grid, a: phig.app.App, s: phig.view.paint.Scene, picker: phig.app.Picker, layout: PickerLayout) {
     let r = layout.surface.content
     if r.h < 2 || r.w == 0 { return }
     let bg = s.theme.overlay_bg
     let y = r.y + 1
     let text_st = phig.view.paint.on(s.theme.text, bg)
+    let muted = phig.view.paint.on(s.theme.muted, bg)
+    if picker.kind is .AnyFile && draw_picker_paths_state(mut g, a, s, r, y, text_st, muted) { return }
     let msg = if picker.query.is_empty() { "Nothing matches" } else { "Nothing matches “${picker.query}”" }
     let _ = phig.view.paint.put(mut g, s.theme, r.x, y, r.w, msg, text_st)
     if r.h >= 3 && layout.visible >= 2 {
-        let muted = phig.view.paint.on(s.theme.muted, bg)
         let _ = phig.view.paint.put(mut g, s.theme, r.x, y + 1, r.w, "Ctrl+U clears", muted)
     }
+}
+
+/// Loading or failure text for the all-files picker; false once paths are ready.
+priv fn draw_picker_paths_state(
+    mut g: terminal.Grid,
+    a: phig.app.App,
+    s: phig.view.paint.Scene,
+    r: phig.layout.Rect,
+    y: u64,
+    text_st: terminal.Style,
+    muted: terminal.Style,
+) -> bool {
+    if a.finder.feed.failure is .Some(f) {
+        let _ = phig.view.paint.put(mut g, s.theme, r.x, y, r.w, "Could not ${f.what}", text_st)
+        if r.h >= 3 && !f.detail.is_empty() {
+            let _ = phig.view.paint.put(mut g, s.theme, r.x, y + 1, r.w, f.detail, muted)
+        }
+        return true
+    }
+    if a.finder.feed.loading || !a.finder.feed.loaded {
+        let dots = if s.theme.ascii { "..." } else { "…" }
+        let _ = phig.view.paint.put(mut g, s.theme, r.x, y, r.w, "Loading files$dots", text_st)
+        return true
+    }
+    false
 }
 
 priv fn draw_choices(mut g: terminal.Grid, s: phig.view.paint.Scene, picker: phig.app.Picker, layout: PickerLayout) {
@@ -567,7 +594,7 @@ priv fn draw_choice(
     if label_max > 0 {
         let base = phig.view.paint.on(s.theme.text, bg)
         let mark = found_style(s, bg)
-        let cut_front = kind is .Files
+        let cut_front = kind is .Files || kind is .AnyFile
         draw_marked(mut g, s, lx, y, label_max, choice.label, choice.spans, base, mark, cut_front)
     }
     if detail_w > 0 {

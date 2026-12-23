@@ -261,6 +261,17 @@ priv fn tree_args(id: phig.domain.Oid, path: Option<phig.domain.Path>) -> Vec<st
     ]
 }
 
+priv fn paths_args(id: phig.domain.Oid) -> Vec<std.bytes.Bytes> {
+    [
+        arg("ls-tree"),
+        arg("-r"),
+        arg("-z"),
+        arg("--name-only"),
+        arg("--end-of-options"),
+        arg(id.hex()),
+    ]
+}
+
 priv fn blame_args(id: phig.domain.Oid, path: phig.domain.Path) -> Vec<std.bytes.Bytes> {
     [
         arg("blame"),
@@ -1194,6 +1205,17 @@ priv fn load_tree(c: phig.git.Client, repo: phig.domain.Repository, rev: str, pa
     phig.git.Loaded.Tree { entries }
 }
 
+priv fn load_paths(c: phig.git.Client, repo: phig.domain.Repository, rev: str, stop: () -> bool) -> phig.git.Loaded needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { phig.git.Failure } {
+    let what: str = "read the file list"
+    let resolved: phig.domain.Oid = resolve_oid(c, root_cwd(repo), rev, repo.format)?
+    let out_raw: phig.git.process.Output = run_git(c, root_cwd(repo), paths_args(resolved), c.output_bytes, what, stop)?
+    let out: phig.git.process.Output = require_ok(move out_raw, what)?
+    let paths: Vec<phig.domain.Path> = phig.git.parse.paths(out.stdout.view_of()) catch {
+        bad => fail parse_failure(what, bad),
+    }
+    phig.git.Loaded.Paths { rev: rev.clone(), paths }
+}
+
 priv fn detect_binary(bytes: [u8], size: u64) -> Option<bool> {
     let probe: u64 = if size < 8000u64 { size } else { 8000u64 }
     let upto: u64 = if bytes.len() < probe { bytes.len() } else { probe }
@@ -1392,6 +1414,7 @@ pub fn load(c: phig.git.Client, repo: phig.domain.Repository, query: phig.git.Qu
         },
         phig.git.Query.Status { ignored } => load_status(c, repo, ignored, stop)?,
         phig.git.Query.Tree { rev, path } => load_tree(c, repo, rev, path, stop)?,
+        phig.git.Query.Paths { rev } => load_paths(c, repo, rev, stop)?,
         phig.git.Query.File { rev, path } => load_file(c, repo, rev, path, stop)?,
         phig.git.Query.Blame { rev, path } => load_blame(c, repo, rev, path, stop)?,
         phig.git.Query.Stashes => load_stashes(c, repo, stop)?,
