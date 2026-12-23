@@ -1297,6 +1297,7 @@ priv fn draw_hidden(
     row: phig.doc.Row,
     y: u64,
     bg: terminal.Color,
+    query: str,
 ) {
     let x = r.x + 2
     let right = r.x + r.w
@@ -1308,7 +1309,7 @@ priv fn draw_hidden(
     let n = row.a.to_u64()
     let unit = if n == 1 { "unchanged line" } else { "unchanged lines" }
     let text = " ${n} ${unit}"
-    let _ = paint_all(mut g, t, start, y, right - start, text, style, "")
+    let _ = paint_all(mut g, t, start, y, right - start, text, style, query)
 }
 
 
@@ -2250,17 +2251,6 @@ priv fn prepare_row_bg(
     }
 }
 
-priv fn text_cols_for(d: phig.doc.Doc, gutter: u64) -> u64 {
-    let is_diff = d.subject is .Commit { .. } || d.subject is .Compare { .. } || d.subject is .Working { .. }
-    let split = is_diff && d.look.split && d.width >= phig.doc.SPLIT_MIN_COLS
-    let room: u64 = if split {
-        if d.width > 1 { (d.width - 1) / 2 } else { 0 }
-    } else {
-        d.width
-    }
-    if room <= gutter { 0 } else { room - gutter }
-}
-
 priv fn draw_row(
     mut g: terminal.Grid,
     mut hl: Highlighter,
@@ -2303,7 +2293,7 @@ priv fn draw_row(
         .Hunk => draw_hunk(mut g, d, s.theme, r, row, y, content_bg, query)
         .Line => draw_unified_line(mut g, mut hl, d, s, r, row, y, content_bg, query, cols)
         .Note => draw_note(mut g, d, s, r, row, y, content_bg, query, cols)
-        .Hidden => draw_hidden(mut g, s.theme, r, row, y, content_bg)
+        .Hidden => draw_hidden(mut g, s.theme, r, row, y, content_bg, query)
         .Source => draw_source_row(mut g, mut hl, d, s, r, row, y, content_bg, query, cols)
         .Blame => draw_blame_row(mut g, mut hl, d, s, r, row_index, row, y, content_bg, query, cols)
         .File | .Pair => ()
@@ -2355,8 +2345,10 @@ pub fn draw(mut g: terminal.Grid, d: phig.doc.Doc, a: phig.app.App, s: phig.view
     let query = a.search.query
     let hl = highlighter()
     let cw = count_widths(d)
-    let gutter = phig.doc.Doc.gutter_cols(d)
-    let cols = Cols { gutter, text: text_cols_for(d, gutter) }
+    let cols = Cols {
+        gutter: phig.doc.Doc.gutter_cols(d)
+        text: phig.doc.Doc.text_cols(d)
+    }
     let trunc_diff = d.diff.truncated
     let trunc_blob = d.blob is .Some(b) && b.truncated
     let truncated = trunc_diff || trunc_blob

@@ -1558,3 +1558,19 @@ test "split preference falls back to unified below 100 columns" {
     assert row_span(g, 10, 1, 1) == "-"
     assert row_span(g, 12, 10, 1) == "let x = 1;"
 }
+
+test "hidden row search hits use the found style" {
+    let s = color_scene()
+    let a = test_app("changed")
+    let d = make_doc(move .Commit { rev: "HEAD", parent: 0, title: "" }, 58, [
+        phig.doc.Row { kind: .File, a: 0 },
+        phig.doc.Row { kind: .Hidden, a: 12 },
+    ])
+    d.diff.files.push(file_new(0, 1, "src/lib.rs", .Modified, 1, 1))
+    d.cursor = 99
+    let g = terminal.new_grid(60, 2)
+    draw(mut g, d, a, s, phig.layout.Rect { x: 0, y: 0, w: 60, h: 2 }, true)
+    assert row_span(g, 2, 15, 1) == "… 12 unchanged "
+    assert terminal.cell_style(g, 9, 1) == with_bg(s.theme.found, .Default)
+    assert terminal.cell_style(g, 16, 1) == s.theme.faint
+}
