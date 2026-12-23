@@ -107,7 +107,6 @@ priv fn App.press_search(mut a: App, move draft: str, before: Cursor, key: phig.
         a.search_accepted()
         return
     }
-    if key.code == terminal.KEY_BACKSPACE && draft.is_empty() { return }
     if key.code == terminal.KEY_DOWN || key.code == terminal.KEY_UP {
         a.act(if key.code == terminal.KEY_DOWN { .NextMatch } else { .PreviousMatch })
     } else if edit(mut draft, key) { a.search_edited(draft, before) }

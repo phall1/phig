@@ -758,3 +758,18 @@ test "compare_from uses the highlighted commit at row zero when no work row exis
     let bt = b.docs.len() - 1
     assert b.docs[bt].subject is .Compare { base, head, .. } && base == "main" && head == "HEAD"
 }
+
+test "backspace in an empty search keeps the prompt open and escape closes it" {
+    let a = started(120, 20)
+    answer(mut a, .History, .History { commits: test_commits(0, 5), more: false })
+    a.act(.Search)
+    assert a.overlay is .Search { draft, .. } && draft.is_empty()
+    a.press(phig.keys.Key { code: terminal.KEY_BACKSPACE })
+    assert a.overlay is .Search { draft, .. } && draft.is_empty()
+    a.press(phig.keys.Key { code: 'a' })
+    a.press(phig.keys.Key { code: terminal.KEY_BACKSPACE })
+    a.press(phig.keys.Key { code: terminal.KEY_BACKSPACE })
+    assert a.overlay is .Search { draft, .. } && draft.is_empty()
+    a.press(phig.keys.Key { code: terminal.KEY_ESCAPE })
+    assert a.overlay is .None
+}
