@@ -1,21 +1,25 @@
+# phig configuration. Every setting is shown with its default.
 version = 1
 
 [ui]
-preview = true
+preview = true             # accepted for old files; phig never opens a diff by itself
 alternate_screen = true
-mouse = false
-date = "relative" # relative, local, iso, unix
-color = "auto"    # auto, always, never
-glyphs = "auto"   # auto, unicode, ascii; auto falls back for TERM=dumb
-clipboard = "osc52" # osc52, off (press y to copy the current semantic selection)
+mouse = true
+date = "relative"          # relative, local, iso or unix
+color = "auto"             # auto, always or never
+glyphs = "auto"            # auto, unicode or ascii
+clipboard = true           # y copies the current commit ID or path
+syntax = true              # colour source files and patches
 
 [diff]
 context = 3
-algorithm = "histogram"
-whitespace = "show"
+algorithm = "histogram"    # myers, minimal, patience or histogram
+whitespace = "show"        # show, ignore-all, ignore-space-change or ignore-eol
+view = "unified"           # unified or split
+wrap = true
 
 [compare]
-mode = "merge-base"
+mode = "merge-base"        # merge-base or exact
 # preferred_base = "main"
 
 [limits]
@@ -25,18 +29,20 @@ blob_bytes = 8388608
 snapshot_items = 256
 
 [theme]
-accent = "cyan"
-muted = "dark-gray"
-added = "green"
-removed = "red"
-warning = "yellow"
-error = "red"
-selection_fg = "cyan"
-selection_bg = "reset" # native background; set a color for block selection
-graph_lanes = ["cyan", "green", "yellow", "magenta", "blue", "red"]
+# A colour name or #rrggbb; "" keeps the built-in choice.
+accent = ""
+muted = ""
+added = ""
+removed = ""
+warning = ""
+error = ""
+selection_fg = ""
+selection_bg = ""
+# Up to 16 colours for commit graph lanes; empty keeps the built-in list.
+graph_lanes = []
 
 # Keys name semantic actions, so remaps survive layout changes.
-# [keys]
+[keys]
 # open = "enter"
 # quit = "q"
 # view-refs = "r"

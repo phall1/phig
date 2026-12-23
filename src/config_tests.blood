@@ -1,0 +1,304 @@
+/// Tests for configuration parsing, colours, discovery, loading and initialization.
+namespace phig.config_tests
+
+priv fn parse_error(text: str) -> str {
+    try {
+        let _ = phig.config.parse(text, "cfg.toml")?
+        "no error"
+    } catch {
+        phig.config.Error { message } => message,
+    }
+}
+
+test "the default configuration carries the documented policy" {
+    let d = phig.config.Config {}
+    assert d.alternate_screen && d.mouse && d.clipboard
+    assert d.date == phig.config.DateMode.Relative
+    assert d.color == phig.config.ColorMode.Auto
+    assert d.glyphs == phig.config.GlyphMode.Auto
+    assert !d.split && d.wrap && d.syntax
+    assert d.context == 3 && d.algorithm == "histogram" && d.whitespace == "show"
+    assert d.compare_mode == phig.domain.CompareMode.MergeBase
+    assert d.preferred_base.is_none()
+    assert d.history_page == 256 && d.patch_bytes == 16_777_216
+    assert d.blob_bytes == 8_388_608 && d.snapshot_items == 256
+    assert d.theme.accent == "" && d.theme.muted == "" && d.theme.added == ""
+    assert d.theme.removed == "" && d.theme.warning == "" && d.theme.error == ""
+    assert d.theme.selection_fg == "" && d.theme.selection_bg == ""
+    assert d.theme.graph_lanes.is_empty() && d.keys.is_empty()
+}
+
+test "the example file matches the embedded copy and parses to exactly the defaults" {
+    provide { std.sys.SystemFs } {
+        let on_disk: str = std.sys.Fs.read_text("assets/config.example.toml")?
+        assert on_disk == phig.config.example.CONTENT
+    }
+    assert phig.config.parse(phig.config.example.CONTENT, "example.toml")? == phig.config.Config {}
+}
+
+test "a minimal file and preview are accepted with defaults" {
+    assert phig.config.parse("version = 1\n", "cfg.toml")? == phig.config.Config {}
+    assert phig.config.parse("version = 1\n[ui]\npreview = false\n", "cfg.toml")? == phig.config.Config {}
+    assert phig.config.parse("version = 1\n[ui]\npreview = true\n", "cfg.toml")? == phig.config.Config {}
+}
+
+test "every section reads the documented value" {
+    let text: str = """
+version = 1
+[ui]
+preview = false
+alternate_screen = false
+mouse = false
+date = "iso"
+color = "never"
+glyphs = "ascii"
+clipboard = false
+syntax = false
+[diff]
+context = 7
+algorithm = "myers"
+whitespace = "ignore-eol"
+view = "split"
+wrap = false
+[compare]
+mode = "exact"
+preferred_base = "main"
+[limits]
+history_page = 10
+patch_bytes = 100
+blob_bytes = 50
+snapshot_items = 20
+[theme]
+accent = "#FF8000"
+muted = "dark-gray"
+added = "light-green"
+removed = "red"
+warning = "yellow"
+error = "red"
+selection_fg = "cyan"
+selection_bg = "reset"
+graph_lanes = ["cyan", "#00ff00"]
+[keys]
+quit = "ctrl+q"
+open = "ctrl+o"
+"""
+    let c = phig.config.parse(text, "cfg.toml")?
+    assert !c.alternate_screen && !c.mouse && !c.clipboard && !c.syntax
+    assert c.date == phig.config.DateMode.Iso
+    assert c.color == phig.config.ColorMode.Never
+    assert c.glyphs == phig.config.GlyphMode.Ascii
+    assert c.context == 7 && c.algorithm == "myers" && c.whitespace == "ignore-eol"
+    assert c.split && !c.wrap
+    assert c.compare_mode == phig.domain.CompareMode.Exact
+    assert c.preferred_base == Option<str>.Some("main")
+    assert c.history_page == 10 && c.patch_bytes == 100
+    assert c.blob_bytes == 50 && c.snapshot_items == 20
+    assert c.theme.accent == "#FF8000" && c.theme.muted == "dark-gray"
+    assert c.theme.added == "light-green" && c.theme.removed == "red"
+    assert c.theme.warning == "yellow" && c.theme.error == "red"
+    assert c.theme.selection_fg == "cyan" && c.theme.selection_bg == "reset"
+    assert c.theme.graph_lanes.len() == 2 && c.theme.graph_lanes[1] == "#00ff00"
+    assert c.keys.len() == 2 && c.keys[0].0 == "quit" && c.keys[0].1 == "ctrl+q"
+    assert c.keys[1].0 == "open" && c.keys[1].1 == "ctrl+o"
+}
+
+test "the other enum choices parse" {
+    let c = phig.config.parse("version = 1\n[ui]\ndate = \"unix\"\ncolor = \"always\"\nglyphs = \"unicode\"\n[diff]\nalgorithm = \"patience\"\nwhitespace = \"ignore-space-change\"\nview = \"unified\"\n", "cfg.toml")?
+    assert c.date == phig.config.DateMode.Unix && c.color == phig.config.ColorMode.Always
+    assert c.glyphs == phig.config.GlyphMode.Unicode
+    assert c.algorithm == "patience" && c.whitespace == "ignore-space-change"
+    assert !c.split
+    let local = phig.config.parse("version=1\n[ui]\ndate='local'\ncolor='auto'\nglyphs='auto'\n[diff]\nalgorithm='minimal'\nwhitespace='ignore-all'\n", "cfg.toml")?
+    assert local.date == phig.config.DateMode.Local
+    assert local.algorithm == "minimal" && local.whitespace == "ignore-all"
+    let hist = phig.config.parse("version=1\n[ui]\ndate='relative'\ncolor='auto'\nglyphs='auto'\n[diff]\nalgorithm='histogram'\nwhitespace='show'\n", "cfg.toml")?
+    assert hist.algorithm == "histogram" && hist.whitespace == "show"
+}
+
+test "version and top-level shape are strict" {
+    assert parse_error("[ui]\nmouse = false\n") == "cfg.toml: missing field `version`; expected version = 1"
+    assert parse_error("version = 2\n") == "cfg.toml:1: unsupported version 2; expected 1"
+    assert parse_error("version = \"1\"\n") == "cfg.toml:1: version must be an integer, not a string"
+    assert parse_error("version = 1\nui = true\n") == "cfg.toml:2: ui must be a table, not a boolean"
+    assert parse_error("version = 1\n[limits]\nhistory_page = \"256\"\n") == "cfg.toml:3: limits.history_page must be an integer, not a string"
+}
+
+test "syntax errors name the file and line" {
+    let bad: str = parse_error("version = 1\n[ui]\nwat = ?\n")
+    assert bad.starts_with("cfg.toml:3: ")
+    let duplicate: str = parse_error("version = 1\nversion = 1\n")
+    assert duplicate.starts_with("cfg.toml:2: ")
+}
+
+test "bad enum values list the valid ones with the offending text and line" {
+    assert parse_error("version = 1\n[ui]\ndate = \"foo\"\n") == "cfg.toml:3: ui.date must be relative, local, iso or unix, not \"foo\""
+    assert parse_error("version = 1\n[ui]\ncolor = \"neon\"\n") == "cfg.toml:3: ui.color must be auto, always or never, not \"neon\""
+    assert parse_error("version = 1\n[ui]\nglyphs = \"emoji\"\n") == "cfg.toml:3: ui.glyphs must be auto, unicode or ascii, not \"emoji\""
+    assert parse_error("version = 1\n[diff]\nalgorithm = \"binary\"\n") == "cfg.toml:3: diff.algorithm must be myers, minimal, patience or histogram, not \"binary\""
+    assert parse_error("version = 1\n[diff]\nwhitespace = \"hide\"\n") == "cfg.toml:3: diff.whitespace must be show, ignore-all, ignore-space-change or ignore-eol, not \"hide\""
+    assert parse_error("version = 1\n[diff]\nview = \"sideways\"\n") == "cfg.toml:3: diff.view must be unified or split, not \"sideways\""
+    assert parse_error("version = 1\n[compare]\nmode = \"auto\"\n") == "cfg.toml:3: compare.mode must be merge-base or exact, not \"auto\""
+}
+
+test "wrong field types say what was expected and what arrived" {
+    assert parse_error("version = 1\n[ui]\nmouse = \"yes\"\n") == "cfg.toml:3: ui.mouse must be a boolean, not a string"
+    assert parse_error("version = 1\n[diff]\ncontext = true\n") == "cfg.toml:3: diff.context must be an integer, not a boolean"
+    assert parse_error("version = 1\n[compare]\npreferred_base = 1\n") == "cfg.toml:3: compare.preferred_base must be a string, not an integer"
+    assert parse_error("version = 1\n[theme]\ngraph_lanes = \"red\"\n") == "cfg.toml:3: theme.graph_lanes must be an array, not a string"
+    assert parse_error("version = 1\n[theme]\ngraph_lanes = [1]\n") == "cfg.toml:3: theme.graph_lanes[0] must be a string, not an integer"
+    assert parse_error("version = 1\n[keys]\nquit = true\n") == "cfg.toml:3: keys.quit must be a string, not a boolean"
+}
+
+test "unknown sections and fields suggest the nearest valid name" {
+    assert parse_error("version = 1\n[ui]\nmose = true\n") == "cfg.toml:3: unknown field `ui.mose`; did you mean `ui.mouse`?"
+    assert parse_error("version = 1\n[diif]\ncontext = 1\n") == "cfg.toml:2: unknown section `diif`; did you mean `diff`?"
+    assert parse_error("version = 1\nversoin = 1\n") == "cfg.toml:2: unknown field `versoin`; did you mean `version`?"
+    assert parse_error("version = 1\n[theme]\nacccent = \"red\"\n") == "cfg.toml:3: unknown field `theme.acccent`; did you mean `theme.accent`?"
+    assert parse_error("version = 1\n[keys]\nopne = \"x\"\n") == "cfg.toml:3: unknown action `opne` in [keys]; did you mean `open`?"
+}
+
+test "limits and context enforce the Rust ranges" {
+    assert parse_error("version = 1\n[diff]\ncontext = 1000\n") == "cfg.toml:3: diff.context must be between 0 and 999"
+    assert parse_error("version = 1\n[diff]\ncontext = -1\n") == "cfg.toml:3: diff.context must be between 0 and 999"
+    assert phig.config.parse("version = 1\n[diff]\ncontext = 0\n", "cfg.toml")?.context == 0
+    assert phig.config.parse("version = 1\n[diff]\ncontext = 999\n", "cfg.toml")?.context == 999
+    for field_text in ["history_page = 0", "history_page = 4097", "snapshot_items = 0",
+        "snapshot_items = 4097", "patch_bytes = 0", "blob_bytes = 0", "blob_bytes = -1"] {
+        let text: str = "version = 1\n[limits]\n${field_text}\n"
+        assert parse_error(text) == "cfg.toml:3: limits must be positive; item/page limits may not exceed 4096"
+    }
+    let good = phig.config.parse("version = 1\n[limits]\nhistory_page = 4096\nsnapshot_items = 1\npatch_bytes = 1\nblob_bytes = 1\n", "cfg.toml")?
+    assert good.history_page == 4096 && good.snapshot_items == 1
+}
+
+test "theme colours accept names and hex, allow unset, and limit lane lists" {
+    assert phig.config.parse("version = 1\n[theme]\naccent = \"\"\nmuted = \"reset\"\nadded = \"#00ff00\"\n", "cfg.toml")?.theme.added == "#00ff00"
+    assert parse_error("version = 1\n[theme]\naccent = \"notacolor\"\n") == "cfg.toml:3: theme.accent has invalid color `notacolor`"
+    assert parse_error("version = 1\n[theme]\ngraph_lanes = [\"red\", \"nope\"]\n") == "cfg.toml:3: theme.graph_lanes has invalid color `nope`"
+    let text: str = "version = 1\n[theme]\ngraph_lanes = [\"red\",\"red\",\"red\",\"red\",\"red\",\"red\",\"red\",\"red\",\"red\",\"red\",\"red\",\"red\",\"red\",\"red\",\"red\",\"red\",\"red\"]\n"
+    assert parse_error(text) == "cfg.toml:3: theme.graph_lanes must list between 1 and 16 colors"
+}
+
+test "key overrides are checked with file line numbers" {
+    assert parse_error("version = 1\n[keys]\nopen = \"wat\"\n") == "cfg.toml:3: invalid key `wat` for action `open`"
+    assert parse_error("version = 1\n[keys]\nquit = \"ctrl+c\"\n") == "cfg.toml:3: key `ctrl+c` is reserved for interrupt and cannot bind `quit`"
+    assert parse_error("version = 1\n[keys]\nopen = \"x\"\nquit = \"x\"\n") == "cfg.toml:4: key `x` for `quit` conflicts with `open`"
+    let valid = phig.config.parse("version = 1\n[keys]\nquit = \"x\"\nopen = \"ctrl+x\"\n", "cfg.toml")?
+    assert valid.keys.len() == 2
+}
+
+test "parse_color accepts every Rust name and #rrggbb" {
+    assert phig.config.parse_color("reset") == Option<terminal.Color>.Some(terminal.Color.Default)
+    assert phig.config.parse_color("black") == Option<terminal.Color>.Some(terminal.ansi(terminal.ANSI_BLACK))
+    assert phig.config.parse_color("red") == Option<terminal.Color>.Some(terminal.ansi(terminal.ANSI_RED))
+    assert phig.config.parse_color("green") == Option<terminal.Color>.Some(terminal.ansi(terminal.ANSI_GREEN))
+    assert phig.config.parse_color("yellow") == Option<terminal.Color>.Some(terminal.ansi(terminal.ANSI_YELLOW))
+    assert phig.config.parse_color("blue") == Option<terminal.Color>.Some(terminal.ansi(terminal.ANSI_BLUE))
+    assert phig.config.parse_color("magenta") == Option<terminal.Color>.Some(terminal.ansi(terminal.ANSI_MAGENTA))
+    assert phig.config.parse_color("cyan") == Option<terminal.Color>.Some(terminal.ansi(terminal.ANSI_CYAN))
+    assert phig.config.parse_color("gray") == Option<terminal.Color>.Some(terminal.ansi(terminal.ANSI_WHITE))
+    assert phig.config.parse_color("grey") == phig.config.parse_color("gray")
+    assert phig.config.parse_color("dark-gray") == Option<terminal.Color>.Some(terminal.ansi(terminal.ANSI_BRIGHT_BLACK))
+    assert phig.config.parse_color("dark-grey") == phig.config.parse_color("dark-gray")
+    assert phig.config.parse_color("light-red") == Option<terminal.Color>.Some(terminal.ansi(terminal.ANSI_BRIGHT_RED))
+    assert phig.config.parse_color("light-green") == Option<terminal.Color>.Some(terminal.ansi(terminal.ANSI_BRIGHT_GREEN))
+    assert phig.config.parse_color("light-yellow") == Option<terminal.Color>.Some(terminal.ansi(terminal.ANSI_BRIGHT_YELLOW))
+    assert phig.config.parse_color("light-blue") == Option<terminal.Color>.Some(terminal.ansi(terminal.ANSI_BRIGHT_BLUE))
+    assert phig.config.parse_color("light-magenta") == Option<terminal.Color>.Some(terminal.ansi(terminal.ANSI_BRIGHT_MAGENTA))
+    assert phig.config.parse_color("light-cyan") == Option<terminal.Color>.Some(terminal.ansi(terminal.ANSI_BRIGHT_CYAN))
+    assert phig.config.parse_color("white") == Option<terminal.Color>.Some(terminal.ansi(terminal.ANSI_BRIGHT_WHITE))
+    assert phig.config.parse_color("CYAN") == phig.config.parse_color("cyan")
+    assert phig.config.parse_color("#ff8000") == Option<terminal.Color>.Some(terminal.Color.Rgb { r: 255, g: 128, b: 0 })
+    assert phig.config.parse_color("#FF8000") == phig.config.parse_color("#ff8000")
+    assert phig.config.parse_color("#00ff00") == Option<terminal.Color>.Some(terminal.Color.Rgb { r: 0, g: 255, b: 0 })
+    assert phig.config.parse_color("#000000") == Option<terminal.Color>.Some(terminal.Color.Rgb { r: 0, g: 0, b: 0 })
+    assert phig.config.parse_color("#ffffff") == Option<terminal.Color>.Some(terminal.Color.Rgb { r: 255, g: 255, b: 255 })
+    for bad in ["", "redd", "#fff", "#ff80000", "#gg0000", "rgb(1,2,3)", " light-red"] {
+        assert phig.config.parse_color(bad).is_none()
+    }
+}
+
+test "default_path uses XDG then HOME and fails when neither is set" {
+    let xdg: std.sys.EnvMap = std.sys.EnvMap.from([("XDG_CONFIG_HOME", "/cfg"), ("HOME", "/home/u")])?
+    provide { std.sys.Env.Fixed(move xdg) } {
+        assert phig.config.default_path()? == "/cfg/phig/config.toml"
+    }
+    let home: std.sys.EnvMap = std.sys.EnvMap.from([("XDG_CONFIG_HOME", ""), ("HOME", "/home/u")])?
+    provide { std.sys.Env.Fixed(move home) } {
+        assert phig.config.default_path()? == "/home/u/.config/phig/config.toml"
+    }
+    provide { std.sys.Env.Empty } {
+        let msg: str = try {
+            let _ = phig.config.default_path()?
+            "no error"
+        } catch {
+            phig.config.Error { message } => message,
+        }
+        assert msg.contains("configuration directory")
+    }
+}
+
+test "load follows explicit, default and disabled rules" {
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([("XDG_CONFIG_HOME", "/cfg")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env) } {
+        let off = phig.config.load(Option<str>.Some("/missing.toml"), true)?
+        assert off.config == phig.config.Config {} && off.path.is_none()
+        let absent = phig.config.load(Option<str>.None, false)?
+        assert absent.config == phig.config.Config {} && absent.path.is_none()
+        let missing: str = try {
+            let _ = phig.config.load(Option<str>.Some("/missing.toml"), false)?
+            "no error"
+        } catch {
+            phig.config.Error { message } => message,
+        }
+        assert missing.contains("/missing.toml") && missing.contains("does not exist")
+        std.sys.Fs.make_dir_all("/cfg/phig")?
+        std.sys.write_text("/cfg/phig/config.toml", "version = 1\n[ui]\nmouse = false\n")?
+        let loaded = phig.config.load(Option<str>.None, false)?
+        assert loaded.path == Option<str>.Some("/cfg/phig/config.toml")
+        assert !loaded.config.mouse
+        std.sys.write_text("/explicit.toml", "version = 1\n[diff]\nview = \"split\"\n")?
+        let explicit = phig.config.load(Option<str>.Some("/explicit.toml"), false)?
+        assert explicit.path == Option<str>.Some("/explicit.toml") && explicit.config.split
+        std.sys.write_text("/bad.toml", "version = 1\n[ui]\ndate = \"wat\"\n")?
+        let bad: str = try {
+            let _ = phig.config.load(Option<str>.Some("/bad.toml"), false)?
+            "no error"
+        } catch {
+            phig.config.Error { message } => message,
+        }
+        assert bad == "/bad.toml:3: ui.date must be relative, local, iso or unix, not \"wat\""
+    }
+}
+
+test "init creates parent directories, writes the example and refuses overwrite without force" {
+    provide { std.sys.MemFs } {
+        phig.config.init("/deep/a/config.toml", false)?
+        assert std.sys.Fs.exists("/deep/a/config.toml")?
+        assert std.sys.Fs.read_text("/deep/a/config.toml")? == phig.config.example.CONTENT
+        assert phig.config.parse(phig.config.example.CONTENT, "/deep/a/config.toml")? == phig.config.Config {}
+        let exists: str = try {
+            phig.config.init("/deep/a/config.toml", false)?
+            "no error"
+        } catch {
+            phig.config.Error { message } => message,
+        }
+        assert exists.contains("/deep/a/config.toml") && exists.contains("already exists")
+        std.sys.write_text("/deep/a/config.toml", "broken")?
+        phig.config.init("/deep/a/config.toml", true)?
+        assert std.sys.Fs.read_text("/deep/a/config.toml")? == phig.config.example.CONTENT
+        phig.config.init("/plain.toml", false)?
+        assert std.sys.Fs.read_text("/plain.toml")? == phig.config.example.CONTENT
+    }
+}
+
+test "init creates real parent directories and writes atomically" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("phig-cfg")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path: str = std.path.join(std.path.join(std.r#test.TempDir.path(dir), "nested"), "config.toml")
+        phig.config.init(path, false)?
+        assert std.sys.Fs.read_text(path)? == phig.config.example.CONTENT
+        assert phig.config.load(Option<str>.Some(path.clone()), false)?.path == Option<str>.Some(path)
+    }
+}

@@ -1,0 +1,227 @@
+/// Tests for key parsing, labels, terminal events, and semantic bindings.
+namespace phig.keys_tests
+
+priv fn key_of(text: str) -> phig.keys.Key {
+    phig.keys.parse(text) ?? phig.keys.Key { code: 0, mods: 0 }
+}
+
+priv fn key_event(code: u32, mods: u8, kind: u8) -> terminal.Event {
+    terminal.Event.Key { code, mods, kind }
+}
+
+priv fn build_with(overrides: [(str, str)]) -> phig.keys.Bindings {
+    phig.keys.Bindings.build(phig.actions.commands(), overrides) catch {
+        phig.keys.BadBinding { message: _ } => phig.keys.Bindings { by_key: Map.new() },
+    }
+}
+
+priv fn build_err(overrides: [(str, str)]) -> str {
+    try {
+        let _ = phig.keys.Bindings.build(phig.actions.commands(), overrides)?
+        "no error"
+    } catch {
+        phig.keys.BadBinding { message } => message,
+    }
+}
+
+test "parse reads characters, modifiers, named keys, function keys, space and plus" {
+    assert key_of("j") == phig.keys.Key { code: 'j', mods: 0 }
+    assert key_of("G") == phig.keys.Key { code: 'G', mods: 0 }
+    assert key_of("shift+g") == key_of("G")
+    assert key_of("ctrl+d") == phig.keys.Key { code: 'd', mods: phig.keys.CTRL }
+    assert key_of("Control+D") == key_of("ctrl+d")
+    assert key_of("ctrl+shift+j") == key_of("ctrl+j")
+    assert key_of("alt+x") == phig.keys.Key { code: 'x', mods: phig.keys.ALT }
+    assert key_of("alt+shift+J") == phig.keys.Key { code: 'J', mods: phig.keys.ALT }
+    assert key_of("shift+tab") == phig.keys.Key { code: terminal.KEY_TAB, mods: phig.keys.SHIFT }
+    assert key_of("backtab") == key_of("shift+tab")
+    assert key_of("enter") == phig.keys.Key { code: terminal.KEY_ENTER }
+    assert key_of("ENTER") == key_of("enter")
+    assert key_of("esc") == phig.keys.Key { code: terminal.KEY_ESCAPE }
+    assert key_of("escape") == key_of("esc")
+    assert key_of("tab") == phig.keys.Key { code: terminal.KEY_TAB }
+    assert key_of("space") == phig.keys.Key { code: 32 }
+    assert key_of(" ") == key_of("space")
+    assert key_of("backspace") == phig.keys.Key { code: terminal.KEY_BACKSPACE }
+    assert key_of("up") == phig.keys.Key { code: terminal.KEY_UP }
+    assert key_of("down") == phig.keys.Key { code: terminal.KEY_DOWN }
+    assert key_of("left") == phig.keys.Key { code: terminal.KEY_LEFT }
+    assert key_of("right") == phig.keys.Key { code: terminal.KEY_RIGHT }
+    assert key_of("pageup") == phig.keys.Key { code: terminal.KEY_PAGE_UP }
+    assert key_of("pagedown") == phig.keys.Key { code: terminal.KEY_PAGE_DOWN }
+    assert key_of("home") == phig.keys.Key { code: terminal.KEY_HOME }
+    assert key_of("end") == phig.keys.Key { code: terminal.KEY_END }
+    assert key_of("f5") == phig.keys.Key { code: terminal.KEY_F1 + 4 }
+    assert key_of("F35") == phig.keys.Key { code: terminal.KEY_F1 + 34 }
+    assert key_of("+") == phig.keys.Key { code: '+' }
+    assert key_of("ctrl++") == phig.keys.Key { code: '+', mods: phig.keys.CTRL }
+    assert key_of("ctrl+alt+shift+tab") == phig.keys.Key { code: terminal.KEY_TAB, mods: phig.keys.CTRL | phig.keys.ALT | phig.keys.SHIFT }
+    assert key_of("é") == phig.keys.Key { code: 0xe9 }
+}
+
+test "parse refuses unknown names, repeated or unknown modifiers, empty parts and bad function keys" {
+    for text in ["", "wat", "ctrl+wat+x", "ctrl+", "+x", "ctrl+ctrl+x", "control+ctrl+x",
+        "shift+shift+tab", "ctrl+alt+", "f0", "f36", "++", "ctrl+wat"] {
+        assert phig.keys.parse(text).is_none()
+    }
+}
+
+test "labels read like people write keys" {
+    assert key_of("j").label() == "j"
+    assert key_of("G").label() == "G"
+    assert key_of("ctrl+d").label() == "Ctrl+D"
+    assert key_of("alt+x").label() == "Alt+x"
+    assert key_of("enter").label() == "Enter"
+    assert key_of("esc").label() == "Esc"
+    assert key_of("tab").label() == "Tab"
+    assert key_of("shift+tab").label() == "Shift+Tab"
+    assert key_of("space").label() == "Space"
+    assert key_of("up").label() == "↑"
+    assert key_of("down").label() == "↓"
+    assert key_of("left").label() == "←"
+    assert key_of("right").label() == "→"
+    assert key_of("pageup").label() == "PgUp"
+    assert key_of("pagedown").label() == "PgDn"
+    assert key_of("home").label() == "Home"
+    assert key_of("end").label() == "End"
+    assert key_of("backspace").label() == "Backspace"
+    assert key_of("f5").label() == "F5"
+    assert key_of("ctrl+l").label() == "Ctrl+L"
+    assert key_of("ctrl+space").label() == "Ctrl+Space"
+    assert key_of("ctrl+up").label() == "Ctrl+↑"
+    assert key_of("ctrl+shift+tab").label() == "Ctrl+Shift+Tab"
+    assert key_of("ctrl++").label() == "Ctrl++"
+}
+
+test "from_event accepts presses and repeats only" {
+    let press: terminal.Event = key_event('j', 0, terminal.KEY_PRESS)
+    let repeat: terminal.Event = key_event('j', 0, terminal.KEY_REPEAT)
+    let release: terminal.Event = key_event('j', 0, terminal.KEY_RELEASE)
+    assert phig.keys.from_event(press) == .Some(phig.keys.Key { code: 'j' })
+    assert phig.keys.from_event(repeat) == .Some(phig.keys.Key { code: 'j' })
+    assert phig.keys.from_event(release).is_none()
+    assert phig.keys.from_event(terminal.Event.Focus { gained: true }).is_none()
+    assert phig.keys.from_event(terminal.Event.Resize { cols: 80, rows: 24, width: 0, height: 0, inband: false }).is_none()
+}
+
+test "from_event folds shifted letters and normalizes Ctrl chords in both encodings" {
+    assert phig.keys.from_event(key_event('J', 0, terminal.KEY_PRESS)) == .Some(phig.keys.Key { code: 'J' })
+    assert phig.keys.from_event(key_event('J', terminal.MOD_SHIFT, terminal.KEY_PRESS)) == .Some(phig.keys.Key { code: 'J' })
+    assert phig.keys.from_event(key_event('j', terminal.MOD_SHIFT, terminal.KEY_PRESS)) == .Some(phig.keys.Key { code: 'J' })
+    assert phig.keys.from_event(key_event('d', terminal.MOD_CTRL, terminal.KEY_PRESS)) == .Some(phig.keys.Key { code: 'd', mods: phig.keys.CTRL })
+    assert phig.keys.from_event(key_event('D', terminal.MOD_CTRL | terminal.MOD_SHIFT, terminal.KEY_PRESS)) == .Some(phig.keys.Key { code: 'd', mods: phig.keys.CTRL })
+    assert phig.keys.from_event(key_event('J', terminal.MOD_CTRL | terminal.MOD_SHIFT, terminal.KEY_PRESS)) == .Some(phig.keys.Key { code: 'j', mods: phig.keys.CTRL })
+    assert phig.keys.from_event(key_event('J', terminal.MOD_ALT | terminal.MOD_SHIFT, terminal.KEY_PRESS)) == .Some(phig.keys.Key { code: 'J', mods: phig.keys.ALT })
+    assert phig.keys.from_event(key_event(terminal.KEY_TAB, terminal.MOD_SHIFT, terminal.KEY_PRESS)) == .Some(phig.keys.Key { code: terminal.KEY_TAB, mods: phig.keys.SHIFT })
+    assert phig.keys.from_event(key_event(terminal.KEY_F1 + 4, 0, terminal.KEY_REPEAT)) == .Some(phig.keys.Key { code: terminal.KEY_F1 + 4 })
+}
+
+test "from_event ignores super and lock bits" {
+    assert phig.keys.from_event(key_event('x', terminal.MOD_SUPER, terminal.KEY_PRESS)) == .Some(phig.keys.Key { code: 'x' })
+    assert phig.keys.from_event(key_event('c', terminal.MOD_CTRL | terminal.MOD_SUPER, terminal.KEY_PRESS)) == .Some(phig.keys.Key { code: 'c', mods: phig.keys.CTRL })
+    assert phig.keys.from_event(key_event('J', terminal.MOD_SHIFT | 64 | 128, terminal.KEY_PRESS)) == .Some(phig.keys.Key { code: 'J' })
+    assert phig.keys.from_event(key_event('j', 64 | 128, terminal.KEY_PRESS)) == .Some(phig.keys.Key { code: 'j' })
+}
+
+test "every default key parses and no two defaults claim the same key" {
+    let commands = phig.actions.commands()
+    let seen: Map<phig.keys.Key, str> = Map.new()
+    let count: u64 = 0
+    for cmd in commands {
+        assert !cmd.keys.is_empty()
+        for text in cmd.keys {
+            let Some(k) = phig.keys.parse(text) else {
+                assert false
+                continue
+            }
+            assert !seen.contains(k)
+            seen.insert(k, cmd.name.clone())
+            count += 1
+        }
+    }
+    assert seen.len() == count
+    let bindings = phig.keys.Bindings.build(commands, []) catch {
+        phig.keys.BadBinding { message: _ } => assert false
+    }
+    for cmd in commands {
+        assert !bindings.label(cmd.action).is_empty()
+    }
+}
+
+test "default bindings resolve every listed key" {
+    let bindings = build_with([])
+    assert bindings.action(key_of("j")) == .Some(phig.actions.Action.Down)
+    assert bindings.action(key_of("down")) == .Some(phig.actions.Action.Down)
+    assert bindings.action(key_of("G")) == .Some(phig.actions.Action.Last)
+    assert bindings.action(key_of("space")) == .Some(phig.actions.Action.PageDown)
+    assert bindings.action(key_of("ctrl+d")) == .Some(phig.actions.Action.PageDown)
+    assert bindings.action(key_of("enter")) == .Some(phig.actions.Action.Open)
+    assert bindings.action(key_of("esc")) == .Some(phig.actions.Action.Back)
+    assert bindings.action(key_of("shift+tab")) == .Some(phig.actions.Action.SwitchPane)
+    assert bindings.action(key_of("+")) == .Some(phig.actions.Action.UnfoldAll)
+    assert bindings.action(key_of("f5")) == .Some(phig.actions.Action.Refresh)
+    assert bindings.action(key_of("wat")).is_none()
+    assert bindings.label(phig.actions.Action.Down) == "j"
+    assert bindings.label(phig.actions.Action.Last) == "G"
+    assert bindings.label(phig.actions.Action.PageDown) == "Space"
+    assert bindings.label(phig.actions.Action.Open) == "Enter"
+    assert bindings.label(phig.actions.Action.Back) == "Esc"
+    assert bindings.label(phig.actions.Action.SwitchPane) == "Tab"
+    assert bindings.label(phig.actions.Action.Redraw) == "Ctrl+L"
+}
+
+test "an override replaces every default of its action and labels its new key" {
+    let bindings = build_with([("open", "ctrl+x")])
+    assert bindings.action(key_of("ctrl+x")) == .Some(phig.actions.Action.Open)
+    assert bindings.action(key_of("enter")).is_none()
+    assert bindings.action(key_of("right")).is_none()
+    assert bindings.action(key_of("l")).is_none()
+    assert bindings.label(phig.actions.Action.Open) == "Ctrl+X"
+    let swapped = build_with([("open", "q"), ("quit", "o")])
+    assert swapped.action(key_of("q")) == .Some(phig.actions.Action.Open)
+    assert swapped.action(key_of("o")) == .Some(phig.actions.Action.Quit)
+    assert swapped.action(key_of("enter")).is_none()
+    assert swapped.label(phig.actions.Action.Open) == "q"
+    assert swapped.label(phig.actions.Action.Quit) == "o"
+}
+
+test "an override takes its key from the default action and leaves it unadvertised" {
+    let bindings = build_with([("open", "r")])
+    assert bindings.action(key_of("r")) == .Some(phig.actions.Action.Open)
+    assert bindings.label(phig.actions.Action.Open) == "r"
+    assert bindings.label(phig.actions.Action.ViewRefs) == "2"
+    let numbered = build_with([("open", "2")])
+    assert numbered.action(key_of("2")) == .Some(phig.actions.Action.Open)
+    assert numbered.label(phig.actions.Action.ViewRefs) == ""
+    let quit_x = build_with([("quit", "x")])
+    assert quit_x.action(key_of("x")) == .Some(phig.actions.Action.Quit)
+    assert quit_x.label(phig.actions.Action.Quit) == "x"
+    assert quit_x.action(key_of("q")).is_none()
+    assert quit_x.label(phig.actions.Action.SwapCompare) == ""
+    let open_esc = build_with([("open", "esc")])
+    assert open_esc.action(key_of("esc")) == .Some(phig.actions.Action.Open)
+    assert open_esc.action(key_of("left")) == .Some(phig.actions.Action.Back)
+    assert open_esc.label(phig.actions.Action.Back) == ""
+    assert open_esc.label(phig.actions.Action.Open) == "Esc"
+    let quit_enter = build_with([("quit", "enter")])
+    assert quit_enter.action(key_of("enter")) == .Some(phig.actions.Action.Quit)
+    assert quit_enter.label(phig.actions.Action.Quit) == "Enter"
+    assert quit_enter.label(phig.actions.Action.Open) == ""
+}
+
+test "bad overrides name the text and both actions" {
+    let unknown: str = build_err([("opne", "x")])
+    assert unknown.contains("opne") && unknown.contains("open") && unknown.contains("did you mean")
+    let bad_key: str = build_err([("open", "wat")])
+    assert bad_key.contains("wat") && bad_key.contains("open")
+    let reserved: str = build_err([("quit", "ctrl+c")])
+    assert reserved.contains("ctrl+c") && reserved.contains("quit") && reserved.contains("reserved")
+    let reserved_upper: str = build_err([("quit", "CTRL+C")])
+    assert reserved_upper.contains("CTRL+C") && reserved_upper.contains("quit") && reserved_upper.contains("reserved")
+    let conflict: str = build_err([("open", "x"), ("quit", "x")])
+    assert conflict.contains("x") && conflict.contains("open") && conflict.contains("quit")
+    let same_key: str = build_err([("last", "G"), ("open", "shift+g")])
+    assert same_key.contains("shift+g") && same_key.contains("last") && same_key.contains("open")
+    let twice: str = build_err([("open", "x"), ("open", "y")])
+    assert twice.contains("open") && twice.contains("more than once")
+}

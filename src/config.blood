@@ -9,6 +9,7 @@ pub enum ColorMode { Auto, Always, Never }
 pub enum GlyphMode { Auto, Unicode, Ascii }
 
 /// Colour names or `#rrggbb`; `""` leaves the built-in choice for the terminal's background.
+@derive(Eq)
 pub struct ThemeConfig {
     pub accent: str = ""
     pub muted: str = ""
@@ -21,6 +22,7 @@ pub struct ThemeConfig {
     pub graph_lanes: Vec<str> = []
 }
 
+@derive(Eq)
 pub struct Config {
     pub alternate_screen: bool = true
     pub mouse: bool = true
@@ -51,8 +53,525 @@ pub struct Error { pub message: str }
 /// A checked configuration, and the file it came from; `None` for built-in defaults.
 pub struct Loaded { pub config: Config, pub path: Option<str> }
 
-pub fn default_path() -> str needs { std.sys.Env } fails { Error } { fail Error { message: "not implemented" } }
-pub fn load(explicit: Option<str>, disabled: bool) -> Loaded needs { std.sys.Env, std.sys.Fs } fails { Error } { Loaded { config: Config {}, path: .None } }
+priv struct Where { path: str, text: str }
+
+priv fn hex_digit(c: u8) -> Option<u32> {
+    if c >= '0' && c <= '9' { .Some((c - '0').to_u32()) }
+    else if c >= 'a' && c <= 'f' { .Some((c - 'a' + 10).to_u32()) }
+    else if c >= 'A' && c <= 'F' { .Some((c - 'A' + 10).to_u32()) }
+    else { .None }
+}
+
+priv fn parse_hex_byte(s: str, at: u64) -> Option<u8> {
+    let Some(hi) = hex_digit(s.byte(at)) else { return .None }
+    let Some(lo) = hex_digit(s.byte(at + 1)) else { return .None }
+    .Some((hi * 16 + lo).to_u8())
+}
+
+/// Colour names accepted by the configuration plus `#rrggbb`.
+pub fn parse_color(text: str) -> Option<terminal.Color> {
+    let name: str = std.text.ascii_lower_str(text)
+    if name == "reset" { return .Some(.Default) }
+    if name == "black" { return .Some(terminal.ansi(terminal.ANSI_BLACK)) }
+    if name == "red" { return .Some(terminal.ansi(terminal.ANSI_RED)) }
+    if name == "green" { return .Some(terminal.ansi(terminal.ANSI_GREEN)) }
+    if name == "yellow" { return .Some(terminal.ansi(terminal.ANSI_YELLOW)) }
+    if name == "blue" { return .Some(terminal.ansi(terminal.ANSI_BLUE)) }
+    if name == "magenta" { return .Some(terminal.ansi(terminal.ANSI_MAGENTA)) }
+    if name == "cyan" { return .Some(terminal.ansi(terminal.ANSI_CYAN)) }
+    if name == "gray" || name == "grey" { return .Some(terminal.ansi(terminal.ANSI_WHITE)) }
+    if name == "dark-gray" || name == "dark-grey" { return .Some(terminal.ansi(terminal.ANSI_BRIGHT_BLACK)) }
+    if name == "light-red" { return .Some(terminal.ansi(terminal.ANSI_BRIGHT_RED)) }
+    if name == "light-green" { return .Some(terminal.ansi(terminal.ANSI_BRIGHT_GREEN)) }
+    if name == "light-yellow" { return .Some(terminal.ansi(terminal.ANSI_BRIGHT_YELLOW)) }
+    if name == "light-blue" { return .Some(terminal.ansi(terminal.ANSI_BRIGHT_BLUE)) }
+    if name == "light-magenta" { return .Some(terminal.ansi(terminal.ANSI_BRIGHT_MAGENTA)) }
+    if name == "light-cyan" { return .Some(terminal.ansi(terminal.ANSI_BRIGHT_CYAN)) }
+    if name == "white" { return .Some(terminal.ansi(terminal.ANSI_BRIGHT_WHITE)) }
+    if name.len == 7 && name.byte(0) == '#' {
+        let Some(r) = parse_hex_byte(name, 1) else { return .None }
+        let Some(g) = parse_hex_byte(name, 3) else { return .None }
+        let Some(b) = parse_hex_byte(name, 5) else { return .None }
+        return .Some(terminal.Color.Rgb { r, g, b })
+    }
+    .None
+}
+
+priv fn message_at(path: str, line: u64, msg: str) -> str {
+    if line == 0 { "${path}: ${msg}" } else { "${path}:${line}: ${msg}" }
+}
+
+priv fn unquote_key(s: str) -> str {
+    if s.len >= 2 {
+        let first: u8 = s.byte(0)
+        let last: u8 = s.byte(s.len - 1)
+        if (first == '"' && last == '"') || (first == '\'' && last == '\'') {
+            return s[1..s.len - 1].clone()
+        }
+    }
+    s.clone()
+}
+
+/// The 1-based line of `key` inside `[section]`, or 0 when it cannot be located.
+priv fn find_line(text: str, section: str, key: str) -> u64 {
+    let current: str = ""
+    let n: u64 = 0
+    let lines: Vec<str> = text.lines()
+    for line in lines {
+        n += 1
+        let t: str = line.trim()
+        if t.is_empty() || t.byte(0) == '#' { continue }
+        if t.byte(0) == '[' {
+            let close: u64 = t.find("]") ?? t.len
+            if close > 1 { current = unquote_key(t[1..close].trim().clone()) }
+            continue
+        }
+        let eq: u64 = t.find("=") ?? t.len
+        if eq >= t.len { continue }
+        let left: str = unquote_key(t[..eq].trim().clone())
+        if std.text.eq_ignore_ascii_case(current, section) && left == key { return n }
+        if current.is_empty() && !section.is_empty() && left == "${section}.${key}" { return n }
+    }
+    0
+}
+
+priv fn find_field_line(text: str, field: str) -> u64 {
+    let dot: Option<u64> = .None
+    for i in 0..field.len {
+        if field.byte(i) == '.' { dot = .Some(i) }
+    }
+    if dot is .Some(at) {
+        find_line(text, field[..at], field[at + 1..])
+    } else {
+        find_line(text, "", field)
+    }
+}
+
+priv fn header_line(text: str, name: str) -> u64 {
+    let n: u64 = 0
+    let lines: Vec<str> = text.lines()
+    for line in lines {
+        n += 1
+        let t: str = line.trim()
+        if t.is_empty() || t.byte(0) != '[' { continue }
+        let close: u64 = t.find("]") ?? t.len
+        if close > 1 && unquote_key(t[1..close].trim().clone()) == name { return n }
+    }
+    0
+}
+
+priv fn edit_distance(a: str, b: str) -> u64 {
+    let n: u64 = b.len
+    let prev: Vec<u64> = Vec.with_capacity(n + 1)
+    for j in 0..=n { prev.push(j) }
+    let curr: Vec<u64> = Vec.with_capacity(n + 1)
+    let la: str = std.text.ascii_lower_str(a)
+    let lb: str = std.text.ascii_lower_str(b)
+    for i in 1..=la.len {
+        curr.clear()
+        curr.push(i)
+        for j in 1..=n {
+            let cost: u64 = if la.byte(i - 1) == lb.byte(j - 1) { 0 } else { 1 }
+            let del: u64 = prev[j] + 1
+            let ins: u64 = curr[j - 1] + 1
+            let sub: u64 = prev[j - 1] + cost
+            curr.push(std.num.min(std.num.min(del, ins), sub))
+        }
+        std.mem.swap(mut prev, mut curr)
+    }
+    prev[n]
+}
+
+priv fn nearest_name(name: str, options: [str]) -> str {
+    let best: str = ""
+    let best_d: u64 = 0
+    let first: bool = true
+    for option in options {
+        let d: u64 = edit_distance(name, option)
+        if first || d < best_d {
+            best = option.clone()
+            best_d = d
+            first = false
+        }
+    }
+    best
+}
+
+priv fn type_name(v: toml.Value) -> str {
+    match v {
+        .Str { .. } => "a string",
+        .Int { .. } => "an integer",
+        .Float { .. } => "a float",
+        .Bool { .. } => "a boolean",
+        .DateTime { .. } => "a date-time",
+        .Array { .. } => "an array",
+        .Table { .. } => "a table",
+    }
+}
+
+priv fn field_name(section: str, key: str) -> str {
+    if section.is_empty() { key.clone() } else { "${section}.${key}" }
+}
+
+priv fn type_error(at: Where, section: str, key: str, expected: str, got: toml.Value) -> Error {
+    let field: str = field_name(section, key)
+    let line: u64 = find_line(at.text, section, key)
+    Error { message: message_at(at.path, line, "$field must be $expected, not ${type_name(got)}") }
+}
+
+priv fn enum_error(at: Where, field: str, valid: str, value: str) -> Error {
+    let line: u64 = find_field_line(at.text, field)
+    let msg: str = "$field must be $valid, not \""
+    msg.push(value)
+    msg.push("\"")
+    Error { message: message_at(at.path, line, msg) }
+}
+
+priv fn unknown_field_error(at: Where, section: str, key: str, valid: [str]) -> Error {
+    let field: str = field_name(section, key)
+    let nearest: str = nearest_name(key, valid)
+    let line: u64 = find_line(at.text, section, key)
+    let target: str = field_name(section, nearest)
+    let hint: str = if nearest.is_empty() { "" } else { "; did you mean `$target`?" }
+    Error { message: message_at(at.path, line, "unknown field `$field`$hint") }
+}
+
+priv fn unknown_section_error(at: Where, key: str, valid: [str]) -> Error {
+    let nearest: str = nearest_name(key, valid)
+    let line: u64 = header_line(at.text, key)
+    let hint: str = if nearest.is_empty() { "" } else { "; did you mean `$nearest`?" }
+    Error { message: message_at(at.path, line, "unknown section `$key`$hint") }
+}
+
+priv fn want_bool(move v: toml.Value, at: Where, section: str, key: str) -> bool fails { Error } {
+    match move v {
+        .Bool(b) => b,
+        other => fail type_error(at, section, key, "a boolean", other),
+    }
+}
+
+priv fn want_int(move v: toml.Value, at: Where, section: str, key: str) -> i64 fails { Error } {
+    match move v {
+        .Int(n) => n,
+        other => fail type_error(at, section, key, "an integer", other),
+    }
+}
+
+priv fn want_str(move v: toml.Value, at: Where, section: str, key: str) -> str fails { Error } {
+    match move v {
+        .Str(s) => s,
+        other => fail type_error(at, section, key, "a string", other),
+    }
+}
+
+priv fn want_array(move v: toml.Value, at: Where, section: str, key: str) -> Vec<toml.Value> fails { Error } {
+    match move v {
+        .Array(items) => items,
+        other => fail type_error(at, section, key, "an array", other),
+    }
+}
+
+priv fn want_table(move v: toml.Value, at: Where, section: str, key: str) -> Vec<toml.Entry> fails { Error } {
+    match move v {
+        .Table(entries) => entries,
+        other => fail type_error(at, section, key, "a table", other),
+    }
+}
+
+priv fn parse_ui(mut config: Config, at: Where, move entries: Vec<toml.Entry>) fails { Error } {
+    let names: [str] = ["preview", "alternate_screen", "mouse", "date", "color", "glyphs", "clipboard", "syntax"]
+    for e in move entries {
+        let toml.Entry { key, value } = e
+        if key == "preview" {
+            let _ = want_bool(move value, at, "ui", "preview")?
+        } else if key == "alternate_screen" {
+            config.alternate_screen = want_bool(move value, at, "ui", "alternate_screen")?
+        } else if key == "mouse" {
+            config.mouse = want_bool(move value, at, "ui", "mouse")?
+        } else if key == "clipboard" {
+            config.clipboard = want_bool(move value, at, "ui", "clipboard")?
+        } else if key == "syntax" {
+            config.syntax = want_bool(move value, at, "ui", "syntax")?
+        } else if key == "date" {
+            let v: str = want_str(move value, at, "ui", "date")?
+            if v == "relative" { config.date = .Relative }
+            else if v == "local" { config.date = .Local }
+            else if v == "iso" { config.date = .Iso }
+            else if v == "unix" { config.date = .Unix }
+            else { fail enum_error(at, "ui.date", "relative, local, iso or unix", v) }
+        } else if key == "color" {
+            let v: str = want_str(move value, at, "ui", "color")?
+            if v == "auto" { config.color = .Auto }
+            else if v == "always" { config.color = .Always }
+            else if v == "never" { config.color = .Never }
+            else { fail enum_error(at, "ui.color", "auto, always or never", v) }
+        } else if key == "glyphs" {
+            let v: str = want_str(move value, at, "ui", "glyphs")?
+            if v == "auto" { config.glyphs = .Auto }
+            else if v == "unicode" { config.glyphs = .Unicode }
+            else if v == "ascii" { config.glyphs = .Ascii }
+            else { fail enum_error(at, "ui.glyphs", "auto, unicode or ascii", v) }
+        } else {
+            fail unknown_field_error(at, "ui", key, names)
+        }
+    }
+}
+
+priv fn parse_diff(mut config: Config, at: Where, move entries: Vec<toml.Entry>) fails { Error } {
+    let names: [str] = ["context", "algorithm", "whitespace", "view", "wrap"]
+    for e in move entries {
+        let toml.Entry { key, value } = e
+        if key == "context" {
+            let n: i64 = want_int(move value, at, "diff", "context")?
+            if n < 0 || n > 999 {
+                let line: u64 = find_line(at.text, "diff", "context")
+                fail Error { message: message_at(at.path, line, "diff.context must be between 0 and 999") }
+            }
+            config.context = n.to_u64()
+        } else if key == "algorithm" {
+            let v: str = want_str(move value, at, "diff", "algorithm")?
+            if v == "myers" || v == "minimal" || v == "patience" || v == "histogram" { config.algorithm = v }
+            else { fail enum_error(at, "diff.algorithm", "myers, minimal, patience or histogram", v) }
+        } else if key == "whitespace" {
+            let v: str = want_str(move value, at, "diff", "whitespace")?
+            if v == "show" || v == "ignore-all" || v == "ignore-space-change" || v == "ignore-eol" { config.whitespace = v }
+            else { fail enum_error(at, "diff.whitespace", "show, ignore-all, ignore-space-change or ignore-eol", v) }
+        } else if key == "view" {
+            let v: str = want_str(move value, at, "diff", "view")?
+            if v == "unified" { config.split = false }
+            else if v == "split" { config.split = true }
+            else { fail enum_error(at, "diff.view", "unified or split", v) }
+        } else if key == "wrap" {
+            config.wrap = want_bool(move value, at, "diff", "wrap")?
+        } else {
+            fail unknown_field_error(at, "diff", key, names)
+        }
+    }
+}
+
+priv fn parse_compare(mut config: Config, at: Where, move entries: Vec<toml.Entry>) fails { Error } {
+    let names: [str] = ["mode", "preferred_base"]
+    for e in move entries {
+        let toml.Entry { key, value } = e
+        if key == "mode" {
+            let v: str = want_str(move value, at, "compare", "mode")?
+            if v == "merge-base" { config.compare_mode = .MergeBase }
+            else if v == "exact" { config.compare_mode = .Exact }
+            else { fail enum_error(at, "compare.mode", "merge-base or exact", v) }
+        } else if key == "preferred_base" {
+            config.preferred_base = .Some(want_str(move value, at, "compare", "preferred_base")?)
+        } else {
+            fail unknown_field_error(at, "compare", key, names)
+        }
+    }
+}
+
+priv fn limits_error(at: Where, section: str, key: str) -> Error {
+    let line: u64 = find_line(at.text, section, key)
+    Error { message: message_at(at.path, line, "limits must be positive; item/page limits may not exceed 4096") }
+}
+
+priv fn parse_limits(mut config: Config, at: Where, move entries: Vec<toml.Entry>) fails { Error } {
+    let names: [str] = ["history_page", "patch_bytes", "blob_bytes", "snapshot_items"]
+    for e in move entries {
+        let toml.Entry { key, value } = e
+        if key == "history_page" {
+            let n: i64 = want_int(move value, at, "limits", "history_page")?
+            if n <= 0 || n > 4096 { fail limits_error(at, "limits", "history_page") }
+            config.history_page = n.to_u64()
+        } else if key == "patch_bytes" {
+            let n: i64 = want_int(move value, at, "limits", "patch_bytes")?
+            if n <= 0 { fail limits_error(at, "limits", "patch_bytes") }
+            config.patch_bytes = n.to_u64()
+        } else if key == "blob_bytes" {
+            let n: i64 = want_int(move value, at, "limits", "blob_bytes")?
+            if n <= 0 { fail limits_error(at, "limits", "blob_bytes") }
+            config.blob_bytes = n.to_u64()
+        } else if key == "snapshot_items" {
+            let n: i64 = want_int(move value, at, "limits", "snapshot_items")?
+            if n <= 0 || n > 4096 { fail limits_error(at, "limits", "snapshot_items") }
+            config.snapshot_items = n.to_u64()
+        } else {
+            fail unknown_field_error(at, "limits", key, names)
+        }
+    }
+}
+
+priv fn parse_theme_color(move value: toml.Value, at: Where, key: str) -> str fails { Error } {
+    let v: str = want_str(move value, at, "theme", key)?
+    if !v.is_empty() && parse_color(v) is .None {
+        let line: u64 = find_line(at.text, "theme", key)
+        let msg: str = "theme.$key has invalid color `"
+        msg.push(v)
+        msg.push("`")
+        fail Error { message: message_at(at.path, line, msg) }
+    }
+    v
+}
+
+priv fn parse_theme(mut config: Config, at: Where, move entries: Vec<toml.Entry>) fails { Error } {
+    let names: [str] = ["accent", "muted", "added", "removed", "warning", "error", "selection_fg", "selection_bg", "graph_lanes"]
+    for e in move entries {
+        let toml.Entry { key, value } = e
+        if key == "accent" { config.theme.accent = parse_theme_color(move value, at, "accent")? }
+        else if key == "muted" { config.theme.muted = parse_theme_color(move value, at, "muted")? }
+        else if key == "added" { config.theme.added = parse_theme_color(move value, at, "added")? }
+        else if key == "removed" { config.theme.removed = parse_theme_color(move value, at, "removed")? }
+        else if key == "warning" { config.theme.warning = parse_theme_color(move value, at, "warning")? }
+        else if key == "error" { config.theme.error = parse_theme_color(move value, at, "error")? }
+        else if key == "selection_fg" { config.theme.selection_fg = parse_theme_color(move value, at, "selection_fg")? }
+        else if key == "selection_bg" { config.theme.selection_bg = parse_theme_color(move value, at, "selection_bg")? }
+        else if key == "graph_lanes" {
+            let items: Vec<toml.Value> = want_array(move value, at, "theme", "graph_lanes")?
+            let lanes: Vec<str> = Vec.with_capacity(items.len())
+            let idx: u64 = 0
+            for item in move items {
+                let s: str = match move item {
+                    .Str(v) => v,
+                    other => {
+                        let line: u64 = find_line(at.text, "theme", "graph_lanes")
+                        fail Error { message: message_at(at.path, line, "theme.graph_lanes[$idx] must be a string, not ${type_name(other)}") }
+                    },
+                }
+                if s.is_empty() || parse_color(s) is .None {
+                    let line: u64 = find_line(at.text, "theme", "graph_lanes")
+                    let msg: str = "theme.graph_lanes has invalid color `"
+                    msg.push(s)
+                    msg.push("`")
+                    fail Error { message: message_at(at.path, line, msg) }
+                }
+                lanes.push(s)
+                idx += 1
+            }
+            if lanes.len() > 16 {
+                let line: u64 = find_line(at.text, "theme", "graph_lanes")
+                fail Error { message: message_at(at.path, line, "theme.graph_lanes must list between 1 and 16 colors") }
+            }
+            config.theme.graph_lanes = lanes
+        } else {
+            fail unknown_field_error(at, "theme", key, names)
+        }
+    }
+}
+
+priv fn parse_keys(mut config: Config, at: Where, move entries: Vec<toml.Entry>) fails { Error } {
+    let keys: Vec<(str, str)> = Vec.with_capacity(entries.len())
+    let lines: Vec<u64> = Vec.with_capacity(entries.len())
+    for e in move entries {
+        let toml.Entry { key, value } = e
+        let action: str = key
+        let text_key: str = want_str(move value, at, "keys", action)?
+        let line: u64 = find_line(at.text, "keys", action)
+        keys.push((action, text_key))
+        lines.push(line)
+    }
+    let commands = phig.actions.commands()
+    if phig.keys.first_problem(commands, keys.view_of()) is .Some(problem) {
+        let idx: u64 = problem.0
+        let line: u64 = if idx < lines.len() { lines[idx] } else { 0 }
+        fail Error { message: message_at(at.path, line, problem.1.message) }
+    }
+    config.keys = keys
+}
+
 /// Parses and validates; `path` is only for messages.
-pub fn parse(text: str, path: str) -> Config fails { Error } { Config {} }
-pub fn init(path: str, force: bool) needs { std.sys.Fs } fails { Error } {}
+pub fn parse(text: str, path: str) -> Config fails { Error } {
+    let root: toml.Value = toml.parse(text) catch {
+        toml.Error { line, msg, .. } => fail Error { message: message_at(path, line, msg) },
+    }
+    let at: Where = Where { path: path.clone(), text: text.clone() }
+    let config: Config = Config {}
+    let seen_version: bool = false
+    let root_names: [str] = ["version", "ui", "diff", "compare", "limits", "theme", "keys"]
+    let section_names: [str] = ["ui", "diff", "compare", "limits", "theme", "keys"]
+    match root {
+        .Table(entries) => {
+            for e in move entries {
+                let toml.Entry { key, value } = e
+                if key == "version" {
+                    let n: i64 = want_int(move value, at, "", "version")?
+                    if n != 1 {
+                        let line: u64 = find_line(at.text, "", "version")
+                        fail Error { message: message_at(at.path, line, "unsupported version $n; expected 1") }
+                    }
+                    seen_version = true
+                } else if key == "ui" {
+                    let t: Vec<toml.Entry> = want_table(move value, at, "", "ui")?
+                    parse_ui(mut config, at, move t)?
+                } else if key == "diff" {
+                    let t: Vec<toml.Entry> = want_table(move value, at, "", "diff")?
+                    parse_diff(mut config, at, move t)?
+                } else if key == "compare" {
+                    let t: Vec<toml.Entry> = want_table(move value, at, "", "compare")?
+                    parse_compare(mut config, at, move t)?
+                } else if key == "limits" {
+                    let t: Vec<toml.Entry> = want_table(move value, at, "", "limits")?
+                    parse_limits(mut config, at, move t)?
+                } else if key == "theme" {
+                    let t: Vec<toml.Entry> = want_table(move value, at, "", "theme")?
+                    parse_theme(mut config, at, move t)?
+                } else if key == "keys" {
+                    let t: Vec<toml.Entry> = want_table(move value, at, "", "keys")?
+                    parse_keys(mut config, at, move t)?
+                } else if value is .Table {
+                    fail unknown_section_error(at, key, section_names)
+                } else {
+                    fail unknown_field_error(at, "", key, root_names)
+                }
+            }
+        },
+        _ => fail Error { message: message_at(path, 0, "document must be a table") },
+    }
+    if !seen_version {
+        fail Error { message: message_at(path, 0, "missing field `version`; expected version = 1") }
+    }
+    config
+}
+
+pub fn default_path() -> str needs { std.sys.Env } fails { Error } {
+    let xdg: Option<str> = std.sys.Env.var("XDG_CONFIG_HOME")
+    if xdg is .Some(base) && !base.is_empty() {
+        return std.path.join(std.path.join(base, "phig"), "config.toml")
+    }
+    let home: Option<str> = std.sys.Env.var("HOME")
+    if home is .Some(base) && !base.is_empty() {
+        return std.path.join(std.path.join(base, ".config/phig"), "config.toml")
+    }
+    fail Error { message: "cannot determine the configuration directory; set XDG_CONFIG_HOME or HOME, or pass --config PATH" }
+}
+
+pub fn load(explicit: Option<str>, disabled: bool) -> Loaded needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    if disabled { return Loaded { config: Config {}, path: .None } }
+    let path: str = if explicit is .Some(p) { p.clone() } else { default_path()? }
+    let exists: bool = std.sys.Fs.exists(path) catch {
+        std.sys.IoError { .. } => fail Error { message: "${path}: cannot check configuration file" },
+    }
+    if !exists {
+        if explicit is .Some(_) { fail Error { message: "${path}: configuration file does not exist" } }
+        return Loaded { config: Config {}, path: .None }
+    }
+    let text: str = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail Error { message: "${path}: cannot read configuration file" },
+        std.Malformed { .. } => fail Error { message: "${path}: configuration file is not valid UTF-8" },
+    }
+    let config: Config = parse(text, path)?
+    Loaded { config, path: .Some(path) }
+}
+
+pub fn init(path: str, force: bool) needs { std.sys.Fs } fails { Error } {
+    let exists: bool = std.sys.Fs.exists(path) catch {
+        std.sys.IoError { .. } => fail Error { message: "${path}: cannot check configuration file" },
+    }
+    if exists && !force {
+        fail Error { message: "${path}: file already exists; use --force to replace it" }
+    }
+    if std.path.parent_view(path) is .Some(dir) && dir.len > 0 && dir != "." && dir != "/" {
+        let parent: str = dir.to_owned()
+        std.sys.Fs.make_dir_all(parent) catch {
+            std.sys.IoError { .. } => fail Error { message: "${path}: cannot create parent directory" },
+        }
+    }
+    std.sys.Fs.write_atomic(path, phig.config.example.CONTENT) catch {
+        std.sys.IoError { .. } => fail Error { message: "${path}: cannot write configuration file" },
+    }
+}

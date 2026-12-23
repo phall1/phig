@@ -13,30 +13,297 @@ pub struct Key { pub code: u32, pub mods: u8 = 0 }
 /// Which action each key runs, after configuration overrides.
 pub struct Bindings {
     pub by_key: Map<Key, phig.actions.Action>
+    /// Action overrides in the order they were given, for labels.
+    pub overrides: Vec<(phig.actions.Action, Key)> = []
+}
+
+priv const MOD_KEY_MASK: u8 = CTRL | ALT | SHIFT
+
+/// Folds SHIFT into the typed character for letters, as terminal events report them, and makes
+/// Ctrl chords the lowercase letter plus CTRL under both legacy and Kitty encodings.
+priv fn normalize_key(k: Key) -> Key {
+    let c: u32 = k.code
+    if c >= 'a' && c <= 'z' {
+        if (k.mods & CTRL) != 0 {
+            return Key { code: c, mods: k.mods & (CTRL | ALT) }
+        }
+        if (k.mods & SHIFT) != 0 {
+            return Key { code: c - 32, mods: k.mods & (CTRL | ALT) }
+        }
+        return Key { code: c, mods: k.mods }
+    }
+    if c >= 'A' && c <= 'Z' {
+        if (k.mods & CTRL) != 0 {
+            return Key { code: c + 32, mods: k.mods & (CTRL | ALT) }
+        }
+        return Key { code: c, mods: k.mods & (CTRL | ALT) }
+    }
+    k
+}
+
+priv fn modifier_flag(part: str) -> Option<u8> {
+    if part.eq_ignore_ascii_case("ctrl") || part.eq_ignore_ascii_case("control") { .Some(CTRL) }
+    else if part.eq_ignore_ascii_case("alt") { .Some(ALT) }
+    else if part.eq_ignore_ascii_case("shift") { .Some(SHIFT) }
+    else { .None }
+}
+
+priv fn named_key(name: str) -> Option<u32> {
+    if name.eq_ignore_ascii_case("enter") { return .Some(terminal.KEY_ENTER) }
+    if name.eq_ignore_ascii_case("esc") || name.eq_ignore_ascii_case("escape") { return .Some(terminal.KEY_ESCAPE) }
+    if name.eq_ignore_ascii_case("tab") || name.eq_ignore_ascii_case("backtab") { return .Some(terminal.KEY_TAB) }
+    if name.eq_ignore_ascii_case("backspace") { return .Some(terminal.KEY_BACKSPACE) }
+    if name.eq_ignore_ascii_case("space") { return .Some(32) }
+    if name.eq_ignore_ascii_case("up") { return .Some(terminal.KEY_UP) }
+    if name.eq_ignore_ascii_case("down") { return .Some(terminal.KEY_DOWN) }
+    if name.eq_ignore_ascii_case("left") { return .Some(terminal.KEY_LEFT) }
+    if name.eq_ignore_ascii_case("right") { return .Some(terminal.KEY_RIGHT) }
+    if name.eq_ignore_ascii_case("pageup") { return .Some(terminal.KEY_PAGE_UP) }
+    if name.eq_ignore_ascii_case("pagedown") { return .Some(terminal.KEY_PAGE_DOWN) }
+    if name.eq_ignore_ascii_case("home") { return .Some(terminal.KEY_HOME) }
+    if name.eq_ignore_ascii_case("end") { return .Some(terminal.KEY_END) }
+    if name.len >= 2 && (name.byte(0) == 'f' || name.byte(0) == 'F') {
+        let rest: view str = name[1..]
+        let n = std.num.parse_u64(rest) ?? return .None
+        if n >= 1 && n <= 35 { return .Some(terminal.KEY_F1 + (n - 1).to_u32()) }
+    }
+    .None
+}
+
+/// One Unicode scalar, or `None` for empty or multi-scalar text.
+priv fn single_scalar(s: str) -> Option<u32> {
+    if s.is_empty() { return .None }
+    let d: std.text.Decoded = std.text.decode_char(s, 0)
+    if d.len == s.len { .Some(d.c) } else { .None }
 }
 
 /// Reads `j`, `G`, `ctrl+d`, `alt+x`, `shift+tab`, `enter`, `f5`… Unknown names, unknown or
 /// repeated modifiers and empty parts are `None`.
-pub fn parse(text: str) -> Option<Key> { .None }
+pub fn parse(text: str) -> Option<Key> {
+    if text == "+" { return .Some(Key { code: '+', mods: 0 }) }
+    let mods: u8 = 0
+    if text.len >= 2 && text.ends_with("++") {
+        let before: str = text[..text.len - 2].clone()
+        if before.is_empty() { return .None }
+        for part in before.split("+") {
+            let Some(flag) = modifier_flag(part) else { return .None }
+            if (mods & flag) != 0 { return .None }
+            mods |= flag
+        }
+        return .Some(normalize_key(Key { code: '+', mods }))
+    }
+    let parts = text.split("+")
+    if parts.is_empty() { return .None }
+    let last = parts.len() - 1
+    let key_part: str = parts[last]
+    if key_part.is_empty() { return .None }
+    for i in 0..last {
+        let Some(flag) = modifier_flag(parts[i]) else { return .None }
+        if (mods & flag) != 0 { return .None }
+        mods |= flag
+    }
+    if named_key(key_part) is .Some(code) {
+        if key_part.eq_ignore_ascii_case("backtab") { mods |= SHIFT }
+        return .Some(normalize_key(Key { code, mods }))
+    }
+    if single_scalar(key_part) is .Some(code) {
+        return .Some(normalize_key(Key { code, mods }))
+    }
+    .None
+}
+
+/// The printable name of `k.code` and its self-describing modifiers, without Ctrl/Alt/Shift.
+priv fn key_name(k: Key) -> str {
+    let code: u32 = k.code
+    if code == terminal.KEY_ENTER { return "Enter" }
+    if code == terminal.KEY_ESCAPE { return "Esc" }
+    if code == terminal.KEY_TAB { return "Tab" }
+    if code == terminal.KEY_BACKSPACE { return "Backspace" }
+    if code == terminal.KEY_UP { return "↑" }
+    if code == terminal.KEY_DOWN { return "↓" }
+    if code == terminal.KEY_LEFT { return "←" }
+    if code == terminal.KEY_RIGHT { return "→" }
+    if code == terminal.KEY_PAGE_UP { return "PgUp" }
+    if code == terminal.KEY_PAGE_DOWN { return "PgDn" }
+    if code == terminal.KEY_HOME { return "Home" }
+    if code == terminal.KEY_END { return "End" }
+    if code == terminal.KEY_INSERT { return "Insert" }
+    if code == terminal.KEY_DELETE { return "Delete" }
+    if code >= terminal.KEY_F1 && code <= terminal.KEY_F1 + 34 {
+        return "F${(code - terminal.KEY_F1).to_u64() + 1}"
+    }
+    if code == 32 { return "Space" }
+    if (k.mods & CTRL) != 0 && code >= 'a' && code <= 'z' {
+        return std.text.from_scalar(code - 32)
+    }
+    std.text.from_scalar(code)
+}
 
 /// How people read a key: `j`, `G`, `Ctrl+D`, `Enter`, `Esc`, `↑`.
-pub fn Key.label(k: Key) -> str { "" }
+pub fn Key.label(k: Key) -> str {
+    let out: str = ""
+    if (k.mods & CTRL) != 0 { out.push("Ctrl+") }
+    if (k.mods & ALT) != 0 { out.push("Alt+") }
+    if (k.mods & SHIFT) != 0 { out.push("Shift+") }
+    out.push(key_name(k))
+    out
+}
 
 /// The key a terminal event presses; `None` for releases and other events.
-pub fn from_event(ev: terminal.Event) -> Option<Key> { .None }
+pub fn from_event(ev: terminal.Event) -> Option<Key> {
+    let terminal.Event.Key { code, mods, kind, .. } = ev else { return .None }
+    if kind != terminal.KEY_PRESS && kind != terminal.KEY_REPEAT { return .None }
+    let m: u8 = 0
+    if (mods & terminal.MOD_CTRL) != 0 { m |= CTRL }
+    if (mods & terminal.MOD_ALT) != 0 { m |= ALT }
+    if (mods & terminal.MOD_SHIFT) != 0 { m |= SHIFT }
+    .Some(normalize_key(Key { code, mods: m }))
+}
 
 /// Why a `[keys]` table was refused.
 @derive(Eq, Show)
 pub struct BadBinding { pub message: str }
 
+priv fn find_action(commands: [phig.actions.Command], name: str) -> Option<phig.actions.Action> {
+    for cmd in commands {
+        if cmd.name == name { return .Some(cmd.action) }
+    }
+    .None
+}
+
+priv fn edit_distance(a: str, b: str) -> u64 {
+    let n: u64 = b.len
+    let prev: Vec<u64> = Vec.with_capacity(n + 1)
+    for j in 0..=n { prev.push(j) }
+    let curr: Vec<u64> = Vec.with_capacity(n + 1)
+    let la: str = std.text.ascii_lower_str(a)
+    let lb: str = std.text.ascii_lower_str(b)
+    for i in 1..=la.len {
+        curr.clear()
+        curr.push(i)
+        for j in 1..=n {
+            let cost: u64 = if la.byte(i - 1) == lb.byte(j - 1) { 0 } else { 1 }
+            let del: u64 = prev[j] + 1
+            let ins: u64 = curr[j - 1] + 1
+            let sub: u64 = prev[j - 1] + cost
+            curr.push(std.num.min(std.num.min(del, ins), sub))
+        }
+        std.mem.swap(mut prev, mut curr)
+    }
+    prev[n]
+}
+
+/// The command name closest to `name`, or empty when there are no commands.
+priv fn nearest_command(commands: [phig.actions.Command], name: str) -> str {
+    let best: str = ""
+    let best_d: u64 = 0
+    let first: bool = true
+    for cmd in commands {
+        let d: u64 = edit_distance(name, cmd.name)
+        if first || d < best_d {
+            best = cmd.name.clone()
+            best_d = d
+            first = false
+        }
+    }
+    best
+}
+
+priv fn problem_for(
+    commands: [phig.actions.Command],
+    overrides: [(str, str)],
+    mut seen_actions: Vec<phig.actions.Action>,
+    mut seen_keys: Map<Key, (phig.actions.Action, str)>,
+) -> Option<(u64, BadBinding)> {
+    for i in 0..overrides.len() {
+        let action_name: str = overrides[i].0
+        let key_text: str = overrides[i].1
+        let Some(action) = find_action(commands, action_name) else {
+            let nearest: str = nearest_command(commands, action_name)
+            let hint: str = if nearest.is_empty() { "" } else { "; did you mean `$nearest`?" }
+            return .Some((i, BadBinding { message: "unknown action `$action_name` in [keys]$hint" }))
+        }
+        for seen in seen_actions {
+            if seen == action {
+                return .Some((i, BadBinding { message: "action `$action_name` is bound more than once in [keys]" }))
+            }
+        }
+        let Some(key) = parse(key_text) else {
+            return .Some((i, BadBinding { message: "invalid key `$key_text` for action `$action_name`" }))
+        };
+        if key.code == 'c' && key.mods == CTRL {
+            return .Some((i, BadBinding { message: "key `$key_text` is reserved for interrupt and cannot bind `$action_name`" }))
+        }
+        if seen_keys.lookup(key) is .Some(prev) {
+            let prev_action: str = prev.1
+            return .Some((i, BadBinding { message: "key `$key_text` for `$action_name` conflicts with `$prev_action`" }))
+        }
+        seen_actions.push(action)
+        seen_keys.insert(key, (action, action_name.clone()))
+    }
+    .None
+}
+
+/// Validates overrides without building the map; the index is the offending override.
+pub fn first_problem(commands: [phig.actions.Command], overrides: [(str, str)]) -> Option<(u64, BadBinding)> {
+    let actions: Vec<phig.actions.Action> = []
+    let keys: Map<Key, (phig.actions.Action, str)> = Map.new()
+    problem_for(commands, overrides, mut actions, mut keys)
+}
+
 /// `overrides` are (action name, key text) pairs. An override replaces all of its action's default
 /// keys and takes its key from whichever action had it by default.
-pub fn Bindings.build(commands: [phig.actions.Command], overrides: [(str, str)]) -> Bindings fails { BadBinding } { Bindings { by_key: Map.new() } }
+pub fn Bindings.build(commands: [phig.actions.Command], overrides: [(str, str)]) -> Bindings fails { BadBinding } {
+    if first_problem(commands, overrides) is .Some(problem) {
+        fail problem.1
+    }
+    let by_key: Map<Key, phig.actions.Action> = Map.new()
+    let claimed: Map<Key, phig.actions.Action> = Map.new()
+    let overridden: Vec<phig.actions.Action> = []
+    let override_pairs: Vec<(phig.actions.Action, Key)> = []
+    for i in 0..overrides.len() {
+        let action_name: str = overrides[i].0
+        let key_text: str = overrides[i].1
+        let action: phig.actions.Action = find_action(commands, action_name) ?? continue
+        let key: Key = parse(key_text) ?? continue
+        claimed.insert(key, action)
+        overridden.push(action)
+        override_pairs.push((action, key))
+    }
+    for cmd in commands {
+        let skip_action: bool = false
+        for action in overridden {
+            if action == cmd.action { skip_action = true }
+        }
+        if skip_action { continue }
+        for text in cmd.keys {
+            let Some(key) = parse(text) else { continue }
+            if claimed.contains(key) { continue }
+            by_key.insert(key, cmd.action)
+        }
+    }
+    for pair in override_pairs {
+        by_key.insert(pair.1, pair.0)
+    }
+    Bindings { by_key, overrides: override_pairs }
+}
 
 pub fn Bindings.action(b: Bindings, key: Key) -> Option<phig.actions.Action> { b.by_key.get_cloned(key) }
 
 /// The key to advertise for `action`; empty when it has none.
-pub fn Bindings.label(b: Bindings, action: phig.actions.Action) -> str { "" }
-
-/// Whether `code` is a `terminal.KEY_*` code rather than a character.
-pub fn is_named(code: u32) -> bool { code >= 0xe000 && code <= 0xf8ff }
+pub fn Bindings.label(b: Bindings, action: phig.actions.Action) -> str {
+    for pair in b.overrides {
+        if pair.0 == action { return pair.1.label() }
+    }
+    let commands = phig.actions.commands()
+    for cmd in commands {
+        if cmd.action != action { continue }
+        if cmd.keys.is_empty() { return "" }
+        let Some(key) = parse(cmd.keys[0]) else { return "" }
+        if b.by_key.get_cloned(key) is .Some(owner) && owner == action {
+            return key.label()
+        }
+        return ""
+    }
+    ""
+}
