@@ -615,3 +615,16 @@ test "list boundary keys do not reload the linked document or drop its tree" {
     assert a.tree is .Some(_)
     assert a.take_jobs().is_empty() && a.next is .None
 }
+
+test "viewing files from a working-tree file asks HEAD not an empty revision" {
+    let a = test_app(120, 30)
+    let path = phig.domain.Path.of(std.bytes.of_str("notes.txt"))
+    a.start(.File { rev: "", path })
+    let _ = a.take_jobs()
+    a.act(.ViewFiles)
+    let jobs = a.take_jobs()
+    let at = jobs.find_index { j => j.slot == Slot.Tree } ?? 999u64
+    assert at < jobs.len()
+    assert jobs[at].query is .Tree { rev, .. } && rev == "HEAD"
+    assert a.files.rev == "HEAD"
+}
