@@ -177,7 +177,11 @@ pub fn App.replace_doc(mut a: App, move subject: phig.doc.Subject) {
 priv fn App.prepare(mut a: App, move subject: phig.doc.Subject) -> phig.doc.Doc {
     let d = phig.doc.Doc.open(move subject)
     if d.subject is .Commit { rev, .. } {
-        let known = a.history.commits.find_index { c => c.id.hex() == rev }
+        let oid = phig.domain.Oid.parse(std.bytes.of_str(rev))
+        let known: Option<u64> = match oid {
+            .Some(id) => a.history.commits.find_index { c => c.id == id },
+            .None => Option.None,
+        }
         if known is .Some(i) { d.commit = .Some(a.history.commits[i].clone()) }
     }
     a.want(.Doc, d.query(a.paths))

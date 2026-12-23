@@ -560,7 +560,15 @@ priv fn basename(name: str) -> str {
 // Building rows
 
 priv fn build_rows(d: Doc) -> Vec<Row> {
-    let rows: Vec<Row> = []
+    let expected: u64 = match d.subject {
+        .File { .. } => d.source.len().saturating_add(2),
+        .Blame { .. } => d.blame.len().saturating_add(2),
+        .Commit { .. } | .Compare { .. } | .Working { .. } => d.diff.lines.len()
+            .saturating_add(d.diff.hunks.len())
+            .saturating_add(d.diff.files.len().saturating_mul(2))
+            .saturating_add(16),
+    }
+    let rows: Vec<Row> = Vec.with_capacity(expected)
     match d.subject {
         .Commit { .. } => build_commit_rows(d, mut rows)
         .Compare { .. } => build_compare_rows(d, mut rows)

@@ -660,8 +660,9 @@ priv fn fill_cached_blame(mut g: BlameGroup, id: phig.domain.Oid, known: bool, m
 }
 
 pub fn blame(bytes: [u8]) -> Vec<phig.domain.BlameLine> fails { Bad } {
-    if std.bytes.count_byte(bytes, '\n') >= MAX_PARSER_LINES { fail bad("blame", "line count exceeds safety limit") }
-    let lines: Vec<phig.domain.BlameLine> = []
+    let newlines = std.bytes.count_byte(bytes, '\n')
+    if newlines >= MAX_PARSER_LINES { fail bad("blame", "line count exceeds safety limit") }
+    let lines: Vec<phig.domain.BlameLine> = Vec.with_capacity(newlines / 12 + 1)
     let meta: Map<phig.domain.Oid, BlameMeta> = Map.new()
     let n = bytes.len()
     let pos: u64 = 0
