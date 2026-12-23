@@ -42,6 +42,8 @@ pub enum Query {
     Refs
     Status { ignored: bool }
     Tree { rev: str, path: Option<phig.domain.Path> }
+    /// Every file (blobs and symlinks) in `rev`, recursively.
+    Paths { rev: str }
     /// The file at `path` in `rev`; the working tree's file when `rev` is empty.
     File { rev: str, path: phig.domain.Path }
     Blame { rev: str, path: phig.domain.Path }
@@ -56,6 +58,7 @@ pub enum Loaded {
     Refs { refs: Vec<phig.domain.Ref> }
     Status { status: phig.domain.Status }
     Tree { entries: Vec<phig.domain.TreeEntry> }
+    Paths { rev: str, paths: Vec<phig.domain.Path> }
     File { blob: phig.domain.Blob }
     Blame { lines: Vec<phig.domain.BlameLine> }
     Stashes { stashes: Vec<phig.domain.Stash> }

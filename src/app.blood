@@ -5,12 +5,12 @@ namespace phig.app
 
 /// Independent request lanes. A new job in a slot makes the previous one stale.
 @derive(Copy, Eq, Show)
-pub enum Slot { History, Refs, Status, Tree, Stashes, Doc }
+pub enum Slot { History, Refs, Status, Tree, Stashes, Doc, Paths }
 
-pub const SLOTS: u64 = 6
+pub const SLOTS: u64 = 7
 
 pub fn Slot.index(s: Slot) -> u64 {
-    match s { .History => 0, .Refs => 1, .Status => 2, .Tree => 3, .Stashes => 4, .Doc => 5 }
+    match s { .History => 0, .Refs => 1, .Status => 2, .Tree => 3, .Stashes => 4, .Doc => 5, .Paths => 6 }
 }
 
 pub struct Job { pub slot: Slot, pub ticket: u64, pub query: phig.git.Query }
@@ -67,6 +67,15 @@ pub struct Files {
 
 pub struct Stashes { pub stashes: Vec<phig.domain.Stash> = [], pub cursor: Cursor = Cursor {}, pub feed: Feed = Feed {} }
 
+/// Every file in the revision last searched for, kept while that revision stays current.
+pub struct Finder {
+    pub rev: str = ""
+    pub paths: Vec<phig.domain.Path> = []
+    /// The paths' display strings, ready for fuzzy ranking without copying them each keystroke.
+    pub labels: Vec<str> = []
+    pub feed: Feed = Feed {}
+}
+
 /// Where Back returns once no document is open.
 pub enum Step {
     /// The history a ref or a file's history replaced, kept whole so going back is instant.
@@ -74,7 +83,7 @@ pub enum Step {
 }
 
 @derive(Copy, Eq, Show)
-pub enum PickerKind { Commands, Files, CompareWith }
+pub enum PickerKind { Commands, Files, AnyFile, CompareWith }
 
 /// One pickable row; `spans` are the matched byte ranges of `label`.
 pub struct Choice { pub index: u64, pub label: str, pub detail: str, pub spans: Vec<(u64, u64)> }
@@ -140,6 +149,7 @@ pub struct App {
     pub changes: Changes = Changes {}
     pub files: Files = Files {}
     pub stashes: Stashes = Stashes {}
+    pub finder: Finder = Finder {}
     /// Open documents, the visible one last. Empty at the start: nothing opens until asked for.
     pub docs: Vec<phig.doc.Doc> = []
     /// The document being fetched to replace the visible one, so stepping never flashes empty.
@@ -151,7 +161,7 @@ pub struct App {
     pub marked: Option<Mark> = .None
     pub select: Option<SelectKind> = .None
     pub jobs: Vec<Job> = []
-    pub tickets: [u64; 6] = [0; 6]
+    pub tickets: [u64; 7] = [0; 7]
     pub notice: str = ""
     /// Text the driver should put on the clipboard, taken once.
     pub copy: Option<str> = .None

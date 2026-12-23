@@ -513,6 +513,23 @@ pub fn tree(bytes: [u8]) -> Vec<phig.domain.TreeEntry> fails { Bad } {
     entries
 }
 
+/// NUL-terminated paths from `git ls-tree -r -z --name-only`: one absolute path per record.
+pub fn paths(bytes: [u8]) -> Vec<phig.domain.Path> fails { Bad } {
+    let paths: Vec<phig.domain.Path> = []
+    let n = bytes.len()
+    let at: u64 = 0
+    while at < n {
+        let end = std.bytes.find_byte(bytes, at, n, 0)
+        if end == n { fail bad("paths", "truncated record") }
+        let record: [u8] = bytes[at..end]
+        at = end + 1
+        if record.len() == 0 { fail bad("paths", "empty path") }
+        if paths.len() >= MAX_STRUCTURED_RECORDS { fail bad("paths", "record count exceeds safety limit") }
+        paths.push(own_path(record.to_vec()))
+    }
+    paths
+}
+
 priv fn own_path(move bytes: Vec<u8>) -> phig.domain.Path {
     let shown = phig.text.visible(bytes)
     phig.domain.Path { bytes, display: shown }

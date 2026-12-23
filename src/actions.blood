@@ -66,7 +66,7 @@ pub fn commands() -> Vec<Command> {
         cmd(.PreviousFile, "previous-file", "Previous file", .Diff, ["{", "("]),
         cmd(.NextHunk, "next-hunk", "Next change", .Diff, ["]"]),
         cmd(.PreviousHunk, "previous-hunk", "Previous change", .Diff, ["["]),
-        cmd(.FilePicker, "file-picker", "Jump to a changed file", .Diff, ["f"]),
+        cmd(.FilePicker, "file-picker", "Find a file", .Diff, ["f"]),
         cmd(.FileTree, "toggle-diff-tree", "Changed files as a tree", .Diff, ["T"]),
         cmd(.Fold, "fold", "Fold or unfold this file", .Diff, ["a"]),
         cmd(.FoldAll, "diff-tree-collapse-all", "Fold everything", .Diff, ["-"]),

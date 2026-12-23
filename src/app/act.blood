@@ -35,6 +35,7 @@ priv fn App.run(mut a: App, action: phig.actions.Action) {
         .NextMatch => a.next_match(1)
         .PreviousMatch => a.next_match(-1)
         .Palette => a.open_picker(.Commands)
+        .FilePicker => a.find_file()
         .Help => { a.overlay = .Help { top: 0 } }
         .Mark => a.toggle_mark()
         .Compare => a.compare()
@@ -57,7 +58,6 @@ priv fn App.run_in_diff(mut a: App, action: phig.actions.Action) {
         .PreviousFile => a.seek(-1, false)
         .NextHunk => a.seek(1, true)
         .PreviousHunk => a.seek(-1, true)
-        .FilePicker => if a.docs[i].has_diff() { a.open_picker(.Files) } else { a.notice = "No changed files here" }
         .FileTree => a.toggle_tree()
         .Fold => a.toggle_fold()
         .FoldAll => a.fold_all(true)

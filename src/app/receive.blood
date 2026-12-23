@@ -34,6 +34,15 @@ priv fn App.accept_loaded(mut a: App, slot: Slot, move loaded: phig.git.Loaded) 
         }
         .Status { status } => a.accept_status(move status)
         .Tree { entries } => a.accept_tree(move entries)
+        .Paths { rev, paths } => {
+            let labels: Vec<str> = Vec.with_capacity(paths.len())
+            for path in paths { labels.push(path.display.clone()) }
+            a.finder.rev = rev
+            a.finder.paths = paths
+            a.finder.labels = labels
+            a.finder.feed = loaded_feed()
+            a.refill_picker()
+        }
         .Stashes { stashes } => {
             a.stashes.stashes = stashes
             a.stashes.feed = loaded_feed()
@@ -42,12 +51,12 @@ priv fn App.accept_loaded(mut a: App, slot: Slot, move loaded: phig.git.Loaded) 
     }
 }
 
-/// Refs that arrive while someone is already choosing one join the open picker.
+/// Answers that arrive while someone is already choosing join the open picker.
 priv fn App.refill_picker(mut a: App) {
     match move std.mem.replace(mut a.overlay, .None) {
         .Picker { picker } => {
             let p = picker
-            if p.kind is .CompareWith { a.fill_picker(mut p) }
+            if p.kind is .CompareWith || p.kind is .AnyFile { a.fill_picker(mut p) }
             a.overlay = .Picker { picker: move p }
         }
         .Help { top } => { a.overlay = .Help { top } }
@@ -168,6 +177,10 @@ priv fn App.accept_failure(mut a: App, slot: Slot, move failure: phig.git.Failur
         .Tree => { a.files.feed = feed }
         .Stashes => { a.stashes.feed = feed }
         .Doc => {}
+        .Paths => {
+            a.finder.feed = feed
+            a.refill_picker()
+        }
     }
 }
 

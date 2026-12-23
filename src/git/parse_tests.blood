@@ -113,6 +113,9 @@ priv fn rejects_status(input: [u8]) -> bool {
 priv fn rejects_tree(input: [u8]) -> bool {
     match try phig.git.parse.tree(input) { .Ok(_) => false, .Err(e) => e.what.len() > 0 }
 }
+priv fn rejects_paths(input: [u8]) -> bool {
+    match try phig.git.parse.paths(input) { .Ok(_) => false, .Err(e) => e.what.len() > 0 }
+}
 priv fn rejects_blame(input: [u8]) -> bool {
     match try phig.git.parse.blame(input) { .Ok(_) => false, .Err(e) => e.what.len() > 0 }
 }
@@ -409,6 +412,26 @@ test "tree parses ls-tree -z -l records" {
     assert rejects_tree(b"100644 blob nope 4\tfile\x00")
     assert rejects_tree("100644 blob ${A40} notnum\tfile\u{0}")
     assert rejects_tree("100644 blob ${A40} 4\tfile")
+}
+
+test "paths parses NUL-terminated ls-tree names and rejects malformed input" {
+    let sample: Vec<u8> = [97u8, 46u8, 116u8, 120u8, 116u8, 0, 100u8, 47u8, 255u8, 0, 108u8, 105u8, 110u8, 107u8, 0]
+    let paths = phig.git.parse.paths(sample.view_of())?
+    assert paths.len() == 3
+    assert paths[0].display == "a.txt"
+    assert paths[1].bytes.len() == 3 && paths[1].bytes[2] == 0xff
+    assert paths[1].display == "d/\\xFF" && is_safe_display(paths[1].display)
+    assert paths[2].display == "link"
+    assert phig.git.parse.paths(b"")?.len() == 0
+    assert rejects_paths(b"a.txt")
+    assert rejects_paths(b"\x00")
+    assert rejects_paths(b"a\x00\x00b\x00")
+    let cap = std.bytes.Bytes.with_capacity(140_000)
+    for _ in 0..65_536 { cap.push_bytes(b"x\x00") }
+    let full = phig.git.parse.paths(cap.view_of())?
+    assert full.len() == 65_536
+    cap.push_bytes(b"y\x00")
+    assert rejects_paths(cap.view_of())
 }
 
 priv fn blame_line_porcelain() -> Vec<u8> {
