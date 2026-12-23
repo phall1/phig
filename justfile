@@ -10,7 +10,7 @@ pins:
     scripts/check-pins.sh
 
 lint-shell:
-    shellcheck install.sh scripts/*.sh
+    shellcheck install.sh scripts/*.sh site/*.sh
 
 check: pins
     blood=$(scripts/toolchain.sh); "$blood" check && "$blood" lint && "$blood" test
@@ -29,6 +29,10 @@ run *args: build
 
 bench *args: build
     scripts/benchmark.sh "${TMPDIR:-/tmp}/phig-benchmark" 1000 --binary "blood=$PWD/target/release/phig" {{args}}
+
+# Write the website to site/dist.
+site:
+    site/build.sh
 
 install prefix="${HOME}/.local": build
     install -d "{{prefix}}/bin"

@@ -1,11 +1,9 @@
-# Pushes the vX.Y.Z tag when package.blood's version changes on main. The tag push triggers the
-# Release workflow. Tags created with the default GITHUB_TOKEN do not start other workflows, so the
+# Run by hand on main to release: pushes the vX.Y.Z tag for package.blood's version. The tag push
+# triggers the Release workflow. Tags created with the default GITHUB_TOKEN do not start other workflows, so the
 # push uses RELEASE_PLEASE_TOKEN.
 name: release-tag
 
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
 
 permissions:

@@ -21,13 +21,13 @@ if [ "${#rev}" -ne 40 ]; then
   exit 1
 fi
 
-revs=$(sed -n 's/.*rev:[[:space:]]*"\([^"]*\)".*/\1/p' "$package_file" | sort -u)
+revs=$(sed -n 's/.*rev:[[:space:]]*"\([^"]*\)".*/\1/p' "$package_file" "$root/site/package.blood" "$root/tests/e2e/package.blood" | sort -u)
 if [ -z "$revs" ]; then
   echo "check-pins: package.blood has no rev: pins" >&2
   exit 1
 fi
 if [ "$revs" != "$rev" ]; then
-  echo "check-pins: package.blood revs do not match blood.rev ($rev):" >&2
+  echo "check-pins: package revs do not match blood.rev ($rev):" >&2
   printf '%s\n' "$revs" >&2
   exit 1
 fi

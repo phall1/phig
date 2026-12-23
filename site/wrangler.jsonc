@@ -1,0 +1,7 @@
+{
+  // Static files only: `site/build.sh` writes them, `npx wrangler deploy` from this directory ships them.
+  "name": "phig-site",
+  "compatibility_date": "2026-12-01",
+  "assets": { "directory": "./dist" },
+  "routes": [{ "pattern": "phig.phall.io", "custom_domain": true }]
+}

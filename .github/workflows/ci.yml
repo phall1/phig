@@ -54,6 +54,9 @@ jobs:
       - name: End-to-end tests
         if: runner.os == 'Linux'
         run: just e2e
+      - name: Website
+        if: runner.os == 'Linux'
+        run: just site
 
   performance:
     name: Performance
