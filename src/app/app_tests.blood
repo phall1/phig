@@ -479,3 +479,20 @@ test "copy shortens commit ids but never a non-ascii path of id length" {
     assert b.copy is .Some(text) && text == id
     assert b.notice == "Copied ${test_id(0).short(12)}"
 }
+
+test "refresh queries the pending document rather than the old one" {
+    let a = started(120, 30)
+    answer(mut a, .History, .History { commits: test_commits(0, 5), more: false })
+    answer(mut a, .Status, .Status { status: dirty(["a.txt"]) })
+    a.act(.Up)
+    a.act(.Open)
+    assert a.docs.len() == 1 && a.docs[0].subject is .Working { side, .. } && side == .All
+    a.act(.OtherSide)
+    assert a.next is .Some(next) && next.subject is .Working { side, .. } && side == .Unstaged
+    let _ = a.take_jobs()
+    a.act(.Refresh)
+    let jobs = a.take_jobs()
+    let doc_job = jobs.find_index { j => j.slot == Slot.Doc }
+    let .Some(at) = doc_job else { assert false; return }
+    assert jobs[at].query is .Working { side, .. } && side == .Unstaged
+}

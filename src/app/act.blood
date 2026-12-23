@@ -388,7 +388,10 @@ pub fn App.refresh(mut a: App) {
     a.load_tab(a.tab, true)
     a.finder.feed.loaded = false
     if !(a.tab is .Changes) && !a.repo.bare && a.select is .None { a.want(.Status, .Status { ignored: false }) }
-    if !a.docs.is_empty() { a.want(.Doc, a.docs[a.docs.len() - 1].query(a.paths)) }
+    match a.next {
+        .Some(next) => a.want(.Doc, next.query(a.paths)),
+        .None => if !a.docs.is_empty() { a.want(.Doc, a.docs[a.docs.len() - 1].query(a.paths)) }
+    }
     a.notice = "Reloading"
 }
 
