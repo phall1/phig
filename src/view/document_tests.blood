@@ -480,6 +480,20 @@ test "meta: id with ref badges, author and committer signatures, parents and com
     assert terminal.cell_style(g, 27, 3) == s.theme.muted
 }
 
+test "meta: a very recent signature says now once, not now ago" {
+    let c = simple_commit("0123456789abcdef0123456789abcdef01234567", "Subject")
+    let s = scene_at(1_798_033_385, false, false, true)
+    let a = test_app("")
+    let d = make_doc(move .Commit { rev: "HEAD", parent: 0, title: "" }, 110, [
+        phig.doc.Row { kind: .Meta, a: phig.doc.META_AUTHOR },
+    ])
+    d.commit = .Some(c)
+    d.cursor = 99
+    let g = terminal.new_grid(112, 2)
+    draw(mut g, d, a, s, phig.layout.Rect { x: 0, y: 0, w: 112, h: 2 }, true)
+    assert std.text.trim_end(row_span(g, 2, 110, 0)) == "Alice Smith <alice@example.com>  now  Wed 23 Dec 2026 15:43 +0200"
+}
+
 test "meta: compare sides, ahead/behind and merge base" {
     let s = color_scene()
     let a = test_app("")
