@@ -1,0 +1,303 @@
+/// Lane assignment, edge masks and incremental continuation for `phig.graph`.
+namespace phig.graph_tests
+
+priv fn oid(seed: u8) -> phig.domain.Oid {
+    let raw: [u8; 32] = [0u8; 32]
+    for i in 0..20 { raw[i] = seed }
+    phig.domain.Oid { len: 20, raw }
+}
+
+priv fn signature() -> phig.domain.Signature {
+    phig.domain.Signature { name: "Test", email: "test@example.invalid", time: 0, zone: "+0000" }
+}
+
+priv fn commit(seed: u8, parents: [u8], decorations: [str]) -> phig.domain.Commit {
+    let list: Vec<phig.domain.Oid> = []
+    for p in parents { list.push(oid(p)) }
+    let decos: Vec<str> = []
+    for d in decorations { decos.push(d.clone()) }
+    phig.domain.Commit {
+        id: oid(seed)
+        parents: list
+        author: signature()
+        committer: signature()
+        decorations: decos
+        subject: "commit ${seed}"
+        body: ""
+    }
+}
+
+priv fn glyph(cell: phig.graph.Cell) -> str {
+    match cell.node {
+        .Commit => "●"
+        .Merge => "◆"
+        .Root => "◌"
+        .Fold => "~"
+        .None => mask_glyph(cell.mask)
+    }
+}
+
+priv fn mask_glyph(mask: u8) -> str {
+    if mask == 0 { return " " }
+    if mask == 15 { return "┼" }
+    if mask == 7 { return "┤" }
+    if mask == 11 { return "├" }
+    if mask == 13 { return "┴" }
+    if mask == 14 { return "┬" }
+    if mask == 5 { return "╯" }
+    if mask == 9 { return "╰" }
+    if mask == 6 { return "╮" }
+    if mask == 10 { return "╭" }
+    if (mask & 12) != 0 { return "─" }
+    "│"
+}
+
+priv fn row_text(g: phig.graph.Graph, row: u64) -> str {
+    let span = g.rows[row]
+    let text = ""
+    for i in 0..span.len.to_u64() {
+        text.push(glyph(g.cells[span.start.to_u64() + i]))
+    }
+    text
+}
+
+priv fn rows_text(g: phig.graph.Graph) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..g.rows.len() { out.push(row_text(g, i)) }
+    out
+}
+
+priv fn graph_of(commits: [phig.domain.Commit]) -> phig.graph.Graph {
+    let g = phig.graph.Graph {}
+    g.push(commits)
+    g
+}
+
+priv fn same_graph(a: phig.graph.Graph, b: phig.graph.Graph) -> bool {
+    if a.cells.len() != b.cells.len() || a.rows.len() != b.rows.len()
+        || a.open.len() != b.open.len() || a.names.len() != b.names.len()
+        || a.next_color != b.next_color { return false }
+    for i in 0..a.cells.len() { if a.cells[i] != b.cells[i] { return false } }
+    for i in 0..a.rows.len() { if a.rows[i] != b.rows[i] { return false } }
+    for i in 0..a.open.len() { if a.open[i] != b.open[i] { return false } }
+    for i in 0..a.names.len() { if a.names[i] != b.names[i] { return false } }
+    true
+}
+
+test "linear history keeps one lane and ends at a root" {
+    let g = graph_of([
+        commit(1, [2], []),
+        commit(2, [3], []),
+        commit(3, [], []),
+    ])
+    assert rows_text(g) == ["● ", "● ", "◌ "]
+    assert g.width() == 2
+    assert g.next_color == 1
+    assert g.rows[0].color == g.rows[1].color
+    assert g.rows[1].color == g.rows[2].color
+    assert g.open.len() == 0
+}
+
+test "a merge opens a lane to the right and closes it into the shared parent" {
+    let g = graph_of([
+        commit(1, [2, 3], []),
+        commit(2, [4], []),
+        commit(3, [4], []),
+        commit(4, [], []),
+    ])
+    assert rows_text(g) == ["◆─╮ ", "● │ ", "│ ● ", "◌─╯ "]
+    assert g.rows[0].color != g.rows[2].color
+    assert g.rows[1].color == g.rows[0].color
+    assert g.rows[2].color == g.rows[0].color + 1
+}
+
+test "octopus merge opens two extra lanes and a shared ancestor collapses them" {
+    let g = graph_of([
+        commit(1, [2, 3, 4], []),
+        commit(2, [5], []),
+        commit(3, [5], []),
+        commit(4, [5], []),
+        commit(5, [], []),
+    ])
+    assert rows_text(g) == ["◆─┬─╮ ", "● │ │ ", "│ ● │ ", "│ │ ● ", "◌─┴─╯ "]
+}
+
+test "a closing run crossing a live lane draws a cross" {
+    let g = graph_of([
+        commit(1, [4], []),
+        commit(2, [5], []),
+        commit(3, [4], []),
+        commit(4, [], []),
+    ])
+    assert rows_text(g) == ["● ", "│ ● ", "│ │ ● ", "◌─┼─╯ "]
+    assert g.open.len() == 2
+    assert g.open[0] is .None
+    assert g.open[1] is .Some(lane) && lane.wants == oid(5)
+}
+
+test "two roots end their lanes and new tips reuse the leftmost free column" {
+    let g = graph_of([
+        commit(1, [3], []),
+        commit(2, [4], []),
+        commit(3, [], []),
+        commit(4, [], []),
+    ])
+    assert rows_text(g) == ["● ", "│ ● ", "◌ │ ", "  ◌ "]
+    assert g.open.len() == 0
+    let more = graph_of([
+        commit(1, [3], []),
+        commit(2, [4], []),
+        commit(3, [], []),
+        commit(9, [], []),
+    ])
+    assert rows_text(more) == ["● ", "│ ● ", "◌ │ ", "◌ │ "]
+    assert more.rows[3].color == 2
+    assert more.rows[3].len == 4
+}
+
+test "duplicate parents share one lane and shallow parents stay open" {
+    let duplicate = graph_of([
+        commit(1, [2, 2], []),
+        commit(2, [], []),
+    ])
+    assert rows_text(duplicate) == ["◆ ", "◌ "]
+    assert duplicate.open.len() == 0
+    let shallow = graph_of([commit(1, [99], [])])
+    assert rows_text(shallow) == ["● "]
+    assert shallow.open.len() == 1
+    assert shallow.open[0] is .Some(lane) && lane.wants == oid(99)
+}
+
+test "incremental pages match one full push and keep pending lanes" {
+    let all = [
+        commit(1, [4, 5, 6], ["HEAD -> refs/heads/main"]),
+        commit(2, [5, 7], []),
+        commit(3, [8], ["refs/remotes/origin/topic"]),
+        commit(4, [9], []),
+        commit(5, [9], []),
+        commit(6, [9], []),
+        commit(7, [], ["tag: refs/tags/v1"]),
+        commit(8, [], []),
+        commit(9, [], []),
+    ]
+    let whole = graph_of(all)
+    let pages = phig.graph.Graph {}
+    for size in [1u64, 2, 3] {
+        let pos: u64 = 0
+        while pos < 9 {
+            let end = std.num.min(pos + size, 9u64)
+            let page: Vec<phig.domain.Commit> = []
+            for i in pos..end { page.push(all[i].clone()) }
+            pages.push(page)
+            pos = end
+        }
+        assert same_graph(whole, pages)
+        pages.clear()
+    }
+    // Re-pushing the same page continues from open lanes rather than recomputing.
+    let again = graph_of(all)
+    assert same_graph(whole, again)
+    assert again.rows.len() == 9
+    assert again.cells[again.rows[5].start.to_u64()] == whole.cells[whole.rows[5].start.to_u64()]
+}
+
+test "lane names prefer local branches then remotes then tags" {
+    let g = graph_of([
+        commit(1, [2, 3], ["HEAD -> refs/heads/main", "refs/remotes/origin/main", "tag: refs/tags/v1"]),
+        commit(2, [4], []),
+        commit(3, [4], ["refs/remotes/origin/topic", "tag: refs/tags/v2"]),
+        commit(4, [], []),
+    ])
+    assert g.names[0] == "main"
+    assert g.names[1] == "origin/topic"
+    let tag_only = graph_of([commit(7, [], ["refs/remotes/origin/HEAD", "refs/tags/v3"])])
+    assert tag_only.names[0] == "#v3"
+    let head_only = graph_of([commit(10, [], ["HEAD"])])
+    assert head_only.names[0] == ""
+    let remote_head = graph_of([commit(11, [], ["refs/remotes/origin/HEAD"])])
+    assert remote_head.names[0] == ""
+    let slashed = graph_of([commit(12, [], ["HEAD -> refs/heads/feat/x", "refs/remotes/origin/feat/x"])])
+    assert slashed.names[0] == "feat/x"
+    let tag = graph_of([commit(13, [], ["refs/tags/v1"])])
+    assert tag.names[0] == "#v1"
+}
+
+test "connector colors follow their branch across joins and crossings" {
+    let closing = graph_of([
+        commit(1, [4], []),
+        commit(2, [5], []),
+        commit(3, [4], []),
+        commit(4, [], []),
+    ])
+    let row = closing.rows[3]
+    let base = row.start.to_u64()
+    assert closing.cells[base + 1].lane == closing.rows[2].color
+    assert closing.cells[base + 2].lane == closing.rows[1].color
+    assert closing.cells[base + 3].lane == closing.rows[2].color
+    assert closing.cells[base + 4].lane == closing.rows[2].color
+
+    let opening = graph_of([
+        commit(1, [6], []),
+        commit(2, [7], []),
+        commit(3, [8, 6], []),
+    ])
+    assert row_text(opening, 2) == "├─┼─◆ "
+    let r = opening.rows[2]
+    let b = r.start.to_u64()
+    assert opening.cells[b].lane == opening.rows[0].color
+    assert opening.cells[b + 1].lane == opening.rows[0].color
+    assert opening.cells[b + 2].lane == opening.rows[1].color
+    assert opening.cells[b + 3].lane == opening.rows[0].color
+    assert opening.cells[b + 4].lane == opening.rows[2].color
+}
+
+test "clear resets cells rows open lanes colors and names" {
+    let g = graph_of([
+        commit(1, [2], ["HEAD -> refs/heads/main"]),
+        commit(2, [], []),
+    ])
+    g.clear()
+    assert g.cells.len() == 0 && g.rows.len() == 0 && g.open.len() == 0
+    assert g.next_color == 0 && g.names.len() == 0
+    assert g.width() == 0
+    g.push([commit(5, [], ["refs/heads/x"])])
+    assert row_text(g, 0) == "◌ "
+    assert g.names[0] == "x"
+}
+
+priv fn oid_num(n: u64) -> phig.domain.Oid {
+    let raw: [u8; 32] = [0u8; 32]
+    for i in 0..8 { raw[i] = ((n >> (i * 8)) & 255).to_u8() }
+    phig.domain.Oid { len: 20, raw }
+}
+
+test "fifty thousand commits with thirty lanes keep exact rows and width" {
+    let total = 50_000u64
+    let commits: Vec<phig.domain.Commit> = []
+    for i in 0..total {
+        let id = i + 1
+        let ps: Vec<phig.domain.Oid> = []
+        if i == total - 1 {
+            // The shared root every early tip and the long chain wait for.
+        } else if i < 29 {
+            ps.push(oid_num(total))
+        } else {
+            ps.push(oid_num(id + 1))
+        }
+        commits.push(phig.domain.Commit {
+            id: oid_num(id)
+            parents: ps
+            author: signature()
+            committer: signature()
+            decorations: []
+            subject: "c"
+            body: ""
+        })
+    }
+    let g = phig.graph.Graph {}
+    g.push(commits)
+    assert g.rows.len() == total
+    assert g.width() == 60
+    assert g.rows[total - 1].color == 0
+    assert g.open.len() == 0
+}

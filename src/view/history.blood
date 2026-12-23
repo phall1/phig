@@ -1,4 +1,728 @@
 /// The commit list and its graph.
+///
+/// Each row is: a two-column gutter (cursor marker, then marked marker), the graph, then refs
+/// and subject, then right-aligned metadata (author, age, short id). Columns are planned once
+/// per frame from every loaded commit so rows never jag while scrolling a page.
+///
+/// Ref forms stay distinct without colour: the checked-out branch is emphasised as `main*`,
+/// other local branches are bare (`feature/x`), remotes keep their remote prefix
+/// (`origin/main`), tags are `#v1.2`, and a remote branch on the same commit as the same-named
+/// local branch collapses into one label (`main ⇄ origin`, ASCII `main <-> origin`). Detached
+/// `HEAD` is `HEAD`; `refs/remotes/*/HEAD` is omitted; other namespaces stay full and muted.
+/// Refs take at most two fifths of the text room and end with `+N` when more do not fit.
+///
+/// Width policy: below 40 columns only the graph and subject remain; 40–72 columns keep the
+/// graph (at most 6 cells), refs and subject, and age; wider rows add author (up to 18) and an
+/// 8-digit id, dropping the id first and then the author when room runs out. A lane costs two
+/// cells; the graph budget is at most a quarter of the width and 24 cells, with excess lanes
+/// folded into the theme's `more_lanes` glyph. Graph row zero is the uncommitted-changes node
+/// when the working tree has changes, and a quiet loading row follows the last commit while
+/// more history can arrive.
 namespace phig.view.history
 
-pub fn draw(mut g: terminal.Grid, a: phig.app.App, s: phig.view.paint.Scene, r: phig.layout.Rect, focused: bool) {}
+priv const GUTTER: u64 = 2
+priv const MIN_SUBJECT: u64 = 16
+priv const AUTHOR_MAX: u64 = 18
+priv const ID_DIGITS: u64 = 8
+priv const GRAPH_MAX: u64 = 24
+priv const GRAPH_NARROW_MAX: u64 = 6
+
+@derive(Copy, Eq)
+priv enum RefKind { Head, HeadBranch, Local, Remote, Tag, Other, Inherited }
+
+priv struct RefLabel { text: str, kind: RefKind }
+
+priv struct ParsedRef { kind: RefKind, name: str }
+
+priv struct Plan {
+    graph_w: u64 = 0
+    text_x: u64 = 0
+    text_end: u64 = 0
+    show_refs: bool = true
+    author_w: u64 = 0
+    author_right: u64 = 0
+    age_w: u64 = 0
+    age_right: u64 = 0
+    id_w: u64 = 0
+    id_right: u64 = 0
+}
+
+pub fn draw(mut g: terminal.Grid, a: phig.app.App, s: phig.view.paint.Scene, r: phig.layout.Rect, focused: bool) {
+    if r.w == 0 || r.h == 0 { return }
+    if a.history.commits.is_empty() { draw_empty(mut g, a, s, r); return }
+    phig.view.paint.fill(mut g, r, s.theme.text)
+    let plan = plan_columns(a, s, r.w)
+    let marked = make_marking(a.marked)
+    let total = a.history_rows()
+    let first = if a.work() > 0 { 1u64 } else { 0u64 }
+    let top = a.history.cursor.top
+    let offset: u64 = 0
+    while offset < r.h {
+        if top > std.u64.MAX - offset { break }
+        let row = top + offset
+        let y = r.y + offset
+        if row < total {
+            let has_work = first == 1 && row == 0
+            let cursor = row == a.history.cursor.at
+            if cursor { fill_cursor_row(mut g, s.theme, r, y, focused) }
+            if has_work {
+                draw_work_row(mut g, a, s, r, plan, y, cursor, focused)
+            } else if row >= first {
+                draw_commit_row(mut g, a, s, r, plan, y, row - first, cursor, focused, marked, r.h)
+            }
+        } else if row == total && a.history.more {
+            draw_loading_row(mut g, s, r, plan, y)
+        } else {
+            break
+        }
+        offset += 1
+    }
+}
+
+priv fn sat_sub(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
+
+priv fn graph_budget(w: u64) -> u64 {
+    if w < 8 { return 0 }
+    let cells = ((w / 4) / 2) * 2
+    let capped = std.num.min(cells, GRAPH_MAX)
+    if w <= 72 { std.num.min(capped, GRAPH_NARROW_MAX) } else { capped }
+}
+
+priv fn date_text(commit: phig.domain.Commit, s: phig.view.paint.Scene) -> str {
+    match s.dates {
+        .Relative => phig.text.age(s.now, commit.author.time)
+        .Unix => "${commit.author.time}"
+        .Local => stamp(commit.author.time, s.utc_offset)
+        .Iso => stamp(commit.author.time, 0)
+    }
+}
+
+priv fn stamp(time: i64, offset: i64) -> str {
+    let local = std.i64.saturating_add(time, offset)
+    let days = std.i64.div_floor(local, 86_400)
+    let secs = local - days * 86_400
+    let (year, month, day) = civil_from_days(days)
+    let hour = secs / 3_600
+    let minute = (secs % 3_600) / 60
+    "${pad(year, 4)}-${pad(month, 2)}-${pad(day, 2)} ${pad(hour, 2)}:${pad(minute, 2)}"
+}
+
+priv fn pad(n: i64, width: u64) -> str {
+    let out = "${n}"
+    while out.len() < width { out = "0${out}" }
+    out
+}
+
+priv fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468
+    let era = (if z >= 0 { z } else { z - 146_096 }) / 146_097
+    let doe = z - era * 146_097
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365
+    let year = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day = doy - (153 * mp + 2) / 5 + 1
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    if month <= 2 { year += 1 }
+    (year, month, day)
+}
+
+priv fn count_label(n: u64) -> str {
+    if n == 1 { "1 file" } else { "${n} files" }
+}
+
+priv fn ellipsis_text(t: phig.theme.Theme) -> str { if t.ascii { "..." } else { "…" } }
+
+priv fn meta_width(aw: u64, ag: u64, iw: u64) -> u64 {
+    let total: u64 = 0
+    let count: u64 = 0
+    if aw > 0 { total += aw; count += 1 }
+    if ag > 0 { total += ag; count += 1 }
+    if iw > 0 { total += iw; count += 1 }
+    if count > 1 { total += count - 1 }
+    total
+}
+
+priv fn meta_fits(w: u64, text_x: u64, aw: u64, ag: u64, iw: u64) -> bool {
+    let meta = meta_width(aw, ag, iw)
+    let used = meta + (if meta > 0 { 1 } else { 0 }) + MIN_SUBJECT
+    w >= text_x && w - text_x >= used
+}
+
+priv fn graph_column_width(a: phig.app.App, w: u64) -> u64 {
+    let budget = graph_budget(w)
+    let max_row: u64 = 0
+    let rows = a.history.graph.rows
+    let ready = std.num.min(rows.len(), a.history.commits.len())
+    for i in 0..ready { max_row = std.num.max(max_row, rows[i].len.to_u64()) }
+    std.num.min(max_row, budget)
+}
+
+priv fn max_author_width(a: phig.app.App) -> u64 {
+    let width: u64 = 0
+    for commit in a.history.commits {
+        width = std.num.max(width, phig.view.paint.width(commit.author.name))
+    }
+    std.num.min(width, AUTHOR_MAX)
+}
+
+priv fn max_age_width(a: phig.app.App, s: phig.view.paint.Scene) -> u64 {
+    let width: u64 = 0
+    for commit in a.history.commits {
+        width = std.num.max(width, phig.view.paint.width(date_text(commit, s)))
+    }
+    let work = a.work()
+    if work > 0 { width = std.num.max(width, phig.view.paint.width(count_label(work))) }
+    width
+}
+
+priv fn choose_widths(w: u64, text_x: u64, author_w: u64, age_w: u64) -> (u64, u64, u64) {
+    if w < 40 { return (0, 0, 0) }
+    if w <= 72 { return (0, age_w, 0) }
+    if author_w > 0 && meta_fits(w, text_x, author_w, age_w, ID_DIGITS) {
+        return (author_w, age_w, ID_DIGITS)
+    }
+    if author_w > 0 && meta_fits(w, text_x, author_w, age_w, 0) {
+        return (author_w, age_w, 0)
+    }
+    if meta_fits(w, text_x, 0, age_w, ID_DIGITS) {
+        return (0, age_w, ID_DIGITS)
+    }
+    if meta_fits(w, text_x, 0, age_w, 0) {
+        return (0, age_w, 0)
+    }
+    (0, 0, 0)
+}
+
+priv fn make_plan(w: u64, graph_w: u64, author_w: u64, age_w: u64, id_w: u64) -> Plan {
+    let text_x = GUTTER + graph_w
+    let id_right = w
+    let age_end = if id_w > 0 { sat_sub(w, id_w + 1) } else { w }
+    let age_start = if age_w > 0 { sat_sub(age_end, age_w) } else { age_end }
+    let author_end = if age_w > 0 {
+        sat_sub(age_start, 1)
+    } else if id_w > 0 {
+        sat_sub(w, id_w + 1)
+    } else {
+        w
+    }
+    let metadata_start = if author_w > 0 {
+        sat_sub(author_end, author_w)
+    } else if age_w > 0 {
+        age_start
+    } else if id_w > 0 {
+        sat_sub(w, id_w)
+    } else {
+        w
+    }
+    let text_end = if author_w > 0 || age_w > 0 || id_w > 0 {
+        sat_sub(metadata_start, 1)
+    } else {
+        w
+    }
+    Plan {
+        graph_w
+        text_x
+        text_end
+        show_refs: w >= 40
+        author_w
+        author_right: author_end
+        age_w
+        age_right: age_end
+        id_w
+        id_right
+    }
+}
+
+priv fn plan_columns(a: phig.app.App, s: phig.view.paint.Scene, w: u64) -> Plan {
+    let graph_w = graph_column_width(a, w)
+    let (author_w, age_w, id_w) = choose_widths(w, GUTTER + graph_w, max_author_width(a), max_age_width(a, s))
+    make_plan(w, graph_w, author_w, age_w, id_w)
+}
+
+priv struct Marking { id: Option<phig.domain.Oid> = .None, prefix: str = "" }
+
+priv fn make_marking(mark: Option<phig.app.Mark>) -> Marking {
+    match mark {
+        .Some(m) => {
+            match phig.domain.Oid.parse(std.bytes.of_str(m.rev)) {
+                .Some(id) => Marking { id: .Some(id) }
+                .None => Marking { prefix: m.rev.clone() }
+            }
+        }
+        .None => Marking {}
+    }
+}
+
+priv fn hex_nibble(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { return .Some(c - '0') }
+    if c >= 'a' && c <= 'f' { return .Some(c - 'a' + 10) }
+    if c >= 'A' && c <= 'F' { return .Some(c - 'A' + 10) }
+    .None
+}
+
+priv fn oid_matches_hex(id: phig.domain.Oid, hex: str) -> bool {
+    let n = hex.len()
+    let total = id.len.to_u64() * 2
+    if n < 4 || n > total { return false }
+    for i in 0..n {
+        let nibble = match hex_nibble(hex.byte(i)) {
+            .Some(v) => v
+            .None => return false
+        }
+        let byte = id.raw[i / 2]
+        let want = if i % 2 == 0 { byte >> 4 } else { byte & 15 }
+        if nibble != want { return false }
+    }
+    true
+}
+
+priv fn mark_matches(marked: Marking, id: phig.domain.Oid) -> bool {
+    match marked.id {
+        .Some(want) => want == id
+        .None => marked.prefix.len() > 0 && oid_matches_hex(id, marked.prefix)
+    }
+}
+
+priv fn fill_cursor_row(mut g: terminal.Grid, t: phig.theme.Theme, r: phig.layout.Rect, y: u64, focused: bool) {
+    let bg = if focused { t.cursor_bg } else { t.idle_bg }
+    phig.view.paint.fill(mut g, phig.layout.Rect { x: r.x, y, w: r.w, h: 1 }, phig.view.paint.on(t.text, bg))
+}
+
+priv fn row_bg(t: phig.theme.Theme, cursor: bool, focused: bool) -> terminal.Color {
+    if !cursor { return .Default }
+    if focused { t.cursor_bg } else { t.idle_bg }
+}
+
+priv fn draw_markers(mut g: terminal.Grid, t: phig.theme.Theme, x: u64, y: u64, width: u64, cursor: bool, marked: bool, bg: terminal.Color) {
+    if cursor && width > 0 {
+        let _ = phig.view.paint.glyph(mut g, x, y, t.glyphs.cursor, phig.view.paint.on(t.accent, bg))
+    }
+    if marked && width > 1 {
+        let _ = phig.view.paint.glyph(mut g, x + 1, y, t.glyphs.bullet, phig.view.paint.on(t.accent, bg))
+    }
+}
+
+/// The notice shown when no commits are loaded: loading, failed, filtered-empty or fresh.
+priv fn empty_title(a: phig.app.App, ascii: bool) -> str {
+    if a.history.feed.failure is .Some(f) { return "Could not ${f.what}" }
+    if a.history.feed.loading || !a.history.feed.loaded { return "Reading history${if ascii { "..." } else { "…" }}" }
+    if !a.paths.is_empty() {
+        if a.paths.len() == 1 { return "No commits touch ${a.paths[0].display}" }
+        return "No commits touch ${a.paths[0].display} +${a.paths.len() - 1}"
+    }
+    "No commits yet"
+}
+
+/// The supporting line for `empty_title`; only failures carry one.
+priv fn empty_detail(a: phig.app.App) -> str {
+    if a.history.feed.failure is .Some(f) { f.detail.clone() } else { "" }
+}
+
+priv fn draw_empty(mut g: terminal.Grid, a: phig.app.App, s: phig.view.paint.Scene, r: phig.layout.Rect) {
+    let title = empty_title(a, s.theme.ascii)
+    let detail = empty_detail(a)
+    phig.view.chrome.blank(mut g, s, r, title, detail)
+}
+
+priv fn draw_loading_row(mut g: terminal.Grid, s: phig.view.paint.Scene, r: phig.layout.Rect, p: Plan, y: u64) {
+    let text = "Loading more${ellipsis_text(s.theme)}"
+    let x = r.x + p.text_x
+    let room = sat_sub(r.w, p.text_x)
+    if x < r.x + r.w {
+        let _ = phig.view.paint.put(mut g, s.theme, x, y, room, text, s.theme.muted)
+    }
+}
+
+priv fn draw_work_row(mut g: terminal.Grid, a: phig.app.App, s: phig.view.paint.Scene, r: phig.layout.Rect, p: Plan, y: u64, cursor: bool, focused: bool) {
+    let t = s.theme
+    let bg = row_bg(t, cursor, focused)
+    draw_markers(mut g, t, r.x, y, r.w, cursor, false, bg)
+    draw_work_graph(mut g, a, t, r.x + GUTTER, y, p.graph_w, bg)
+    let warning = phig.view.paint.on(t.warning, bg)
+    let text_w = sat_sub(p.text_end, p.text_x)
+    if p.age_w > 0 {
+        let _ = phig.view.paint.put(mut g, t, r.x + p.text_x, y, text_w, "Uncommitted changes", warning)
+        let count = count_label(a.work())
+        let w = phig.view.paint.width(count)
+        let _ = phig.view.paint.put(mut g, t, r.x + p.age_right - w, y, p.age_w, count, warning)
+    } else {
+        let label = "Uncommitted changes  ${count_label(a.work())}"
+        let _ = phig.view.paint.put(mut g, t, r.x + p.text_x, y, text_w, label, warning)
+    }
+}
+
+priv fn draw_work_graph(mut g: terminal.Grid, a: phig.app.App, t: phig.theme.Theme, x: u64, y: u64, budget: u64, bg: terminal.Color) {
+    if budget < 2 { return }
+    let col: u64 = 0
+    if a.history.graph.rows.len() > 0 && a.history.commits.len() > 0
+        && a.repo.head is .Some(head) && head == a.history.commits[0].id {
+        let span = a.history.graph.rows[0]
+        if span.node >= span.start { col = (span.node - span.start).to_u64() }
+        if col >= budget { col = budget - 2 }
+        if col % 2 != 0 { col -= 1 }
+    }
+    let _ = phig.view.paint.glyph(mut g, x + col, y, t.glyphs.root, phig.view.paint.on(t.warning, bg))
+}
+
+priv fn draw_commit_row(mut g: terminal.Grid, a: phig.app.App, s: phig.view.paint.Scene, r: phig.layout.Rect, p: Plan, y: u64, index: u64, cursor: bool, focused: bool, marked: Marking, height: u64) {
+    let commit = a.history.commits[index]
+    let t = s.theme
+    let bg = row_bg(t, cursor, focused)
+    let is_marked = mark_matches(marked, commit.id)
+    draw_markers(mut g, t, r.x, y, r.w, cursor, is_marked, bg)
+    draw_graph_row(mut g, a.history.graph, index, t, r.x + GUTTER, y, p.graph_w, bg)
+    let x = r.x + p.text_x
+    let room = sat_sub(p.text_end, p.text_x)
+    let used = draw_text_area(mut g, a, s, x, y, room, commit, index, cursor, bg, p.show_refs, height)
+    let subject_x = x + used + (if used > 0 { 1 } else { 0 })
+    let subject_room = sat_sub(r.x + p.text_end, subject_x)
+    if subject_room > 0 {
+        let style = if cursor { t.strong } else if commit.parents.len() > 1 { t.muted } else { t.text }
+        draw_text(mut g, t, subject_x, y, subject_room, commit.subject, style, a.search.query, bg)
+    }
+    if p.age_w > 0 {
+        let age = date_text(commit, s)
+        draw_column(mut g, t, r.x + p.age_right, y, p.age_w, age, t.muted, "", bg)
+    }
+    if p.author_w > 0 {
+        draw_column(mut g, t, r.x + p.author_right, y, p.author_w, commit.author.name, t.muted, a.search.query, bg)
+    }
+    if p.id_w > 0 {
+        let id = commit.id.short(ID_DIGITS)
+        draw_column(mut g, t, r.x + p.id_right, y, p.id_w, id, t.id, a.search.query, bg)
+    }
+}
+
+priv fn draw_text_area(mut g: terminal.Grid, a: phig.app.App, s: phig.view.paint.Scene, x: u64, y: u64, room: u64, commit: phig.domain.Commit, index: u64, cursor: bool, bg: terminal.Color, show_refs: bool, height: u64) -> u64 {
+    if room == 0 || !show_refs { return 0 }
+    if commit.decorations.len() > 0 {
+        let labels = build_refs(commit.decorations, s.theme.ascii)
+        return draw_refs(mut g, s.theme, x, y, room, labels, a.search.query, bg)
+    }
+    match inherited_label(a, commit, index, cursor, height) {
+        .Some(name) => {
+            let label = [RefLabel { text: "(${name})", kind: .Inherited }]
+            draw_refs(mut g, s.theme, x, y, room, label, a.search.query, bg)
+        }
+        .None => 0
+    }
+}
+
+priv fn inherited_label(a: phig.app.App, commit: phig.domain.Commit, index: u64, cursor: bool, height: u64) -> Option<str> {
+    if commit.decorations.len() > 0 { return .None }
+    let .Some(color) = graph_color(a, index) else { return .None }
+    if cursor { return lane_name_of(a, color) }
+    if !first_visible_of_color(a, index, height) { return .None }
+    if any_named_visible(a, color, height) { return .None }
+    lane_name_of(a, color)
+}
+
+priv fn first_visible_of_color(a: phig.app.App, index: u64, height: u64) -> bool {
+    let top = a.history.cursor.top
+    let work = if a.work() > 0 { 1u64 } else { 0u64 }
+    let visible_rows = a.history_rows()
+    let end = std.num.min(top + height, visible_rows)
+    let row = top
+    while row < end {
+        if row >= work {
+            let other = row - work
+            if other < index && other < a.history.graph.rows.len() {
+                if a.history.graph.rows[other].color == a.history.graph.rows[index].color { return false }
+            }
+        }
+        row += 1
+    }
+    true
+}
+
+priv fn any_named_visible(a: phig.app.App, color: u32, height: u64) -> bool {
+    let top = a.history.cursor.top
+    let work = if a.work() > 0 { 1u64 } else { 0u64 }
+    let visible_rows = a.history_rows()
+    let end = std.num.min(top + height, visible_rows)
+    let row = top
+    while row < end {
+        if row >= work {
+            let other = row - work
+            if other < a.history.commits.len() && other < a.history.graph.rows.len()
+                && a.history.graph.rows[other].color == color
+                && !a.history.commits[other].decorations.is_empty() { return true }
+        }
+        row += 1
+    }
+    false
+}
+
+priv fn lane_name_of(a: phig.app.App, color: u32) -> Option<str> {
+    let ci = color.to_u64()
+    if ci < a.history.graph.names.len() && !a.history.graph.names[ci].is_empty() {
+        .Some(a.history.graph.names[ci].clone())
+    } else { .None }
+}
+
+priv fn draw_graph_row(mut g: terminal.Grid, graph: phig.graph.Graph, index: u64, t: phig.theme.Theme, x: u64, y: u64, budget: u64, bg: terminal.Color) {
+    if budget == 0 || index >= graph.rows.len() { return }
+    let span = graph.rows[index]
+    let start = span.start.to_u64()
+    let len = span.len.to_u64()
+    let limit = std.num.min(len, budget)
+    let folded = len > budget
+    let j: u64 = 0
+    while j < limit {
+        if folded && j + 1 == budget {
+            let _ = phig.view.paint.glyph(mut g, x + j, y, t.glyphs.more_lanes, phig.view.paint.on(t.muted, bg))
+        } else {
+            let cell = graph.cells[start + j]
+            let glyph = cell_glyph(t, cell)
+            let base = if cell.node is .None { t.text } else { t.strong }
+            let style = lane_style(t, cell.lane, base, bg)
+            let _ = phig.view.paint.glyph(mut g, x + j, y, glyph, style)
+        }
+        j += 1
+    }
+}
+
+priv fn cell_glyph(t: phig.theme.Theme, cell: phig.graph.Cell) -> u32 {
+    match cell.node {
+        .Commit => t.glyphs.commit
+        .Merge => t.glyphs.merge
+        .Root => t.glyphs.root
+        .Fold => t.glyphs.more_lanes
+        .None => if cell.mask < 16 { t.glyphs.edges[cell.mask.to_u64()] } else { ' ' }
+    }
+}
+
+priv fn lane_style(t: phig.theme.Theme, color_index: u32, base: terminal.Style, bg: terminal.Color) -> terminal.Style {
+    let fg = if t.lanes.is_empty() { base.fg } else {
+        let color = t.lanes[color_index.to_u64() % t.lanes.len()]
+        if color is .Default { base.fg } else { color }
+    }
+    phig.view.paint.on(terminal.Style { fg, ..base }, bg)
+}
+
+priv fn graph_color(a: phig.app.App, index: u64) -> Option<u32> {
+    if index < a.history.graph.rows.len() { .Some(a.history.graph.rows[index].color) } else { .None }
+}
+
+priv fn parse_ref(raw0: str) -> Option<ParsedRef> {
+    let raw = raw0.trim()
+    if raw.is_empty() { return .None }
+    if raw == "HEAD" { return .Some(ParsedRef { kind: .Head, name: "HEAD" }) }
+    if raw.starts_with("HEAD -> ") {
+        let rest = raw[8..].trim()
+        if rest.is_empty() { return .Some(ParsedRef { kind: .Head, name: "HEAD" }) }
+        return .Some(ParsedRef { kind: .HeadBranch, name: strip_heads(rest) })
+    }
+    if raw.starts_with("tag: ") {
+        let name = strip_tags(raw[5..].trim())
+        if name.is_empty() { return .None }
+        return .Some(ParsedRef { kind: .Tag, name })
+    }
+    if raw.starts_with("refs/heads/") {
+        let name = raw[11..]
+        if name.is_empty() { return .None }
+        return .Some(ParsedRef { kind: .Local, name: name.clone() })
+    }
+    if raw.starts_with("refs/remotes/") {
+        let name = raw[13..]
+        if name.is_empty() || name.ends_with("/HEAD") { return .None }
+        return .Some(ParsedRef { kind: .Remote, name: name.clone() })
+    }
+    if raw.starts_with("refs/tags/") {
+        let name = raw[10..]
+        if name.is_empty() { return .None }
+        return .Some(ParsedRef { kind: .Tag, name: name.clone() })
+    }
+    if raw.starts_with("refs/") {
+        return .Some(ParsedRef { kind: .Other, name: raw.clone() })
+    }
+    if raw.contains("/") {
+        if raw.ends_with("/HEAD") { return .None }
+        return .Some(ParsedRef { kind: .Remote, name: raw.clone() })
+    }
+    .Some(ParsedRef { kind: .Local, name: raw.clone() })
+}
+
+priv fn strip_heads(name: str) -> str {
+    if name.starts_with("refs/heads/") { name[11..].clone() } else { name.clone() }
+}
+
+priv fn strip_tags(name: str) -> str {
+    if name.starts_with("refs/tags/") { name[10..].clone() } else { name.clone() }
+}
+
+priv fn remote_matches_local(rname: str, lname: str) -> bool {
+    if lname.is_empty() || rname.len <= lname.len + 1 { return false }
+    if !rname.ends_with(lname) { return false }
+    rname.byte(rname.len - lname.len - 1) == '/'
+}
+
+priv fn collapse_suffix(local: str, decorations: [str], ascii: bool) -> str {
+    let out = ""
+    let arrow = if ascii { " <-> " } else { " ⇄ " }
+    let count: u64 = 0
+    for item in decorations {
+        if parse_ref(item) is .Some(r) {
+            if r.kind is .Remote && remote_matches_local(r.name, local) {
+                if count == 0 { out.push(arrow) } else { out.push(", ") }
+                let cut = r.name.len - local.len() - 1
+                out.push(r.name[..cut].clone())
+                count += 1
+            }
+        }
+    }
+    out
+}
+
+priv fn local_has_matching_remote(rname: str, decorations: [str]) -> bool {
+    for item in decorations {
+        if parse_ref(item) is .Some(p) {
+            if (p.kind is .Local || p.kind is .HeadBranch) && remote_matches_local(rname, p.name) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn build_refs(decorations: [str], ascii: bool) -> Vec<RefLabel> {
+    let labels: Vec<RefLabel> = []
+    for item in decorations {
+        if parse_ref(item) is .Some(r) {
+            match r.kind {
+                .Head => labels.push(RefLabel { text: "HEAD", kind: .Head })
+                .HeadBranch => {
+                    let suffix = collapse_suffix(r.name, decorations, ascii)
+                    labels.push(RefLabel { text: "${r.name}*${suffix}", kind: .HeadBranch })
+                }
+                .Local => {
+                    let suffix = collapse_suffix(r.name, decorations, ascii)
+                    labels.push(RefLabel { text: "${r.name}${suffix}", kind: .Local })
+                }
+                .Remote => {
+                    if !local_has_matching_remote(r.name, decorations) {
+                        labels.push(RefLabel { text: r.name.clone(), kind: .Remote })
+                    }
+                }
+                .Tag => labels.push(RefLabel { text: "#${r.name}", kind: .Tag })
+                .Other => labels.push(RefLabel { text: r.name.clone(), kind: .Other })
+                .Inherited => labels.push(RefLabel { text: r.name.clone(), kind: .Inherited })
+            }
+        }
+    }
+    labels
+}
+
+priv fn digits(n: u64) -> u64 {
+    let v = n
+    let d: u64 = 1
+    while v >= 10 {
+        v /= 10
+        d += 1
+    }
+    d
+}
+
+priv fn refs_used_width(labels: [RefLabel], k: u64, total: u64) -> u64 {
+    let width: u64 = 0
+    for i in 0..k {
+        if i > 0 { width += 1 }
+        width += phig.view.paint.width(labels[i].text)
+    }
+    if k < total {
+        let hidden = total - k
+        if k > 0 { width += 1 }
+        width += 1 + digits(hidden)
+    }
+    width
+}
+
+priv fn ref_style(t: phig.theme.Theme, kind: RefKind) -> terminal.Style {
+    match kind {
+        .Head => t.ref_head
+        .HeadBranch => t.ref_head
+        .Local => t.ref_local
+        .Remote => t.ref_remote
+        .Tag => t.ref_tag
+        .Other => t.muted
+        .Inherited => t.muted
+    }
+}
+
+priv fn draw_refs(mut g: terminal.Grid, t: phig.theme.Theme, x: u64, y: u64, room: u64, labels: [RefLabel], query: str, bg: terminal.Color) -> u64 {
+    let total = labels.len()
+    if total == 0 || room == 0 { return 0 }
+    let budget = room * 2 / 5
+    if budget < 2 { return 0 }
+    let k = total
+    while k > 0 && refs_used_width(labels, k, total) > budget { k -= 1 }
+    if k == 0 {
+        let suffix = "+${total}"
+        let w = phig.view.paint.width(suffix)
+        if w <= budget {
+            let _ = phig.view.paint.put(mut g, t, x, y, budget, suffix, phig.view.paint.on(t.muted, bg))
+            return w
+        }
+        return 0
+    }
+    let used: u64 = 0
+    let i: u64 = 0
+    while i < k {
+        if i > 0 { used += 1 }
+        let label = labels[i]
+        let w = phig.view.paint.width(label.text)
+        draw_text(mut g, t, x + used, y, w, label.text, ref_style(t, label.kind), query, bg)
+        used += w
+        i += 1
+    }
+    if k < total {
+        let suffix = "+${total - k}"
+        used += 1
+        let w = phig.view.paint.width(suffix)
+        let _ = phig.view.paint.put(mut g, t, x + used, y, sat_sub(budget, used), suffix, phig.view.paint.on(t.muted, bg))
+        used += w
+    }
+    used
+}
+
+priv fn lower_ascii(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+priv fn ascii_hits(text: str, query: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    if query.is_empty() || query.len() > text.len() { return out }
+    let n = text.len()
+    let m = query.len()
+    let i: u64 = 0
+    while i + m <= n {
+        let j: u64 = 0
+        while j < m && lower_ascii(text.byte(i + j)) == lower_ascii(query.byte(j)) { j += 1 }
+        if j == m {
+            out.push((i, i + m))
+            i += m
+        } else {
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn draw_text(mut g: terminal.Grid, t: phig.theme.Theme, x: u64, y: u64, max: u64, text: str, style: terminal.Style, query: str, bg: terminal.Color) -> u64 {
+    if max == 0 { return 0 }
+    let base = phig.view.paint.on(style, bg)
+    if query.is_empty() { return phig.view.paint.put(mut g, t, x, y, max, text, base) }
+    let hits = ascii_hits(text, query)
+    if hits.is_empty() { return phig.view.paint.put(mut g, t, x, y, max, text, base) }
+    let mark = phig.view.paint.on(t.found, bg)
+    phig.view.paint.put_marked(mut g, t, x, y, max, text, hits, base, mark)
+}
+
+priv fn draw_column(mut g: terminal.Grid, t: phig.theme.Theme, right: u64, y: u64, col_w: u64, text: str, style: terminal.Style, query: str, bg: terminal.Color) {
+    if col_w == 0 { return }
+    let w = std.num.min(phig.view.paint.width(text), col_w)
+    if w == 0 { return }
+    let x = if right >= w { right - w } else { 0 }
+    let _ = draw_text(mut g, t, x, y, col_w, text, style, query, bg)
+}
