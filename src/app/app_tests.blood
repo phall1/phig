@@ -901,3 +901,18 @@ test "tree navigation follows action overrides instead of raw h l left right" {
     a.press(phig.keys.Key { code: 'l' })
     assert a.tree is .Some(_) && a.list_cursor().at == at_before
 }
+
+test "P on a non-commit and F with nothing to show explain themselves" {
+    let a = test_app(120, 30)
+    let path = phig.domain.Path.of(std.bytes.of_str("a.txt"))
+    a.start(.File { rev: "HEAD", path })
+    let _ = a.take_jobs()
+    a.act(.NextParent)
+    assert !a.notice.is_empty() && a.notice.contains("commit")
+
+    let b = started(120, 30)
+    assert b.subject() is .None
+    b.act(.Fullscreen)
+    assert b.notice == "Nothing to show here"
+    assert b.docs.is_empty()
+}

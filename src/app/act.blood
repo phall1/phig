@@ -191,7 +191,10 @@ priv fn App.switch_pane(mut a: App) {
 
 priv fn App.toggle_full(mut a: App) {
     if a.docs.is_empty() {
-        let .Some(subject) = a.subject() else { return }
+        let .Some(subject) = a.subject() else {
+            a.notice = "Nothing to show here"
+            return
+        }
         a.push_doc(move subject)
         a.full = true
         return
@@ -263,7 +266,10 @@ priv fn App.other_side(mut a: App, i: u64) {
 }
 
 priv fn App.next_parent(mut a: App, i: u64) {
-    let .Commit { rev, parent, title } = a.docs[i].subject else { return }
+    let .Commit { rev, parent, title } = a.docs[i].subject else {
+        a.notice = "Only commits have parents"
+        return
+    }
     let parents = match a.docs[i].commit { .Some(c) => c.parents.len(), .None => 0 }
     if parents < 2 {
         a.notice = "Only merges have another parent"
