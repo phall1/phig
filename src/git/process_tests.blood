@@ -130,7 +130,7 @@ test "process.run polls stop while a child runs" {
         let c: phig.git.Client = phig.git.Client { program: slow.clone() }
         let polls: u64 = 0
         let cancelled: bool = try {
-            let _ = run(c, "", [], 1024, "cancel test", { => polls += 1; polls > 3 })? 
+            let _ = run(c, "", [], 1024, "cancel test", { => polls += 1; polls > 3 })?
             false
         } catch {
             phig.git.Failure { kind, .. } => kind is .Cancelled,
@@ -262,7 +262,7 @@ test "process.run raw path bounds output, times out and cancels" {
         let c4: phig.git.Client = phig.git.Client { program: slow2 }
         let polls: u64 = 0
         let cancelled: bool = try {
-            let _ = run(c4, "", args2, 1024, "raw cancel", { => polls += 1; polls > 3 })? 
+            let _ = run(c4, "", args2, 1024, "raw cancel", { => polls += 1; polls > 3 })?
             false
         } catch {
             phig.git.Failure { kind, .. } => kind is .Cancelled,
