@@ -308,21 +308,6 @@ priv fn find_file(t: FileTree, file: u32) -> Option<u64> {
     .None
 }
 
-/// Moves the cursor by `delta` rows, clamped.
-pub fn FileTree.move_by(mut t: FileTree, delta: i64) {
-    if t.visible.is_empty() { t.at = 0; return }
-    let last = t.visible.len() - 1
-    let cur = std.num.min(t.at, last)
-    if delta >= 0 {
-        let d = delta.to_u64()
-        let room = last - cur
-        t.at = if d >= room { last } else { cur + d }
-    } else {
-        let mag = (-(delta + 1)).to_u64() + 1
-        t.at = if mag >= cur { 0 } else { cur - mag }
-    }
-}
-
 /// The file under the cursor; `None` on a directory.
 pub fn FileTree.file(t: FileTree) -> Option<u32> {
     if t.at >= t.visible.len() { return .None }

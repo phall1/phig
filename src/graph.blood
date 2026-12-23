@@ -56,13 +56,6 @@ pub fn Graph.push(mut g: Graph, commits: [phig.domain.Commit]) {
     for commit in commits { push_one(mut g, commit) }
 }
 
-/// The widest row so far, in cells.
-pub fn Graph.width(g: Graph) -> u64 {
-    let width: u64 = 0
-    for row in g.rows { width = std.num.max(width, row.len.to_u64()) }
-    width
-}
-
 /// The display name a commit's decorations give a lane: a local branch first, then a remote
 /// branch, then a tag. `HEAD` alone names no branch.
 priv fn lane_name(decorations: [str]) -> Option<str> {

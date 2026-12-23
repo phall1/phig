@@ -1203,13 +1203,13 @@ test "randomized document operations keep cursor, view and rows consistent" (see
                 }
                 11 => doc.fold_all(st % 2 == 0),
                 12 => doc.layout(width, look),
-                13 => doc.touch(),
+                13 => { doc.width = 0 }
                 14 => {
                     let new_width = (st >> 11) % 140
                     let new_look = Look { split: st % 2 == 0, changes_only: st % 3 == 0, wrap: true }
                     doc.layout(new_width, new_look)
                 }
-                _ => doc.touch(),
+                _ => { doc.width = 0 }
             }
             let current_height = height
             check_invariants(doc, current_height, op == 0 || op == 1 || op == 2 || op == 3 || op == 9 || op == 7 || op == 5 || op == 6)

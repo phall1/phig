@@ -135,23 +135,9 @@ test "filetree set_all and reveal restore hidden cursors to a folded ancestor" {
     assert !FileTree.toggle(mut t)
 }
 
-test "filetree move_by clamps at both ends including min i64" {
-    let t = FileTree.build(ft_fixture())
-    FileTree.move_by(mut t, 1000)
-    assert t.at == 7
-    FileTree.move_by(mut t, -1000)
-    assert t.at == 0
-    FileTree.move_by(mut t, std.i64.MIN)
-    assert t.at == 0
-    FileTree.move_by(mut t, std.i64.MAX)
-    assert t.at == 7
-}
-
 test "filetree empty input and out-of-range cursors never trap" {
     let t = FileTree.build(phig.domain.Diff.empty())
     assert t.nodes.len() == 0 && t.visible.len() == 0
-    FileTree.move_by(mut t, 50)
-    FileTree.move_by(mut t, -50)
     assert t.at == 0 && FileTree.file(t) is .None
     assert !FileTree.toggle(mut t)
     assert !FileTree.collapse(mut t)
@@ -160,7 +146,6 @@ test "filetree empty input and out-of-range cursors never trap" {
     FileTree.set_all(mut t, false)
     t.at = 999
     assert FileTree.file(t) is .None
-    FileTree.move_by(mut t, 0)
     assert t.at == 0
 }
 

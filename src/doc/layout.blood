@@ -82,8 +82,6 @@ pub fn Doc.layout(mut d: Doc, width: u64, look: Look) {
     relayout(mut d, width, look, move anchor, offset, true)
 }
 
-/// Marks the rows as needing a rebuild.
-pub fn Doc.touch(mut d: Doc) { d.width = 0 }
 
 priv fn relayout(mut d: Doc, width: u64, look: Look, move anchor: Option<Anchor>, offset: u64, apply_pending: bool) {
     d.width = width

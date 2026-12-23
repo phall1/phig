@@ -51,7 +51,7 @@ pub fn Oid.short(id: Oid, digits: u64) -> str {
     for i in 0..n {
         let b: u8 = id.raw[i / 2]
         let nibble: u8 = if i % 2 == 0 { b >> 4 } else { b & 15 }
-        out.push_byte(digit[nibble.to_u64()])
+        out.push_byte(digit[nibble.to_u64()] & 127)
     }
     out
 }

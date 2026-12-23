@@ -91,7 +91,7 @@ test "linear history keeps one lane and ends at a root" {
         commit(3, [], []),
     ])
     assert rows_text(g) == ["● ", "● ", "◌ "]
-    assert g.width() == 2
+    assert widest(g) == 2
     assert g.next_color == 1
     assert g.rows[0].color == g.rows[1].color
     assert g.rows[1].color == g.rows[2].color
@@ -259,7 +259,7 @@ test "clear resets cells rows open lanes colors and names" {
     g.clear()
     assert g.cells.len() == 0 && g.rows.len() == 0 && g.open.len() == 0
     assert g.next_color == 0 && g.names.len() == 0
-    assert g.width() == 0
+    assert widest(g) == 0
     g.push([commit(5, [], ["refs/heads/x"])])
     assert row_text(g, 0) == "◌ "
     assert g.names[0] == "x"
@@ -297,7 +297,14 @@ test "fifty thousand commits with thirty lanes keep exact rows and width" {
     let g = phig.graph.Graph {}
     g.push(commits)
     assert g.rows.len() == total
-    assert g.width() == 60
+    assert widest(g) == 60
     assert g.rows[total - 1].color == 0
     assert g.open.len() == 0
+}
+
+/// The widest row so far, in cells.
+priv fn widest(g: phig.graph.Graph) -> u64 {
+    let width: u64 = 0
+    for row in g.rows { width = std.num.max(width, row.len.to_u64()) }
+    width
 }
