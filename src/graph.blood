@@ -1,4 +1,10 @@
 /// Commit graph lanes: which column each commit sits in and which edges cross its row.
+///
+/// Every commit owns one row of flat cells, two per lane: the lane column and the gap its
+/// horizontal runs cross. A cell's `mask` is built from the four direction bits, so merges,
+/// closures, crossings and openings compose instead of needing special glyph cases. A cell's
+/// `lane` identifies its branch colour; colours follow first-parent chains and are independent
+/// of the column a lane currently occupies.
 namespace phig.graph
 
 pub const UP: u8 = 1
@@ -13,7 +19,8 @@ pub enum Node { None, Commit, Merge, Root, Fold }
 @derive(Copy, Eq, Show)
 pub struct Cell { pub mask: u8 = 0, pub node: Node = .None, pub lane: u32 = 0 }
 
-/// The row's cells are `Graph.cells[start..start + len]`; `node` is the commit's cell.
+/// The row's cells are `Graph.cells[start..start + len]`; `node` is the absolute cell index of
+/// the commit itself, and `color` is the branch colour of its first parent chain.
 @derive(Copy, Eq, Show)
 pub struct RowSpan { pub start: u32, pub len: u32, pub node: u32, pub color: u32 }
 
@@ -32,10 +39,308 @@ pub struct Graph {
 @derive(Copy, Eq)
 pub struct Lane { pub wants: phig.domain.Oid, pub color: u32 }
 
-pub fn Graph.clear(mut g: Graph) { g = Graph {} }
+pub fn Graph.clear(mut g: Graph) {
+    g.cells.clear()
+    g.rows.clear()
+    g.open.clear()
+    g.next_color = 0
+    g.names.clear()
+}
 
-/// Adds one row per commit, continuing from the open lanes.
-pub fn Graph.push(mut g: Graph, commits: [phig.domain.Commit]) {}
+/// Adds one row per commit, continuing from the open lanes left by earlier pages.
+pub fn Graph.push(mut g: Graph, commits: [phig.domain.Commit]) {
+    if commits.is_empty() { return }
+    let lanes = std.num.max(g.open.len(), 1) + 1
+    g.cells.reserve(commits.len() * lanes * 2)
+    g.rows.reserve(commits.len())
+    for commit in commits { push_one(mut g, commit) }
+}
 
 /// The widest row so far, in cells.
-pub fn Graph.width(g: Graph) -> u64 { 0 }
+pub fn Graph.width(g: Graph) -> u64 {
+    let width: u64 = 0
+    for row in g.rows { width = std.num.max(width, row.len.to_u64()) }
+    width
+}
+
+/// The display name a commit's decorations give a lane: a local branch first, then a remote
+/// branch, then a tag. `HEAD` alone names no branch.
+priv fn lane_name(decorations: [str]) -> Option<str> {
+    let local: Option<str> = .None
+    let remote: Option<str> = .None
+    let tag: Option<str> = .None
+    for item in decorations {
+        let raw = item.trim()
+        if raw == "HEAD" || raw.is_empty() { continue }
+        if raw.starts_with("HEAD -> ") {
+            let rest = raw[8..].trim()
+            if local is .None && !rest.is_empty() { local = .Some(strip_heads(rest)) }
+            continue
+        }
+        if raw.starts_with("tag: ") {
+            let rest = raw[5..].trim()
+            if tag is .None && !rest.is_empty() { tag = .Some(tag_label(strip_tags(rest))) }
+            continue
+        }
+        if raw.starts_with("refs/heads/") {
+            let name = raw[11..]
+            if local is .None && !name.is_empty() { local = .Some(name.clone()) }
+        } else if raw.starts_with("refs/remotes/") {
+            let name = raw[13..]
+            if remote is .None && !name.is_empty() && !name.ends_with("/HEAD") { remote = .Some(name.clone()) }
+        } else if raw.starts_with("refs/tags/") {
+            let name = raw[10..]
+            if tag is .None && !name.is_empty() { tag = .Some(tag_label(name)) }
+        } else if raw.starts_with("refs/") {
+            // Stash, pull request and other namespaces do not name a graph lane.
+        } else if raw.contains("/") {
+            if remote is .None && !raw.ends_with("/HEAD") { remote = .Some(raw.clone()) }
+        } else if local is .None {
+            local = .Some(raw.clone())
+        }
+    }
+    match local {
+        .Some(name) => .Some(name)
+        .None => match remote {
+            .Some(name) => .Some(name)
+            .None => tag
+        }
+    }
+}
+
+priv fn strip_heads(name: str) -> str {
+    if name.starts_with("refs/heads/") { name[11..].clone() } else { name.clone() }
+}
+
+priv fn strip_tags(name: str) -> str {
+    if name.starts_with("refs/tags/") { name[10..].clone() } else { name.clone() }
+}
+
+priv fn tag_label(name: str) -> str { "#${name}" }
+
+priv fn free_column(mut g: Graph, preferred: u64) -> u64 {
+    let len = g.open.len()
+    let i = preferred
+    while i < len {
+        if g.open[i] is .None { return i }
+        i += 1
+    }
+    let j: u64 = 0
+    while j < preferred && j < len {
+        if g.open[j] is .None { return j }
+        j += 1
+    }
+    g.open.push(.None)
+    len
+}
+
+priv fn new_color(mut g: Graph) -> u32 {
+    let color = g.next_color
+    g.next_color += 1
+    g.names.push("")
+    color
+}
+
+priv fn waiting_column(g: Graph, wants: phig.domain.Oid) -> Option<u64> {
+    for i in 0..g.open.len() {
+        if g.open[i] is .Some(lane) {
+            if lane.wants == wants { return .Some(i) }
+        }
+    }
+    .None
+}
+
+priv fn add_mask(mut g: Graph, index: u64, bits: u8) {
+    let cell = g.cells[index]
+    g.cells[index] = Cell { mask: cell.mask | bits, ..cell }
+}
+
+/// Draws a horizontal connector between two lane columns, adding `terminal` at `target`.
+priv fn run(mut g: Graph, start: u64, node_lane: u64, target_lane: u64, terminal: u8, color: u32) {
+    if node_lane == target_lane {
+        add_mask(mut g, start + node_lane * 2, terminal)
+        return
+    }
+    let low = std.num.min(node_lane, target_lane)
+    let high = std.num.max(node_lane, target_lane)
+    let node_index = start + node_lane * 2
+    let target_index = start + target_lane * 2
+    if target_lane > node_lane {
+        add_mask(mut g, node_index, RIGHT)
+        add_mask(mut g, target_index, LEFT | terminal)
+    } else {
+        add_mask(mut g, node_index, LEFT)
+        add_mask(mut g, target_index, RIGHT | terminal)
+    }
+    // Fill gaps and crossings between the two lanes.
+    let i = start + low * 2 + 1
+    let end = start + high * 2
+    while i < end {
+        let cell = g.cells[i]
+        let mask = cell.mask | LEFT | RIGHT
+        let lane = if (mask & (UP | DOWN)) == 0 { color } else { cell.lane }
+        g.cells[i] = Cell { lane, mask, ..cell }
+        i += 1
+    }
+}
+
+priv fn node_kind(parents: u64) -> Node {
+    if parents == 0 { .Root } else if parents == 1 { .Commit } else { .Merge }
+}
+
+/// Writes the "before" halves of the row. The previous row's DOWN cells already encode the
+/// active open lanes and their colours, so this touches compact cells rather than open's lanes.
+priv fn append_before(mut g: Graph, extent: u64) {
+    if g.rows.is_empty() {
+        for i in 0..extent {
+            match g.open[i] {
+                .Some(lane) => g.cells.push(Cell { mask: UP, lane: lane.color }),
+                .None => g.cells.push(Cell {}),
+            }
+            g.cells.push(Cell {})
+        }
+        return
+    }
+    let prev = g.rows[g.rows.len() - 1]
+    let base = prev.start.to_u64()
+    let end = base + prev.len.to_u64()
+    for i in 0..extent {
+        let index = base + i * 2
+        if index < end {
+            let cell = g.cells[index]
+            if (cell.mask & DOWN) != 0 {
+                g.cells.push(Cell { mask: UP, lane: cell.lane })
+            } else {
+                g.cells.push(Cell {})
+            }
+        } else {
+            g.cells.push(Cell {})
+        }
+        g.cells.push(Cell {})
+    }
+}
+
+priv fn scan_incoming(mut g: Graph, start: u64, id: phig.domain.Oid) -> Option<(u64, u32)> {
+    let node: Option<(u64, u32)> = .None
+    for i in 0..g.open.len() {
+        if g.open[i] is .Some(lane) && lane.wants == id {
+            match node {
+                .Some((col, _)) => run(mut g, start, col, i, UP, lane.color)
+                .None => node = .Some((i, lane.color))
+            }
+            g.open[i] = .None
+        }
+    }
+    node
+}
+
+priv fn hold_first_parent(mut g: Graph, commit: phig.domain.Commit, node_col: u64, node_color: u32) {
+    if commit.parents.len() > 0 {
+        g.open[node_col] = .Some(Lane { wants: commit.parents[0], color: node_color })
+    } else {
+        g.open[node_col] = .None
+    }
+}
+
+priv fn open_extra_parents(mut g: Graph, commit: phig.domain.Commit, node_col: u64) {
+    let p = 1u64
+    while p < commit.parents.len() {
+        let wanted = commit.parents[p]
+        if waiting_column(g, wanted) is .None {
+            let col = free_column(mut g, node_col + 1)
+            let color = new_color(mut g)
+            g.open[col] = .Some(Lane { wants: wanted, color })
+        }
+        p += 1
+    }
+}
+
+priv fn extend_row(mut g: Graph, start: u64, lanes: u64) {
+    let have = (g.cells.len() - start) / 2
+    let i = have
+    while i < lanes {
+        g.cells.push(Cell {})
+        g.cells.push(Cell {})
+        i += 1
+    }
+}
+
+priv fn project_after(mut g: Graph, start: u64, extent: u64) {
+    for i in 0..extent {
+        if g.open[i] is .Some(lane) {
+            let index = start + i * 2
+            let cell = g.cells[index]
+            g.cells[index] = Cell { mask: cell.mask | DOWN, lane: lane.color, ..cell }
+        }
+    }
+}
+
+priv fn draw_branch_runs(mut g: Graph, commit: phig.domain.Commit, start: u64, node_col: u64) {
+    let q = 1u64
+    while q < commit.parents.len() {
+        let wanted = commit.parents[q]
+        if waiting_column(g, wanted) is .Some(col) {
+            if g.open[col] is .Some(lane) {
+                run(mut g, start, node_col, col, DOWN, lane.color)
+            }
+        }
+        q += 1
+    }
+}
+
+priv fn place_node(mut g: Graph, node_index: u64, parents: u64, color: u32) {
+    let cell = g.cells[node_index]
+    g.cells[node_index] = Cell { node: node_kind(parents), lane: color, ..cell }
+}
+
+priv fn name_lane(mut g: Graph, color: u32, decorations: [str]) {
+    let index = color.to_u64()
+    if !decorations.is_empty() && index < g.names.len() && g.names[index].is_empty() {
+        if lane_name(decorations) is .Some(name) { g.names[index] = name }
+    }
+}
+
+priv fn push_one(mut g: Graph, commit: phig.domain.Commit) {
+    let before_extent = g.open.len()
+    let start = g.cells.len()
+    append_before(mut g, before_extent)
+    let found = scan_incoming(mut g, start, commit.id)
+    let node_col: u64 = 0
+    let node_color: u32 = 0
+    match found {
+        .Some((col, color)) => {
+            node_col = col
+            node_color = color
+        }
+        .None => {
+            node_col = free_column(mut g, 0)
+            node_color = new_color(mut g)
+        }
+    }
+    hold_first_parent(mut g, commit, node_col, node_color)
+    open_extra_parents(mut g, commit, node_col)
+    trim_open(mut g)
+    let after_extent = g.open.len()
+    let lanes = std.num.max(std.num.max(before_extent, after_extent), node_col + 1)
+    extend_row(mut g, start, lanes)
+    project_after(mut g, start, after_extent)
+    draw_branch_runs(mut g, commit, start, node_col)
+    let node_index = start + node_col * 2
+    place_node(mut g, node_index, commit.parents.len(), node_color)
+    name_lane(mut g, node_color, commit.decorations)
+    g.rows.push(RowSpan {
+        start: start.to_u32()
+        len: (lanes * 2).to_u32()
+        node: node_index.to_u32()
+        color: node_color
+    })
+}
+
+priv fn trim_open(mut g: Graph) {
+    let n = g.open.len()
+    while n > 0 {
+        let i = n - 1
+        if g.open[i] is .None { g.open.truncate(i) } else { break }
+        n = i
+    }
+}
