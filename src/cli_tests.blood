@@ -1,0 +1,708 @@
+/// Exact behaviour of the phig command line: accepted forms, preserved raw paths, errors and
+/// generated help/completions.
+namespace phig.cli_tests
+
+priv fn bytes_of(s: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(s.len + 4u64)
+    b.push_str(s)
+    b
+}
+
+priv fn to_args(words: Vec<str>) -> Vec<std.bytes.Bytes> {
+    let out: Vec<std.bytes.Bytes> = Vec.with_capacity(words.len())
+    for w in words { out.push(bytes_of(w)) }
+    out
+}
+
+priv fn parse_words(words: Vec<str>) -> phig.cli.Request fails { phig.cli.Usage } {
+    let raw = to_args(words)
+    phig.cli.parse(raw.view_of())?
+}
+
+priv fn try_result(words: Vec<str>) -> (u8, str) {
+    let raw = to_args(words)
+    try {
+        let _ = phig.cli.parse(raw.view_of())?
+        (0u8, "")
+    } catch {
+        phig.cli.Usage { text, code } => (code, text),
+    }
+}
+
+priv fn usage_error(words: Vec<str>) -> phig.cli.Usage {
+    let raw = to_args(words)
+    try {
+        let _ = phig.cli.parse(raw.view_of())?
+        assert false
+        phig.cli.Usage { text: "", code: 0 }
+    } catch {
+        phig.cli.Usage { text, code } => phig.cli.Usage { text, code },
+    }
+}
+
+priv fn browse_log(r: phig.cli.Request) -> bool {
+    match r.command {
+        .Browse { view } => match view { .Log { .. } => true, _ => false },
+        _ => false,
+    }
+}
+
+test "bare phig browses history at HEAD with the documented defaults" {
+    let r = parse_words([])?
+    assert r.repo == "."
+    assert r.config is .None
+    assert !r.no_config
+    assert r.alt_screen
+    match r.command {
+        .Browse { view } => match view {
+            .Log { range } => {
+                assert range.rev is .Some("HEAD")
+                assert range.scope.is_empty()
+                assert range.paths.len() == 0
+            },
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+}
+
+test "global options are accepted before or after the command and -C fills --repo" {
+    let r = parse_words(["--repo", "/tmp/r", "--no-config", "--no-alt-screen", "show", "HEAD"])?
+    assert r.repo == "/tmp/r" && r.no_config && !r.alt_screen
+    match r.command { .Browse { view } => assert view is .Show { .. }, _ => assert false }
+
+    let r2 = parse_words(["show", "HEAD", "--repo=/x", "-C", "/y"])?
+    assert r2.repo == "/y"
+    let r3 = parse_words(["refs", "-C=/z"])?
+    assert r3.repo == "/z"
+    let r4 = parse_words(["refs", "-Cfoo"])?
+    assert r4.repo == "foo"
+    let r5 = parse_words(["--repo=eq", "refs", "--no-alt-screen"])?
+    assert r5.repo == "eq" && !r5.alt_screen
+}
+
+test "config option and environment helper follow explicit, env and no-config rules" {
+    let r = parse_words(["--config", "a.toml", "log"])?
+    assert r.config is .Some("a.toml")
+    let r2 = phig.cli.with_env(mut r, .Some("env.toml"))
+    assert r2.config is .Some("a.toml")
+    let base = parse_words(["log"])?
+    let r3 = phig.cli.with_env(mut base, .Some("env.toml"))
+    assert r3.config is .Some("env.toml")
+    let none = parse_words(["--no-config", "log"])?
+    let r4 = phig.cli.with_env(mut none, .Some("env.toml"))
+    assert r4.config is .None && r4.no_config
+    let cfg = parse_words(["--config=eq.toml", "config", "check"])?
+    assert cfg.config is .Some("eq.toml")
+    assert cfg.command is .ConfigCheck
+}
+
+test "log takes one revision, literal paths after --, and the default HEAD rule" {
+    let r = parse_words(["log"])?
+    match r.command {
+        .Browse { view } => match view {
+            .Log { range } => assert range.rev is .Some("HEAD") && range.paths.len() == 0,
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+    let r2 = parse_words(["log", "main", "--", "src/a.rs", "src/b.rs"])?
+    match r2.command {
+        .Browse { view } => match view {
+            .Log { range } => {
+                assert range.rev is .Some("main")
+                assert range.paths.len() == 2
+                assert range.paths[0].display == "src/a.rs"
+                assert range.paths[1].display == "src/b.rs"
+            },
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+    let e = usage_error(["log", "HEAD", "extra"])
+    assert e.code == 2
+    assert e.text.contains("unexpected argument `extra`")
+    assert e.text.contains("paths must follow `--`")
+}
+
+test "ref scope flags reach history and force the default revision out" {
+    let r = parse_words(["--all"])?
+    match r.command {
+        .Browse { view } => match view {
+            .Log { range } => {
+                assert range.scope.all
+                assert range.rev is .None
+            },
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+    let r2 = parse_words(["--remotes", "--tags", "log", "main"])?
+    match r2.command {
+        .Browse { view } => match view {
+            .Log { range } => {
+                assert range.scope.remotes && range.scope.tags && !range.scope.all
+                assert range.rev is .Some("main")
+            },
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+    let r3 = parse_words(["log", "--branches", "--", "dir"])?
+    match r3.command {
+        .Browse { view } => match view {
+            .Log { range } => assert range.scope.branches && range.rev is .None && range.paths.len() == 1,
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+}
+
+test "ref scope flags are refused by commands that do not walk history" {
+    let e = usage_error(["--all", "status"])
+    assert e.code == 2
+    assert e.text.contains("`--all` is not supported by `status`")
+    assert e.text.contains("`phig log --all`")
+    let e2 = usage_error(["show", "HEAD", "--tags"])
+    assert e2.text.contains("`--tags` is not supported by `show`")
+    let e3 = usage_error(["snapshot", "refs", "--remotes"])
+    assert e3.text.contains("`--remotes` is not supported by `snapshot refs`")
+    let e4 = usage_error(["config", "path", "--branches"])
+    assert e4.text.contains("`--branches` is not supported by `config path`")
+    let ok = parse_words(["snapshot", "log", "--all"])?
+    match ok.command {
+        .Snapshot { target, .. } => match target {
+            .Log { range } => assert range.scope.all && range.rev is .None,
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+}
+
+test "show, compare and diff default and bind their revision arguments" {
+    let show = parse_words(["show"])?
+    match show.command {
+        .Browse { view } => match view {
+            .Show { rev, paths } => assert rev == "HEAD" && paths.len() == 0,
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+    let show2 = parse_words(["show", "HEAD~2", "--", "src/lib.rs"])?
+    match show2.command {
+        .Browse { view } => match view {
+            .Show { rev, paths } => assert rev == "HEAD~2" && paths.len() == 1 && paths[0].display == "src/lib.rs",
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+    let cmp = parse_words(["compare", "main"])?
+    match cmp.command {
+        .Browse { view } => match view {
+            .Compare { base, head, .. } => assert base is .Some("main") && head == "HEAD",
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+    let cmp2 = parse_words(["compare", "main", "feature", "--", "a"])?
+    match cmp2.command {
+        .Browse { view } => match view {
+            .Compare { base, head, paths } => assert base is .Some("main") && head == "feature" && paths.len() == 1,
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+    let diff = parse_words(["diff", "v1", "v2", "--", "b"])?
+    match diff.command {
+        .Browse { view } => match view {
+            .Diff { left, right, paths } => assert left == "v1" && right == "v2" && paths.len() == 1,
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+    let miss = usage_error(["diff", "onlyone"])
+    assert miss.code == 2 && miss.text.contains("needs LEFT and RIGHT")
+    let extra = usage_error(["compare", "a", "b", "c"])
+    assert extra.text.contains("unexpected argument `c`")
+}
+
+test "refs, status, tree, blame and stash validate their positional shapes" {
+    match parse_words(["refs"])?.command { .Browse { view } => assert view is .Refs, _ => assert false }
+    match parse_words(["status"])?.command { .Browse { view } => assert view is .Status, _ => assert false }
+    match parse_words(["stash"])?.command { .Browse { view } => assert view is .Stash, _ => assert false }
+    let tree = parse_words(["tree"])?
+    match tree.command {
+        .Browse { view } => match view {
+            .Tree { rev, path } => assert rev == "HEAD" && path is .None,
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+    let tree2 = parse_words(["tree", "main", "--", "src"])?
+    match tree2.command {
+        .Browse { view } => match view {
+            .Tree { rev, path } => assert rev == "main" && path is .Some(_),
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+    let tree_err = usage_error(["tree", "--", "a", "b"])
+    assert tree_err.text.contains("at most one path")
+    let blame = parse_words(["blame", "HEAD", "--", "src/lib.rs"])?
+    match blame.command {
+        .Browse { view } => match view {
+            .Blame { rev, path } => assert rev == "HEAD" && path.display == "src/lib.rs",
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+    let blame_default = parse_words(["blame", "--", "x"])?
+    match blame_default.command {
+        .Browse { view } => match view {
+            .Blame { rev, .. } => assert rev == "HEAD",
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+    let no_path = usage_error(["blame", "HEAD"])
+    assert no_path.text.contains("requires exactly one path after `--`; got 0")
+    let two_paths = usage_error(["blame", "HEAD", "--", "a", "b"])
+    assert two_paths.text.contains("requires exactly one path after `--`; got 2")
+    let refs_err = usage_error(["refs", "--", "x"])
+    assert refs_err.text.contains("unexpected argument after `--`")
+}
+
+test "aliases branches, changes, stashes and files map to their canonical views" {
+    match parse_words(["branches"])?.command { .Browse { view } => assert view is .Refs, _ => assert false }
+    match parse_words(["changes"])?.command { .Browse { view } => assert view is .Status, _ => assert false }
+    match parse_words(["stashes"])?.command { .Browse { view } => assert view is .Stash, _ => assert false }
+    let files = parse_words(["files", "main", "--", "src"])?
+    match files.command {
+        .Browse { view } => match view {
+            .Tree { rev, path } => assert rev == "main" && path is .Some(_),
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+    let snap_files = parse_words(["snapshot", "files"])?
+    match snap_files.command {
+        .Snapshot { target, .. } => assert target is .Tree { .. },
+        _ => assert false,
+    }
+}
+
+test "a single unknown word is a guess unless it is a near-miss for a command" {
+    let r = parse_words(["main"])?
+    match r.command {
+        .Browse { view } => match view {
+            .Guess { word } => assert word == "main",
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+    let range = parse_words(["v1..v2"])?
+    match range.command {
+        .Browse { view } => match view {
+            .Guess { word } => assert word == "v1..v2",
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+    let path = parse_words(["src/lib.rs"])?
+    match path.command {
+        .Browse { view } => match view {
+            .Guess { word } => assert word == "src/lib.rs",
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+    let typo = usage_error(["stauts"])
+    assert typo.code == 2
+    assert typo.text.contains("did you mean \"status\"")
+    let typo2 = usage_error(["config", "pth"])
+    assert typo2.code == 2
+    assert typo2.text.contains("did you mean \"path\"")
+}
+
+test "several path-like words browse history filtered by those paths" {
+    let r = parse_words(["src/a.rs", "src/b.rs"])?
+    match r.command {
+        .Browse { view } => match view {
+            .Log { range } => {
+                assert range.rev is .Some("HEAD")
+                assert range.paths.len() == 2
+                assert range.paths[0].display == "src/a.rs"
+                assert range.paths[1].display == "src/b.rs"
+            },
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+    let scoped = parse_words(["--all", "src/a", "src/b"])?
+    match scoped.command {
+        .Browse { view } => match view {
+            .Log { range } => {
+                assert range.scope.all && range.rev is .None && range.paths.len() == 2
+            },
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+    let rev_scope = parse_words(["--all", "main"])?
+    match rev_scope.command {
+        .Browse { view } => match view {
+            .Log { range } => assert range.rev is .Some("main") && range.scope.all,
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+    let bad = usage_error(["stauts", "main"])
+    assert bad.code == 2
+    assert bad.text.contains("unknown command `stauts`")
+    assert bad.text.contains("did you mean \"status\"")
+    let bad2 = usage_error(["foo", "bar"])
+    assert bad2.code == 2 && bad2.text.contains("did you mean")
+}
+
+test "snapshot accepts options anywhere and mirrors every target shape" {
+    let r = parse_words(["snapshot", "--format", "json", "--offset", "12", "log", "HEAD", "--", "a"])?
+    match r.command {
+        .Snapshot { target, offset } => {
+            assert offset == 12u64
+            match target {
+                .Log { range } => assert range.rev is .Some("HEAD") && range.paths.len() == 1,
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
+    let r2 = parse_words(["snapshot", "refs", "--offset=5", "--format=json"])?
+    match r2.command {
+        .Snapshot { target, offset } => assert target is .Refs && offset == 5u64,
+        _ => assert false,
+    }
+    let r3 = parse_words(["snapshot", "show", "main", "--", "x"])?
+    match r3.command {
+        .Snapshot { target, .. } => match target {
+            .Show { rev, paths } => assert rev == "main" && paths.len() == 1,
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+    let r4 = parse_words(["snapshot", "compare", "main", "feat"])?
+    match r4.command {
+        .Snapshot { target, .. } => match target {
+            .Compare { base, head, .. } => assert base is .Some("main") && head == "feat",
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+    let r5 = parse_words(["snapshot", "diff", "a", "b"])?
+    match r5.command {
+        .Snapshot { target, .. } => assert target is .Diff { .. },
+        _ => assert false,
+    }
+    let r6 = parse_words(["snapshot", "tree", "HEAD", "--", "src"])?
+    match r6.command {
+        .Snapshot { target, .. } => match target { .Tree { path, .. } => assert path is .Some(_), _ => assert false },
+        _ => assert false,
+    }
+    let r7 = parse_words(["snapshot", "blame", "HEAD", "--", "f"])?
+    match r7.command {
+        .Snapshot { target, .. } => assert target is .Blame { .. },
+        _ => assert false,
+    }
+    match parse_words(["snapshot", "status"])?.command {
+        .Snapshot { target, offset } => assert target is .Status && offset == 0u64,
+        _ => assert false,
+    }
+    match parse_words(["snapshot", "stash"])?.command {
+        .Snapshot { target, offset } => assert target is .Stash && offset == 0u64,
+        _ => assert false,
+    }
+}
+
+test "snapshot errors name the shape, format, offset and target" {
+    let miss = usage_error(["snapshot"])
+    assert miss.code == 2 && miss.text.contains("needs a target")
+    let target = usage_error(["snapshot", "shwo"])
+    assert target.code == 2 && target.text.contains("did you mean \"show\"")
+    let fmt = usage_error(["snapshot", "refs", "--format", "yaml"])
+    assert fmt.code == 2 && fmt.text.contains("expected json")
+    let neg = usage_error(["snapshot", "refs", "--offset", "-1"])
+    assert neg.code == 2 && neg.text.contains("non-negative whole number")
+    let big = usage_error(["snapshot", "refs", "--offset", "18446744073709551616"])
+    assert big.code == 2 && big.text.contains("too large")
+    let wrong = usage_error(["show", "HEAD", "--format", "json"])
+    assert wrong.code == 2 && wrong.text.contains("not supported by `phig show`")
+    let blame = usage_error(["snapshot", "blame", "HEAD"])
+    assert blame.code == 2 && blame.text.contains("requires exactly one path")
+    let diff = usage_error(["snapshot", "diff", "only"])
+    assert diff.code == 2 && diff.text.contains("needs LEFT and RIGHT")
+    let refs_paths = usage_error(["snapshot", "refs", "--", "x"])
+    assert refs_paths.code == 2 && refs_paths.text.contains("unexpected argument after `--`")
+}
+
+test "select binds kind, format, base, revision and line path count" {
+    let c = parse_words(["select", "--kind", "commit"])?
+    match c.command {
+        .Select { kind, json, rev, base, paths } => {
+            assert kind is .Commit
+            assert json
+            assert rev == "HEAD"
+            assert base is .None
+            assert paths.len() == 0
+        },
+        _ => assert false,
+    }
+    let r = parse_words(["select", "--kind=ref", "--format", "oid"])?
+    match r.command {
+        .Select { kind, json, .. } => assert kind is .Ref && !json,
+        _ => assert false,
+    }
+    let cmp = parse_words(["select", "--kind", "compare", "--base", "main", "HEAD", "--", "a"])?
+    match cmp.command {
+        .Select { kind, base, rev, paths, .. } => {
+            assert kind is .Compare
+            assert base is .Some("main")
+            assert rev == "HEAD"
+            assert paths.len() == 1
+        },
+        _ => assert false,
+    }
+    for word in ["file", "hunk"] {
+        let x = parse_words(["select", "--kind", word.clone(), "HEAD", "--", "src/a"])?
+        match x.command {
+            .Select { paths, .. } => assert paths.len() == 1,
+            _ => assert false,
+        }
+    }
+    let line = parse_words(["select", "--kind", "line", "HEAD", "--", "src/a"])?
+    match line.command {
+        .Select { kind, .. } => assert kind is .Line,
+        _ => assert false,
+    }
+    let zero = usage_error(["select", "--kind", "line", "HEAD"])
+    assert zero.code == 2 && zero.text.contains("requires exactly one path after `--`; got 0")
+    let two = usage_error(["select", "--kind", "line", "HEAD", "--", "a", "b"])
+    assert two.code == 2 && two.text.contains("requires exactly one path after `--`; got 2")
+    let missing = usage_error(["select", "--format", "json"])
+    assert missing.code == 2 && missing.text.contains("needs --kind")
+    let bad_kind = usage_error(["select", "--kind", "tree"])
+    assert bad_kind.code == 2 && bad_kind.text.contains("commit, ref, file, hunk, line or compare")
+    let bad_fmt = usage_error(["select", "--kind", "commit", "--format", "yaml"])
+    assert bad_fmt.code == 2 && bad_fmt.text.contains("expected json or oid")
+    let extra = usage_error(["select", "--kind", "commit", "HEAD", "extra"])
+    assert extra.code == 2 && extra.text.contains("unexpected argument `extra`")
+}
+
+test "config subcommands, force flag and errors are precise" {
+    assert parse_words(["config", "path"])?.command is .ConfigPath
+    let init = parse_words(["config", "init"])?
+    match init.command { .ConfigInit { force } => assert !force, _ => assert false }
+    let init2 = parse_words(["config", "init", "--force"])?
+    match init2.command { .ConfigInit { force } => assert force, _ => assert false }
+    assert parse_words(["config", "check"])?.command is .ConfigCheck
+    let miss = usage_error(["config"])
+    assert miss.code == 2 && miss.text.contains("needs a subcommand")
+    let wrong = usage_error(["config", "--force", "init"])
+    assert wrong.code == 2 && wrong.text.contains("not supported by `phig config`")
+    let wrong2 = usage_error(["config", "check", "--force"])
+    assert wrong2.code == 2 && wrong2.text.contains("not supported by `phig config check`")
+    let extra = usage_error(["config", "path", "x"])
+    assert extra.code == 2 && extra.text.contains("unexpected argument `x`")
+}
+
+test "completions, manpage, update and version parse into their requests" {
+    for shell in ["bash", "zsh", "fish", "elvish", "powershell"] {
+        let r = parse_words(["completions", shell.clone()])?
+        let want = shell.clone()
+        match r.command { .Completions { shell: s } => assert s == want, _ => assert false }
+    }
+    assert usage_error(["completions"]).text.contains("needs a shell")
+    assert usage_error(["completions", "tcsh"]).text.contains("unknown shell `tcsh`")
+    assert usage_error(["completions", "bash", "extra"]).text.contains("unexpected argument `extra`")
+    let man = parse_words(["manpage"])?
+    match man.command { .Manpage { dir } => assert dir is .None, _ => assert false }
+    let man2 = parse_words(["manpage", "--output-dir=./m"])?
+    match man2.command { .Manpage { dir } => assert dir is .Some("./m"), _ => assert false }
+    assert usage_error(["manpage", "--output-dir"]).text.contains("needs DIR")
+    let up = parse_words(["update"])?
+    match up.command { .Update { check } => assert !check, _ => assert false }
+    let up2 = parse_words(["update", "--check"])?
+    match up2.command { .Update { check } => assert check, _ => assert false }
+    let v = parse_words(["version"])?
+    match v.command { .Version { json } => assert !json, _ => assert false }
+    let v2 = parse_words(["version", "--json"])?
+    match v2.command { .Version { json } => assert json, _ => assert false }
+    assert usage_error(["version", "--check"]).text.contains("not supported by `phig version`")
+    assert usage_error(["update", "--json"]).text.contains("not supported by `phig update`")
+}
+
+test "help and version flags return clean code-zero output" {
+    let h = usage_error(["--help"])
+    assert h.code == 0 && h.text.contains("terminal Git history and diff browser")
+    assert h.text.contains("phig help COMMAND")
+    assert h.text.contains("log") && h.text.contains("show") && h.text.contains("compare")
+    assert h.text.contains("refs") && h.text.contains("status") && h.text.contains("blame") && h.text.contains("stash")
+    assert h.text.contains("phig diff v1 HEAD") && h.text.contains("phig blame -- src/main.rs")
+    let h2 = usage_error(["-h"])
+    assert h2.code == 0 && h2.text == phig.cli.help()
+    let v = usage_error(["--version"])
+    assert v.code == 0 && v.text == "phig 2.0.0\n"
+    let v2 = usage_error(["refs", "-V"])
+    assert v2.code == 0 && v2.text == "phig 2.0.0\n"
+}
+
+test "help command and per-command help render the matching command doc" {
+    let root = phig.cli.help()
+    assert root.contains("phig 2.0.0 - a fast, read-only terminal Git history and diff browser.")
+    assert phig.cli.command_help("log") is .Some(_)
+    assert phig.cli.command_help("nope") is .None
+    let h = usage_error(["help"])
+    assert h.code == 0 && h.text == root
+    let show = usage_error(["help", "show"])
+    assert show.code == 0 && show.text.contains("phig show [REV] [-- PATH...]")
+    assert show.text.contains("Global options") && show.text.contains("--no-alt-screen")
+    let nested = usage_error(["help", "snapshot", "log"])
+    assert nested.code == 0 && nested.text.contains("phig snapshot log")
+    let cfg = usage_error(["help", "config", "init"])
+    assert cfg.code == 0 && cfg.text.contains("--force")
+    let alias = usage_error(["help", "branches"])
+    assert alias.code == 0 && alias.text.contains("phig refs")
+    let alias2 = usage_error(["help", "snapshot", "files"])
+    assert alias2.code == 0 && alias2.text.contains("phig snapshot tree")
+    let direct = usage_error(["snapshot", "blame", "--help"])
+    assert direct.code == 0 && direct.text.contains("phig snapshot blame")
+    let direct2 = usage_error(["config", "init", "-h"])
+    assert direct2.code == 0 && direct2.text.contains("phig config init [--force]")
+    let scoped = usage_error(["log", "--all", "--help"])
+    assert scoped.code == 0 && scoped.text.contains("--all")
+    let unknown = usage_error(["help", "stauts"])
+    assert unknown.code == 2 && unknown.text.contains("did you mean \"status\"")
+}
+
+test "error messages are one or two lines and end in a newline" {
+    let cases: Vec<Vec<str>> = [
+        ["--unknown"],
+        ["show", "HEAD", "src/a.rs"],
+        ["blame", "HEAD"],
+        ["completions", "tcsh"],
+    ]
+    for words in cases {
+        let e = usage_error(words)
+        assert e.code == 2 && e.text.ends_with("\n")
+        assert e.text.lines().len() <= 2
+    }
+    let missing = usage_error(["--repo"])
+    assert missing.code == 2 && missing.text.contains("needs PATH")
+    let missing_flag = usage_error(["--repo", "--all", "log"])
+    assert missing_flag.code == 2 && missing_flag.text.contains("needs PATH")
+    let missing2 = usage_error(["snapshot", "log", "--offset"])
+    assert missing2.code == 2 && missing2.text.contains("needs N")
+}
+
+test "raw non-UTF-8 bytes survive only after -- as path identities" {
+    let raw_path: [u8] = b"src/\xff\xfe.txt"
+    let raw = std.bytes.Bytes.with_capacity(16u64)
+    raw.push_bytes(raw_path)
+    let args: Vec<std.bytes.Bytes> = [bytes_of("show"), bytes_of("HEAD"), bytes_of("--"), raw]
+    let r = phig.cli.parse(args.view_of())?
+    match r.command {
+        .Browse { view } => match view {
+            .Show { paths, .. } => {
+                assert paths.len() == 1
+                assert std.bytes.eq(paths[0].bytes.view_of(), raw_path)
+                assert paths[0].display.contains("\\xFF\\xFE")
+            },
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+    let bad = std.bytes.Bytes.with_capacity(8u64)
+    bad.push_bytes(b"src/\xff")
+    let bad_args: Vec<std.bytes.Bytes> = [bytes_of("show"), bad, bytes_of("--")]
+    let e = try { let _ = phig.cli.parse(bad_args.view_of())?; assert false; 0u8 } catch {
+        phig.cli.Usage { text, code } => {
+            assert code == 2
+            assert text.contains("not valid UTF-8")
+            code
+        },
+    }
+    assert e == 2u8
+    let repo_bad = std.bytes.Bytes.with_capacity(8u64)
+    repo_bad.push_bytes(b"/tmp/\xff")
+    let rb_args: Vec<std.bytes.Bytes> = [bytes_of("--repo"), repo_bad, bytes_of("refs")]
+    let e2 = try { let _ = phig.cli.parse(rb_args.view_of())?; assert false; 0u8 } catch {
+        phig.cli.Usage { text, code } => {
+            assert code == 2
+            assert text.contains("not valid UTF-8")
+            code
+        },
+    }
+    assert e2 == 2u8
+}
+
+test "log and tree keep raw path bytes too" {
+    let raw = std.bytes.Bytes.with_capacity(8u64)
+    raw.push_bytes(b"a\xffb")
+    let args: Vec<std.bytes.Bytes> = [bytes_of("log"), bytes_of("--"), raw]
+    let r = phig.cli.parse(args.view_of())?
+    match r.command {
+        .Browse { view } => match view {
+            .Log { range } => assert std.bytes.eq(range.paths[0].bytes.view_of(), b"a\xffb"),
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+}
+
+test "generated completion scripts are non-empty and shell-specific" {
+    let bash = phig.cli.completions("bash")?
+    assert bash.len() > 100
+    assert bash.contains("_phig_complete")
+    assert bash.contains("--no-alt-screen")
+    assert bash.contains("'snapshot'") && bash.contains("'branches'")
+    assert bash.contains("'--kind'") && bash.contains("'--offset'")
+    let zsh = phig.cli.completions("zsh")?
+    assert zsh.starts_with("#compdef phig\n")
+    assert zsh.contains("--repo")
+    assert zsh.contains("snapshot")
+    assert zsh.contains("branches") && zsh.contains("--output-dir")
+    let fish = phig.cli.completions("fish")?
+    assert fish.contains("complete -c 'phig'")
+    assert fish.contains("-l 'format'")
+    assert fish.contains("-l 'offset'")
+    assert fish.contains("-l 'kind'") && fish.contains("-l 'force'")
+    assert fish.contains("snapshot") && fish.contains("branches")
+    let elvish = phig.cli.completions("elvish")?
+    assert elvish.contains("edit:completion:arg-completer[phig]")
+    let ps = phig.cli.completions("powershell")?
+    assert ps.contains("Register-ArgumentCompleter -Native -CommandName phig")
+    assert ps.contains("CompletionResult")
+    let bad = try { let _ = phig.cli.completions("tcsh")?; "" } catch { phig.cli.Usage { text, .. } => text }
+    assert bad.contains("expected bash, zsh, fish, elvish or powershell")
+}
+
+test "scope flags and global options are accepted after positionals before --" {
+    let r = parse_words(["log", "main", "--all", "--no-config"])?
+    assert r.no_config && r.alt_screen
+    match r.command {
+        .Browse { view } => match view {
+            .Log { range } => assert range.rev is .Some("main") && range.scope.all,
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+    let r2 = parse_words(["snapshot", "log", "HEAD", "--all", "--offset", "2", "--format=json"])?
+    match r2.command {
+        .Snapshot { target, offset } => {
+            assert offset == 2u64
+            match target {
+                .Log { range } => assert range.scope.all && range.rev is .Some("HEAD"),
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
+}

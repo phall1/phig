@@ -1,0 +1,174 @@
+/// Exact behaviour of the generated man(7) pages: page lookup, sections, keys, exit codes and
+/// roff escaping.
+namespace phig.manpage_tests
+
+priv fn page_or_empty(name: str) -> str {
+    match phig.manpage.page(name) {
+        .Some(text) => text,
+        .None => "",
+    }
+}
+
+priv fn has_section(text: str, name: str) -> bool {
+    text.contains("\n.SH ${name}\n")
+}
+
+priv fn escaped(s: str) -> str {
+    let out = std.text.replace(s, "-", "\\-")
+    std.text.replace(out, "…", "\\[u2026]")
+}
+
+test "all returns unique complete page names with the root first" {
+    let pages = phig.manpage.all()
+    assert pages.len() == 30
+    assert pages[0].0 == "phig.1"
+    let seen: Vec<str> = []
+    for p in pages {
+        assert p.0.ends_with(".1")
+        assert !seen.contains(p.0)
+        seen.push(p.0.clone())
+        assert p.1.starts_with(".TH ")
+        assert p.1.ends_with("\n")
+        assert p.1.contains(".SH NAME\n")
+        assert p.1.contains(".SH SYNOPSIS\n")
+        assert p.1.contains(".SH DESCRIPTION\n")
+    }
+    for wanted in [
+        "phig.1", "phig-log.1", "phig-show.1", "phig-compare.1", "phig-diff.1",
+        "phig-refs.1", "phig-status.1", "phig-tree.1", "phig-blame.1", "phig-stash.1",
+        "phig-config.1", "phig-config-path.1", "phig-config-init.1", "phig-config-check.1",
+        "phig-snapshot.1", "phig-snapshot-log.1", "phig-snapshot-show.1",
+        "phig-snapshot-compare.1", "phig-snapshot-diff.1", "phig-snapshot-refs.1",
+        "phig-snapshot-status.1", "phig-snapshot-tree.1", "phig-snapshot-blame.1",
+        "phig-snapshot-stash.1", "phig-select.1", "phig-completions.1", "phig-manpage.1",
+        "phig-update.1", "phig-version.1", "phig-help.1",
+    ] {
+        assert seen.contains(wanted)
+    }
+}
+
+test "page accepts names with or without .1 and refuses unknown pages" {
+    let root = page_or_empty("phig.1")
+    assert root.len() > 0
+    assert page_or_empty("phig") == root
+    let log = page_or_empty("phig-log.1")
+    assert log.len() > 0
+    assert page_or_empty("phig-log") == log
+    assert phig.manpage.page("phig-nope") is .None
+    assert phig.manpage.page("phig-nope.1") is .None
+    assert phig.manpage.page("") is .None
+}
+
+test "the root page has the manual header, commands, options and shared sections" {
+    let root = page_or_empty("phig.1")
+    assert root.contains(".TH PHIG 1 \"2026-08-19\" \"phig 2.0.0\" \"phig Manual\"\n")
+    assert root.contains("phig \\- a fast, read\\-only terminal Git history and diff browser.")
+    assert has_section(root, "NAME")
+    assert has_section(root, "SYNOPSIS")
+    assert has_section(root, "DESCRIPTION")
+    assert has_section(root, "COMMANDS")
+    assert has_section(root, "OPTIONS")
+    assert has_section(root, "KEYS")
+    assert has_section(root, "FILES")
+    assert has_section(root, "ENVIRONMENT")
+    assert has_section(root, "EXIT STATUS")
+    assert root.contains(".B phig [OPTIONS] [COMMAND] [ARGS...]\n")
+    assert root.contains("\\-\\-repo PATH") && root.contains("\\-\\-no\\-alt\\-screen")
+    assert root.contains("Alias: branches.") && root.contains("Alias: changes.")
+    assert root.contains("Alias: files.") && root.contains("Alias: stashes.")
+    assert root.contains("snapshot") && root.contains("select") && root.contains("manpage")
+    assert root.contains("update") && root.contains("version") && root.contains("help")
+}
+
+test "subcommand pages carry their own synopsis, arguments and options" {
+    let show = page_or_empty("phig-show.1")
+    assert show.starts_with(".TH PHIG-SHOW 1 ") && show.ends_with("\n")
+    assert show.contains(".B phig show [REV] [\\-\\- PATH...]\n")
+    assert show.contains(".SH ARGUMENTS\n") && show.contains("REV") && show.contains("\\-\\- PATH...")
+    assert show.contains(".SH OPTIONS\n") && show.contains("\\-\\-no\\-alt\\-screen")
+    assert !show.contains(".SH KEYS\n") && !show.contains(".SH EXIT STATUS\n")
+    let snap = page_or_empty("phig-snapshot.1")
+    assert has_section(snap, "COMMANDS")
+    assert snap.contains("\\-\\-format json") && snap.contains("\\-\\-offset N")
+    assert snap.contains("log [REV]") && snap.contains("blame [REV]")
+    let snap_log = page_or_empty("phig-snapshot-log.1")
+    assert snap_log.contains("\\-\\-offset N") && snap_log.contains("\\-\\-all")
+    assert snap_log.contains("\\-\\-branches") && snap_log.contains("\\-\\-remotes")
+    let cfg = page_or_empty("phig-config.1")
+    assert has_section(cfg, "COMMANDS")
+    assert cfg.contains("path") && cfg.contains("init") && cfg.contains("check")
+    let cfg_init = page_or_empty("phig-config-init.1")
+    assert cfg_init.contains("\\-\\-force") && cfg_init.contains("overwrite an existing configuration file")
+    let blame = page_or_empty("phig-blame.1")
+    assert blame.contains("required exactly one path") && blame.contains("\\-\\- PATH")
+    let select = page_or_empty("phig-select.1")
+    assert select.contains("\\-\\-kind KIND") && select.contains("requires exactly one path")
+    let comp = page_or_empty("phig-completions.1")
+    assert comp.contains("bash, zsh, fish, elvish or powershell")
+}
+
+test "the root KEYS section lists every semantic action from phig.actions.commands" {
+    let root = page_or_empty("phig.1")
+    let commands = phig.actions.commands()
+    assert commands.len() > 40
+    for c in commands {
+        assert root.contains(escaped(c.label))
+        assert root.contains(escaped(c.name))
+        if c.keys.len() > 0 {
+            assert root.contains(escaped(c.keys[0]))
+        }
+    }
+    assert root.contains(".SS Movement\n")
+    assert root.contains(".SS Open and navigate\n")
+    assert root.contains(".SS Views\n")
+    assert root.contains(".SS Diffs\n")
+    assert root.contains(".SS Find\n")
+    assert root.contains(".SS Compare\n")
+    assert root.contains(".SS Other\n")
+    assert root.contains("Move down") && root.contains("Peek without leaving the list")
+    assert root.contains("Side by side on or off") && root.contains("Quit")
+    assert root.contains("move\\-down") && root.contains("toggle\\-preview")
+    assert root.contains("Compare with\\[u2026] (c).")
+}
+
+test "root FILES, ENVIRONMENT and EXIT STATUS report the documented contract" {
+    let root = page_or_empty("phig.1")
+    assert root.contains("$$XDG_CONFIG_HOME/phig/config.toml")
+    assert root.contains("$$HOME/.config/phig/config.toml")
+    assert root.contains(".B PHIG_CONFIG\n") && root.contains(".B XDG_CONFIG_HOME\n")
+    assert root.contains(".B NO_COLOR\n") && root.contains(".B TERM\n")
+    for code in ["0", "1", "2", "3", "4", "5", "6", "70", "128+N"] {
+        assert root.contains(".TP\n.B ${code}\n")
+    }
+    assert root.contains("Clean cancellation or no selection.")
+    assert root.contains("Invalid command line or configuration.")
+    assert root.contains("Repository unavailable.")
+    assert root.contains("controlling terminal")
+    assert root.contains("Git operation failed.")
+    assert root.contains("Update unavailable or failed.")
+    assert root.contains("Internal or terminal invariant failure.")
+    assert root.contains("Terminated by signal N")
+}
+
+test "roff output escapes hyphens, backslashes and control-leading lines" {
+    let root = page_or_empty("phig.1")
+    assert root.contains("read\\-only")
+    assert !root.contains("read-only")
+    let pages = phig.manpage.all()
+    for p in pages {
+        let text = p.1
+        assert !text.contains(".br\n")
+        for line in text.lines() {
+            if line.starts_with(".") {
+                assert line.starts_with(".TH ")
+                    || line.starts_with(".SH ")
+                    || line.starts_with(".SS ")
+                    || line.starts_with(".TP")
+                    || line.starts_with(".PP")
+                    || line.starts_with(".B ")
+            }
+            assert !line.starts_with("'")
+        }
+    }
+}
+
