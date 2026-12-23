@@ -58,6 +58,7 @@ pub fn App.start(mut a: App, move start: Start) {
         }
         .Stashes => a.show_tab(.Stashes)
     }
+    if a.select is .Some(_) { a.select_base = a.docs.len() }
 }
 
 /// Queues `query` as the newest request in its slot.
@@ -373,7 +374,7 @@ pub fn App.back(mut a: App) -> bool {
         a.full = false
         return true
     }
-    if a.docs.len() > 1 {
+    if a.docs.len() > 1 && (a.select is .None || a.docs.len() > a.select_base) {
         a.docs.truncate(a.docs.len() - 1)
         a.next = .None
         a.forget(.Doc)
@@ -382,11 +383,24 @@ pub fn App.back(mut a: App) -> bool {
         return true
     }
     if !a.docs.is_empty() {
+        if a.select is .Some(_) && a.docs.len() <= a.select_base { return false }
         a.close_docs()
         return true
     }
     if a.tab is .Files && a.ascend() { return true }
+    if a.select is .Some(_) && a.trail.is_empty() { return false }
     a.retrace()
+}
+
+/// Whether Esc in selection mode closes something the user opened rather than cancelling.
+pub fn App.selection_backs(a: App) -> bool {
+    if a.select is .None { return false }
+    if !a.search.query.is_empty() { return true }
+    if a.tree is .Some(_) { return true }
+    if a.full && a.cols >= phig.layout.SIDE_BY_SIDE_COLS { return true }
+    if a.docs.len() > a.select_base { return true }
+    if a.tab is .Files && a.files.dir is .Some(_) { return true }
+    !a.trail.is_empty()
 }
 
 /// A document uncovered before its content arrived asks again.

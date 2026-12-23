@@ -628,3 +628,63 @@ test "viewing files from a working-tree file asks HEAD not an empty revision" {
     assert jobs[at].query is .Tree { rev, .. } && rev == "HEAD"
     assert a.files.rev == "HEAD"
 }
+
+priv fn hint_word(a: App, action: phig.actions.Action) -> str {
+    for pair in a.hints() {
+        if pair.0 == action { return pair.1.clone() }
+    }
+    ""
+}
+
+test "selection escape cancels at the starting view and backs out of opened documents" {
+    let history = test_app(120, 30)
+    history.select = .Some(.Commit)
+    history.start(.History { range: head_range("HEAD"), label: "" })
+    let _ = history.take_jobs()
+    assert hint_word(history, .Back) == "cancel"
+    history.act(.Back)
+    assert history.exit is .Quit && history.tab is .History
+
+    let refs = test_app(120, 30)
+    refs.select = .Some(.Ref)
+    refs.start(.Refs)
+    let _ = refs.take_jobs()
+    assert refs.tab is .Refs && hint_word(refs, .Back) == "cancel"
+    refs.act(.Back)
+    assert refs.exit is .Quit && refs.tab is .Refs
+
+    let started_doc = test_app(120, 30)
+    started_doc.select = .Some(.File)
+    started_doc.start(.Commit { rev: "HEAD" })
+    let _ = started_doc.take_jobs()
+    assert started_doc.docs.len() == 1 && hint_word(started_doc, .Back) == "cancel"
+    started_doc.act(.Back)
+    assert started_doc.exit is .Quit && started_doc.docs.len() == 1
+
+    let opened = test_app(120, 30)
+    opened.select = .Some(.Commit)
+    opened.start(.History { range: head_range("HEAD"), label: "" })
+    let _ = opened.take_jobs()
+    let commits = test_commits(0, 4)
+    answer(mut opened, .History, .History { commits, more: false })
+    opened.act(.Peek)
+    assert opened.docs.len() == 1 && hint_word(opened, .Back) == "back"
+    opened.act(.Back)
+    assert opened.exit is .None && opened.docs.is_empty()
+    assert hint_word(opened, .Back) == "cancel"
+    opened.act(.Back)
+    assert opened.exit is .Quit
+
+    let back_doc = test_app(120, 30)
+    back_doc.select = .Some(.Hunk)
+    back_doc.start(.Commit { rev: "HEAD" })
+    let _ = back_doc.take_jobs()
+    back_doc.push_doc(.File { rev: "HEAD", path: phig.domain.Path.of(std.bytes.of_str("a.txt")) })
+    let _ = back_doc.take_jobs()
+    assert back_doc.docs.len() == 2 && hint_word(back_doc, .Back) == "back"
+    back_doc.act(.Back)
+    assert back_doc.exit is .None && back_doc.docs.len() == 1
+    assert hint_word(back_doc, .Back) == "cancel"
+    back_doc.act(.Back)
+    assert back_doc.exit is .Quit
+}

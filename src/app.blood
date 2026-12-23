@@ -160,6 +160,8 @@ pub struct App {
     pub search: Search = Search {}
     pub marked: Option<Mark> = .None
     pub select: Option<SelectKind> = .None
+    /// Documents already present when selection mode started; Esc cancels at this depth.
+    pub select_base: u64 = 0
     pub jobs: Vec<Job> = []
     pub tickets: [u64; 7] = [0; 7]
     pub notice: str = ""

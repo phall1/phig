@@ -3,7 +3,10 @@ namespace phig.app
 
 /// The few actions worth advertising right now, most useful first, with short footer words.
 pub fn App.hints(a: App) -> Vec<(phig.actions.Action, str)> {
-    if a.select is .Some(_) { return [(.Open, "choose"), (.Back, "cancel"), (.Search, "search")] }
+    if a.select is .Some(_) {
+        let back = if a.selection_backs() { "back" } else { "cancel" }
+        return [(.Open, "choose"), (.Back, back), (.Search, "search")]
+    }
     if a.tree is .Some(_) && a.focus is .List { return [(.Open, "open"), (.FoldAll, "fold all"), (.FileTree, "close tree"), (.Back, "back")] }
     if a.focus is .Doc && a.doc() is .Some(d) { return doc_hints(a, d) }
     match a.tab {
