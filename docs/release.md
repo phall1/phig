@@ -36,7 +36,9 @@ fifteen-minute poll is the backup if the dispatch is skipped.
 
 1. Change `version:` in `package.blood` and `VERSION` in `src/cli.blood`, update
    `CHANGELOG.md`, and merge to `main`.
-2. Run `release-tag`, then wait for the Release workflow:
+2. Rehearse: `gh workflow run release.yml --ref main` builds every archive and
+   publishes nothing.
+3. Run `release-tag`, then wait for the Release workflow:
 
    ```sh
    gh workflow run release-tag.yml --repo phall1/phig --ref main
@@ -46,7 +48,7 @@ fifteen-minute poll is the backup if the dispatch is skipped.
    gh attestation verify /tmp/phig-release/phig-cli-aarch64-apple-darwin.tar.xz --repo phall1/phig
    ```
 
-3. Verify the tap picked up the release, then check the public install paths:
+4. Verify the tap picked up the release, then check the public install paths:
 
    ```sh
    brew update && brew install phall1/tap/phig && phig update --check

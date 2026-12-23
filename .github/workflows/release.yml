@@ -1,10 +1,12 @@
-# Builds, checks, attests and publishes the phig release for a vX.Y.Z tag.
+# Builds, checks, attests and publishes the phig release for a vX.Y.Z tag. Run by hand on a branch it
+# builds everything and publishes nothing.
 name: Release
 
 on:
   push:
     tags:
       - 'v*'
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -31,7 +33,7 @@ jobs:
             exit 1
           fi
           tag="${GITHUB_REF_NAME}"
-          if [ "$tag" != "v$version" ]; then
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$tag" != "v$version" ]; then
             echo "::error::Tag $tag does not match package.blood version $version"
             exit 1
           fi
@@ -97,6 +99,7 @@ jobs:
           (cd dist && sha256sum phig-cli-manpages.tar.xz > phig-cli-manpages.tar.xz.sha256)
           ls -l dist
       - name: Attest release archives
+        if: github.ref_type == 'tag'
         uses: actions/attest@v4
         with:
           subject-path: dist/*
@@ -151,6 +154,7 @@ jobs:
           (cd dist && sha256sum "$name.tar.xz" > "$name.tar.xz.sha256")
           ls -l dist
       - name: Attest release archive
+        if: github.ref_type == 'tag'
         uses: actions/attest@v4
         with:
           subject-path: dist/*
@@ -198,6 +202,7 @@ jobs:
           done
           ls -l dist
       - name: Attest release archives
+        if: github.ref_type == 'tag'
         uses: actions/attest@v4
         with:
           subject-path: dist/*
@@ -209,6 +214,7 @@ jobs:
 
   release:
     name: Publish release
+    if: github.ref_type == 'tag'
     needs: [verify, linux-x64, linux-arm64, macos]
     runs-on: ubuntu-24.04
     permissions:
