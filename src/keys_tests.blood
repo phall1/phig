@@ -203,6 +203,10 @@ test "an override takes its key from the default action and leaves it unadvertis
     assert open_esc.action(key_of("left")) == .Some(phig.actions.Action.Back)
     assert open_esc.label(phig.actions.Action.Back) == ""
     assert open_esc.label(phig.actions.Action.Open) == "Esc"
+    let quit_enter = build_with([("quit", "enter")])
+    assert quit_enter.action(key_of("enter")) == .Some(phig.actions.Action.Quit)
+    assert quit_enter.label(phig.actions.Action.Quit) == "Enter"
+    assert quit_enter.label(phig.actions.Action.Open) == ""
 }
 
 test "bad overrides name the text and both actions" {
