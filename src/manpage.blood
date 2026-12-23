@@ -1,7 +1,7 @@
 /// Man(7) roff pages generated from the same command descriptions the command line prints.
 namespace phig.manpage
 
-priv const DATE: str = "2026-08-19"
+priv const DATE: str = "2026-12-23"
 
 /// The roff page for `name` (`phig.1`, or `phig` without the section), or `.None` when unknown.
 pub fn page(name: str) -> Option<str> {

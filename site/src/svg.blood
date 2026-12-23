@@ -1,0 +1,61 @@
+/// Terminal cells as a standalone SVG, for the README.
+namespace phig_site.svg
+
+priv const CELL: u64 = 8
+priv const LINE: u64 = 19
+priv const PAD: u64 = 14
+priv const TEXT: str = "#d5d9e0"
+priv const GROUND: str = "#101317"
+
+pub fn grid(g: terminal.Grid, title: str) -> str {
+    let w = g.cols * CELL + PAD * 2
+    let h = g.rows * LINE + PAD * 2
+    let out = std.bytes.Bytes.with_capacity(g.cols * g.rows * 8)
+    out.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 $w $h\" width=\"$w\" height=\"$h\" role=\"img\" font-family=\"JetBrains Mono,ui-monospace,SFMono-Regular,Menlo,Consolas,monospace\" font-size=\"13.3\">")
+    out.push_str("<title>")
+    phig_site.html.escape(mut out, title)
+    out.push_str("</title><rect width=\"$w\" height=\"$h\" rx=\"10\" fill=\"$GROUND\"/>\n")
+    for y in 0..g.rows { row(mut out, g, y) }
+    out.push_str("</svg>\n")
+    out.to_str() ?? ""
+}
+
+/// Each run of one style becomes a background and a text stretched to exactly its cells.
+priv fn row(mut out: std.bytes.Bytes, g: terminal.Grid, y: u64) {
+    let x: u64 = 0
+    while x < g.cols {
+        let style = terminal.cell_style(g, x, y)
+        let end = x + 1
+        while end < g.cols && terminal.cell_style(g, end, y) == style { end += 1 }
+        let back = phig_site.html.color(style.bg)
+        if !back.is_empty() { out.push_str("<rect x=\"${PAD + x * CELL}\" y=\"${PAD + y * LINE}\" width=\"${(end - x) * CELL}\" height=\"$LINE\" fill=\"$back\"/>") }
+        words(mut out, g, x, end, y, style)
+        x = end
+    }
+    out.push_byte('\n')
+}
+
+priv fn words(mut out: std.bytes.Bytes, g: terminal.Grid, from: u64, to: u64, y: u64, style: terminal.Style) {
+    let first = from
+    let last = to
+    while first < last && blank(g, first, y) { first += 1 }
+    while last > first && blank(g, last - 1, y) { last -= 1 }
+    if first == last { return }
+    let ink = phig_site.html.color(style.fg)
+    out.push_str("<text xml:space=\"preserve\" x=\"${PAD + first * CELL}\" y=\"${PAD + y * LINE + 14}\" textLength=\"${(last - first) * CELL}\" fill=\"${if ink.is_empty() { TEXT.clone() } else { ink }}\"")
+    if terminal.attr_has(style.attr, terminal.ATTR_BOLD) { out.push_str(" font-weight=\"700\"") }
+    if terminal.attr_has(style.attr, terminal.ATTR_ITALIC) { out.push_str(" font-style=\"italic\"") }
+    if terminal.attr_has(style.attr, terminal.ATTR_UNDERLINE) { out.push_str(" text-decoration=\"underline\"") }
+    out.push_byte('>')
+    for x in first..last {
+        if terminal.cell_width(g, x, y) == 0 { continue }
+        let text = terminal.cell_text(g, x, y)
+        phig_site.html.escape(mut out, if text.is_empty() { " " } else { text })
+    }
+    out.push_str("</text>")
+}
+
+priv fn blank(g: terminal.Grid, x: u64, y: u64) -> bool {
+    let text = terminal.cell_text(g, x, y)
+    text.is_empty() || text == " "
+}

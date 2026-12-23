@@ -61,7 +61,7 @@ test "page accepts names with or without .1 and refuses unknown pages" {
 
 test "the root page has the manual header, commands, options and shared sections" {
     let root = page_or_empty("phig.1")
-    assert root.contains(".TH PHIG 1 \"2026-08-19\" \"phig 2.0.0\" \"phig Manual\"\n")
+    assert root.contains(".TH PHIG 1 \"2026-12-23\" \"phig 2.0.0\" \"phig Manual\"\n")
     assert root.contains("phig \\- a fast, read\\-only terminal Git history and diff browser.")
     assert has_section(root, "NAME")
     assert has_section(root, "SYNOPSIS")

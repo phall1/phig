@@ -62,7 +62,7 @@ priv fn css_of(style: terminal.Style) -> str {
 }
 
 /// The demo always runs in truecolor, where the theme uses no palette colours.
-priv fn color(c: terminal.Color) -> str {
+pub fn color(c: terminal.Color) -> str {
     match c {
         .Rgb { r, g, b } => "#${phig_site.record.hex([r, g, b])}"
         _ => ""

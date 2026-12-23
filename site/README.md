@@ -18,6 +18,9 @@ site/build.sh              # record a fresh clone of this repository
 site/build.sh ~/some/repo  # record another one
 ```
 
+`dist/demo.svg` is the picture in the main README; copy it to
+`assets/phig-demo.svg` when the screens change.
+
 Serve `site/dist` with any static file server to look at it. `npx wrangler
 deploy` in this directory publishes it to Cloudflare.
 

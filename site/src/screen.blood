@@ -66,9 +66,11 @@ pub fn Screen.stay(mut s: Screen) {
     s.app.notice = "In a terminal, that quits phig"
 }
 
-/// The screen as HTML, one line per row.
-pub fn Screen.html(s: Screen) -> str {
+pub fn Screen.draw(s: Screen) -> terminal.Grid {
     let g = terminal.new_grid(s.app.cols, s.app.rows)
     phig.view.frame(mut g, s.app, s.scene)
-    phig_site.html.grid(g)
+    g
 }
+
+/// The screen as HTML, one line per row.
+pub fn Screen.html(s: Screen) -> str { phig_site.html.grid(s.draw()) }
