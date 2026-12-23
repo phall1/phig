@@ -39,7 +39,7 @@ priv fn new_none(f: phig.domain.DiffFile) -> bool { f.new_path is .None }
 test "parses a modified file with spans, line numbers, hunk and counts" {
     let d = parse_text("diff --git a/src/a.txt b/src/a.txt\nindex 111..222 100644\n--- a/src/a.txt\n+++ b/src/a.txt\n@@ -1,2 +1,2 @@ fn\n context\n-old\n+new\n")
     assert d.files.len() == 1 && d.hunks.len() == 1 && d.lines.len() == 8 && !d.truncated
-    assert d.lines[0].kind == .FileHeader && d.lines[1].kind == .FileHeader
+    assert d.lines[0].kind == .FileHeader && d.lines[1].kind == .Metadata
     assert d.lines[2].kind == .FileHeader && d.lines[3].kind == .FileHeader
     assert d.lines[4].kind == .HunkHeader
     assert d.lines[5].kind == .Context && d.lines[5].old_no == 1 && d.lines[5].new_no == 1

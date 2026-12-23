@@ -324,10 +324,14 @@ pub fn Doc.fill(mut d: Doc, move loaded: phig.git.Loaded) {
     }
 }
 
+/// The message without the blank lines Git ends it with, or the visible CR of CRLF line ends.
+priv fn readable_body(body: str) -> str { std.text.trim_end(body.replace("\\r\n", "\n")) }
+
 priv fn apply_loaded(mut d: Doc, move loaded: phig.git.Loaded) -> bool {
     match move loaded {
         .Commit { detail } => {
             let phig.domain.CommitDetail { commit, diff, parent } = move detail
+            commit.body = readable_body(commit.body)
             d.commit = .Some(commit)
             d.parent = parent
             d.diff = diff

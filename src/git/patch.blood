@@ -294,7 +294,7 @@ priv fn Scan.classify(mut st: Scan, line: [u8], start: u64, end: u64, line_idx: 
         return
     }
     if first == 'i' && std.bytes.starts_with(line, b"index ") {
-        st.emit(.FileHeader, start, end, 0, 0)
+        st.emit(.Metadata, start, end, 0, 0)
         return
     }
     if first == '-' && std.bytes.starts_with(line, b"--- ") {

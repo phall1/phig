@@ -23,6 +23,7 @@ priv fn App.accept_loaded(mut a: App, slot: Slot, move loaded: phig.git.Loaded) 
         .Refs { refs } => {
             let kept: Option<phig.domain.Path> = if a.refs.cursor.at < a.refs.refs.len() { .Some(a.refs.refs[a.refs.cursor.at].full.clone()) } else { .None }
             a.refs.refs = refs
+            a.refs.refs.retain() { r => !phig.domain.is_remote_head(r.full.display) }
             a.refs.feed = loaded_feed()
             let rest = match kept {
                 .Some(name) => a.refs.refs.find_index({ r => r.full == name })

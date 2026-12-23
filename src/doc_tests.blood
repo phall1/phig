@@ -1197,3 +1197,8 @@ priv fn make_random_doc(seed: u64, variant: u64) -> Doc {
     doc.fill(.Blame { lines })
     doc
 }
+
+test "a message loses its trailing blank lines and visible CRs on screen only" {
+    assert readable_body("one\\r\ntwo\\r\n\n\n") == "one\ntwo"
+    assert readable_body("\n") == ""
+}

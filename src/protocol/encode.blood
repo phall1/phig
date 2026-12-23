@@ -124,6 +124,13 @@ priv fn write_paths(mut out: std.bytes.Bytes, paths: Vec<phig.domain.Path>) {
     out.push_byte(']')
 }
 
+/// The protocol writes zones the way strict ISO dates do: `+0200` as `+02:00`, no offset as `Z`.
+priv fn iso_zone(zone: str) -> str {
+    if zone == "+0000" { return "Z" }
+    if zone.len() != 5 || (zone.byte(0) != '+' && zone.byte(0) != '-') { return zone.clone() }
+    "${zone[..3]}:${zone[3..]}"
+}
+
 priv fn write_signature(mut out: std.bytes.Bytes, sig: phig.domain.Signature) {
     raw(mut out, "{\"email\":")
     string(mut out, sig.email)
@@ -132,7 +139,7 @@ priv fn write_signature(mut out: std.bytes.Bytes, sig: phig.domain.Signature) {
     raw(mut out, ",\"timestamp\":")
     int(mut out, sig.time)
     raw(mut out, ",\"timezone\":")
-    string(mut out, sig.zone)
+    string(mut out, iso_zone(sig.zone))
     out.push_byte('}')
 }
 

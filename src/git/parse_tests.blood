@@ -158,9 +158,9 @@ test "history handles multiple records, SHA-256 ids, merges and remote HEAD nois
     assert commits[0].parents[1].hex() == B64
     assert commits[0].author.zone == "+0530"
     assert commits[0].committer.zone == "-0700"
-    assert commits[0].decorations.len() == 3
+    assert commits[0].decorations.len() == 4
     assert commits[0].decorations.contains("refs/remotes/origin/main")
-    assert !commits[0].decorations.contains("refs/remotes/origin/HEAD")
+    assert commits[0].decorations.contains("refs/remotes/origin/HEAD")
     assert commits[1].id.hex() == B64
     assert commits[1].parents.len() == 0
     assert commits[1].author.zone == "Z"
@@ -190,18 +190,18 @@ test "history sanitizes display fields and preserves invalid UTF-8 bytes" {
     assert is_safe_display(c.author.email)
     assert c.committer.name.contains("\\e") && is_safe_display(c.committer.name)
     assert c.subject.contains("\\e") && c.subject.contains("\\n") && is_safe_display(c.subject)
-    assert c.decorations.len() == 1
+    assert c.decorations.len() == 2
     assert c.decorations[0].contains("\\e") && is_safe_display(c.decorations[0])
 }
 
-test "commit detail keeps newlines, sanitizes lines, strips CR and trims trailing blanks" {
+test "commit detail keeps the message exactly, one printable line at a time" {
     let c = phig.git.parse.commit(commit_record(b"first line\r\nsecond\x1bline\r\n\r\n  \r\ntail\n\n\n"))?
-    assert c.body == "first line\nsecond\\eline\n\n  \ntail"
+    assert c.body == "first line\\r\nsecond\\eline\\r\n\\r\n  \\r\ntail\n\n\n"
     assert is_safe_body(c.body)
     let c2 = phig.git.parse.commit(commit_record(b"\n\nkeep\n\nmiddle\n"))?
-    assert c2.body == "\n\nkeep\n\nmiddle"
+    assert c2.body == "\n\nkeep\n\nmiddle\n"
     let empty = phig.git.parse.commit(commit_record(b"\r\n\r\n"))?
-    assert empty.body == ""
+    assert empty.body == "\\r\n\\r\n"
     assert empty.subject == "subject"
 }
 
@@ -230,7 +230,7 @@ test "commit and history reject malformed records" {
 test "refs parse records with or without trailing newline and classify kinds" {
     let input = refs_sample()
     let refs = phig.git.parse.refs(input)?
-    assert refs.len() == 3
+    assert refs.len() == 4
     assert refs[0].full.display == "refs/heads/main"
     assert refs[0].short.display == "main"
     assert refs[0].kind is .Local
@@ -246,14 +246,14 @@ test "refs parse records with or without trailing newline and classify kinds" {
     assert refs[1].time is .None
     assert !refs[1].is_head
     assert refs[2].kind is .Remote
-    for r in refs { assert r.full.display != "refs/remotes/origin/HEAD" }
+    assert refs.filter({ r => phig.domain.is_remote_head(r.full.display) }).len() == 1
     let raw = std.bytes.Bytes.with_capacity(input.len())
     for b in input {
         if b != '\n' { raw.push_byte(b) }
     }
     let no_newlines = phig.git.parse.refs(raw.view_of())?
-    assert no_newlines.len() == 3
-    assert no_newlines[2].short.display == "origin/main"
+    assert no_newlines.len() == 4
+    assert no_newlines[3].short.display == "origin/main"
     assert phig.git.parse.refs(b"")?.len() == 0
 }
 
