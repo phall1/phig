@@ -1,0 +1,433 @@
+/// Repository fixtures built with the installed Git in isolated temporary directories.
+/// Every command uses fixed identity and dates and ignores system and global Git config.
+namespace phig.e2e
+
+/// Owns a temporary directory holding one fixture repository.
+pub struct Repo {
+    priv td: std.r#test.TempDir,
+    priv root: str,
+    priv clock: i64,
+}
+
+pub fn Repo.path(r: Repo) -> str { r.root.clone() }
+
+pub fn Repo.close_quiet(move r: Repo) needs { std.sys.Fs } {
+    let Repo { td, .. } = r
+    std.r#test.TempDir.close_quiet(move td)
+}
+
+priv fn git_prog() -> str needs { std.sys.Env } {
+    std.sys.Env.var("GIT") ?? "git"
+}
+
+priv fn git_env(clock: i64) -> Vec<str> needs { std.sys.Env } {
+    let path_v: str = std.sys.Env.var("PATH") ?? "/usr/local/bin:/usr/bin:/bin"
+    let date: str = "${clock} +0000"
+    [
+        "PATH=${path_v}",
+        "HOME=/nonexistent-phig-e2e-home",
+        "XDG_CONFIG_HOME=/nonexistent-phig-e2e-xdg",
+        "LANG=C.UTF-8",
+        "LC_ALL=C.UTF-8",
+        "TZ=UTC",
+        "GIT_CONFIG_NOSYSTEM=1",
+        "GIT_CONFIG_GLOBAL=/dev/null",
+        "GIT_TERMINAL_PROMPT=0",
+        "GIT_PAGER=cat",
+        "GIT_AUTHOR_NAME=E2E Author",
+        "GIT_AUTHOR_EMAIL=e2e@example.invalid",
+        "GIT_COMMITTER_NAME=E2E Author",
+        "GIT_COMMITTER_EMAIL=e2e@example.invalid",
+        "GIT_AUTHOR_DATE=${date}",
+        "GIT_COMMITTER_DATE=${date}",
+    ]
+}
+
+priv fn git_raw(root: str, clock: i64, args: [str]) -> std.sys.Output needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let cmd: std.sys.Command = std.sys.command(git_prog())
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, root)
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "commit.gpgsign=false")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.quotepath=false")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.autocrlf=false")
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd.env = .Some(git_env(clock))
+    std.sys.Process.run_status(cmd)?
+}
+
+priv fn sys_exit_code(e: std.sys.Exit) -> u64 {
+    match e {
+        .Code { code } => code.to_u64(),
+        .Signal { number } => 128u64 + number.to_u64(),
+        .Unknown => 255u64,
+    }
+}
+
+priv fn git_ok(
+    root: str,
+    clock: i64,
+    args: [str],
+) -> std.sys.Output needs { std.sys.Env, std.sys.Process, std.test.Asserts } fails { std.sys.IoError, Failure } {
+    let out: std.sys.Output = git_raw(root, clock, args)?
+    let code: u64 = sys_exit_code(out.status)
+    if code != 0u64 {
+        let shown: str = ""
+        for a in args {
+            shown.push(a)
+            shown.push(" ")
+        }
+        let report: str = "git $shown failed (code $code)\n${out.stderr}"
+        std.test.fail_msg(report)
+        fail Failure { message: report }
+    }
+    out
+}
+
+priv fn write_at(root: str, rel: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let p: str = std.path.join(root, rel)
+    let parent: str = try { std.path.parent(p)? } catch { std.NotFound { .. } => root.clone() }
+    std.sys.Fs.make_dir_all(parent)?
+    std.sys.Fs.write(p, std.bytes.of_str(content))?
+}
+
+priv fn numbered_lines(count: u64, prefix: str) -> str {
+    let out: str = ""
+    let i: u64 = 1u64
+    while i <= count {
+        out.push("${prefix} ${i}\n")
+        i += 1u64
+    }
+    out
+}
+
+pub fn Repo.fresh(prefix: str) -> Repo needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix(prefix)?
+    let root: str = td.path()
+    Repo { td, root, clock: 1_700_000_000i64 }
+}
+
+pub fn Repo.git(
+    r: Repo,
+    args: [str],
+) -> std.sys.Output needs { std.sys.Env, std.sys.Process, std.test.Asserts } fails { std.sys.IoError, Failure } {
+    git_ok(r.root, r.clock, args)?
+}
+
+pub fn Repo.git_try(r: Repo, args: [str]) -> std.sys.Output needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    git_raw(r.root, r.clock, args)?
+}
+
+pub fn Repo.write(r: Repo, rel: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_at(r.root, rel, content)?
+}
+
+pub fn Repo.write_non_utf8(r: Repo, name_bytes: [u8], content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let full: std.path.OsPath = std.path.OsPath.from_str(r.root)
+    full.push(name_bytes)
+    std.sys.Fs.write_os(full, std.bytes.of_str(content))?
+}
+
+pub fn Repo.read(r: Repo, rel: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(std.path.join(r.root, rel))?
+}
+
+pub fn Repo.rev(
+    r: Repo,
+    rev: str,
+) -> str needs { std.sys.Env, std.sys.Process, std.test.Asserts } fails { std.sys.IoError, Failure } {
+    let args: Vec<str> = ["rev-parse", rev.clone()]
+    let out: std.sys.Output = r.git(args)?
+    let trimmed: str = std.text.trim(out.stdout)
+    trimmed.clone()
+}
+
+pub fn Repo.commit(
+    mut r: Repo,
+    message: str,
+) -> () needs { std.sys.Env, std.sys.Process, std.test.Asserts } fails { std.sys.IoError, Failure } {
+    let add_args: Vec<str> = ["add", "-A"]
+    let _ = r.git(add_args)?
+    r.clock += 60i64
+    let commit_args: Vec<str> = ["commit", "-q", "-m", message.clone()]
+    let _ = r.git(commit_args)?
+}
+
+pub fn Repo.empty(prefix: str) -> Repo needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.test.Asserts } fails { std.sys.IoError, Failure } {
+    let r: Repo = Repo.fresh(prefix)?
+    errdefer Repo.close_quiet(move r)
+    let init_args: Vec<str> = ["init", "-q", "-b", "main"]
+    let _ = r.git(init_args)?
+    r
+}
+
+/// Three linear commits: first, second, third; HEAD's diff has "known changed line".
+pub fn Repo.linear(prefix: str) -> Repo needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.test.Asserts } fails { std.sys.IoError, Failure } {
+    let r: Repo = Repo.empty(prefix)?
+    errdefer Repo.close_quiet(move r)
+    r.write("README.md", "# e2e fixture\n\nA small repository for end-to-end checks.\n")?
+    r.write("src/main.rs", "fn main() {\n    let value = old;\n}\n")?
+    r.write("old.txt", "old name content\n")?
+    r.commit("first commit")?
+    r.write("README.md", "# e2e fixture\n\nA small repository for end-to-end checks.\nsecond line for history\n")?
+    r.write("notes.txt", "note from second commit\n")?
+    r.commit("second commit")?
+    r.write("src/main.rs", "fn main() {\n    let value = new;\n    // known changed line\n}\n")?
+    r.write("added.txt", "added by third commit\n")?
+    r.commit("third commit")?
+    r
+}
+
+/// `count` linear commits (`commit 1` ... `commit N`), each adding one line to `log.txt`.
+pub fn Repo.history(prefix: str, count: u64) -> Repo needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.test.Asserts } fails { std.sys.IoError, Failure } {
+    let r: Repo = Repo.empty(prefix)?
+    errdefer Repo.close_quiet(move r)
+    let body: str = ""
+    let i: u64 = 1u64
+    while i <= count {
+        body.push("change for commit ${i}\n")
+        r.write("log.txt", body)?
+        r.commit("commit ${i}")?
+        i += 1u64
+    }
+    r
+}
+
+priv fn fileview_text(changed: bool) -> str {
+    let out: str = ""
+    let i: u64 = 1u64
+    while i <= 80u64 {
+        if i == 2u64 {
+            if changed {
+                out.push("value = new_value\n")
+                out.push("view commit changed line\n")
+            } else {
+                out.push("value = old_value\n")
+            }
+        } else if i == 4u64 {
+            out.push("unchanged context marker\n")
+        } else if i == 12u64 {
+            out.push("whole file early marker\n")
+        } else {
+            out.push("long line ${i}\n")
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Five commits with two subjects containing "needle" separated by another commit.
+pub fn Repo.search(prefix: str) -> Repo needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.test.Asserts } fails { std.sys.IoError, Failure } {
+    let r: Repo = Repo.empty(prefix)?
+    errdefer Repo.close_quiet(move r)
+    let line: str = ""
+    line.push("line 1\n")
+    r.write("doc.txt", line)?
+    r.commit("base commit")?
+    line.push("line 2\n")
+    r.write("doc.txt", line)?
+    r.commit("search needle one")?
+    line.push("line 3\n")
+    r.write("doc.txt", line)?
+    r.commit("plain middle commit")?
+    line.push("line 4\n")
+    r.write("doc.txt", line)?
+    r.commit("search needle two")?
+    line.push("line 5\n")
+    r.write("doc.txt", line)?
+    r.commit("latest plain commit")?
+    r
+}
+
+/// One modified file `long.txt`: replace a line (`old_value` -> `new_value`), add a line, keep
+/// context including `unchanged context marker`, and keep `whole file early marker` far
+/// from the hunk so only opening the whole file shows it.
+pub fn Repo.fileview(prefix: str) -> Repo needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.test.Asserts } fails { std.sys.IoError, Failure } {
+    let r: Repo = Repo.empty(prefix)?
+    errdefer Repo.close_quiet(move r)
+    r.write("long.txt", fileview_text(false))?
+    r.commit("base file commit")?
+    r.write("long.txt", fileview_text(true))?
+    r.commit("modify long file")?
+    r
+}
+
+priv fn navigation_big(changed: bool) -> str {
+    let out: str = ""
+    let i: u64 = 1u64
+    while i <= 80u64 {
+        out.push("big line ${i}\n")
+        if changed && i == 3u64 { out.push("first hunk marker\n") }
+        if changed && i == 45u64 { out.push("second hunk marker\n") }
+        i += 1u64
+    }
+    out
+}
+
+/// `big.txt` with two far-apart hunks plus a long `other.txt`, for hunk/file navigation.
+pub fn Repo.navigation(prefix: str) -> Repo needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.test.Asserts } fails { std.sys.IoError, Failure } {
+    let r: Repo = Repo.empty(prefix)?
+    errdefer Repo.close_quiet(move r)
+    r.write("big.txt", navigation_big(false))?
+    r.commit("base commit")?
+    r.write("big.txt", navigation_big(true))?
+    let other: str = "other file unique marker\n"
+    let i: u64 = 2u64
+    while i <= 45u64 {
+        other.push("other line ${i}\n")
+        i += 1u64
+    }
+    r.write("other.txt", other)?
+    r.commit("navigation commit")?
+    r
+}
+
+/// Branches (one merged, one unmerged), tag, merge commit, and one stash; worktree clean.
+pub fn Repo.workspace(prefix: str) -> Repo needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.test.Asserts } fails { std.sys.IoError, Failure } {
+    let r: Repo = Repo.empty(prefix)?
+    errdefer Repo.close_quiet(move r)
+    r.write("README.md", "# workspace\n")?
+    r.write("src/main.rs", "// files tab marker\nfn main() {}\n")?
+    r.write("base.txt", "base\n")?
+    r.commit("base commit")?
+    let _ = r.git(["checkout", "-q", "-b", "feature"])?
+    r.write("feature.txt", "feature unique line\n")?
+    r.commit("feature unique commit")?
+    let _ = r.git(["checkout", "-q", "main"])?
+    let _ = r.git(["checkout", "-q", "-b", "side"])?
+    r.write("side.txt", "side line\n")?
+    r.commit("side branch commit")?
+    let _ = r.git(["checkout", "-q", "main"])?
+    r.write("main.txt", "main line\n")?
+    r.commit("main branch commit")?
+    let _ = r.git(["tag", "v1.0"])?
+    let _ = r.git(["merge", "-q", "--no-ff", "side", "-m", "merge side branch"])?
+    r.write("base.txt", "base\nstashed line token\n")?
+    let _ = r.git(["stash", "push", "-q", "-m", "stash entry message"])?
+    // Leave a mixed entry, an unstaged edit, and an untracked file for the Changes tab.
+    r.write("mixed.txt", "base mixed\nstaged mixed token\n")?
+    let add_args: Vec<str> = ["add", "mixed.txt"]
+    let _ = r.git(add_args)?
+    r.write("mixed.txt", "base mixed\nstaged mixed token\nunstaged mixed token\n")?
+    r.write("base.txt", "base\nunstaged token\n")?
+    r.write("untracked.txt", "untracked token\n")?
+    r
+}
+
+priv fn dirty_mixed_text(staged: bool, unstaged: bool) -> str {
+    let out: str = ""
+    let i: u64 = 1u64
+    while i <= 20u64 {
+        if i == 2u64 && staged {
+            out.push("staged mixed token\n")
+        } else if i == 18u64 && unstaged {
+            out.push("unstaged mixed token\n")
+        } else {
+            out.push("mixed line ${i}\n")
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Dirty worktree with a conflicted merge, mixed/staged/unstaged/untracked entries.
+pub fn Repo.dirty(prefix: str) -> Repo needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.test.Asserts } fails { std.sys.IoError, Failure } {
+    let r: Repo = Repo.empty(prefix)?
+    errdefer Repo.close_quiet(move r)
+    r.write("conflict.txt", "base conflict\n")?
+    r.write("mixed.txt", dirty_mixed_text(false, false))?
+    r.write("unstaged.txt", "base unstaged\n")?
+    r.write("clean.txt", "clean\n")?
+    r.commit("base commit")?
+    let _ = r.git(["checkout", "-q", "-b", "other"])?
+    r.write("conflict.txt", "other side\n")?
+    r.commit("other side commit")?
+    let _ = r.git(["checkout", "-q", "main"])?
+    r.write("conflict.txt", "main side\n")?
+    r.commit("main side commit")?
+    let merge_args: Vec<str> = ["merge", "--no-commit", "--no-ff", "other"]
+    let _ = r.git_try(merge_args)?
+    r.write("mixed.txt", dirty_mixed_text(true, false))?
+    let add_args: Vec<str> = ["add", "mixed.txt"]
+    let _ = r.git(add_args)?
+    r.write("mixed.txt", dirty_mixed_text(true, true))?
+    r.write("staged-only.txt", "staged only token\n")?
+    let add_staged: Vec<str> = ["add", "staged-only.txt"]
+    let _ = r.git(add_staged)?
+    r.write("unstaged.txt", "base unstaged\nunstaged token\n")?
+    r.write("untracked.txt", "untracked token\n")?
+    r
+}
+
+pub fn Repo.sha256(prefix: str) -> Repo needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.test.Asserts } fails { std.sys.IoError, Failure } {
+    let r: Repo = Repo.fresh(prefix)?
+    errdefer Repo.close_quiet(move r)
+    let init_args: Vec<str> = ["init", "--object-format=sha256", "-q", "-b", "main"]
+    let _ = r.git(init_args)?
+    r.write("sha.txt", "sha256 content\n")?
+    r.commit("sha256 commit")?
+    r
+}
+
+pub fn Repo.detached(prefix: str) -> Repo needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.test.Asserts } fails { std.sys.IoError, Failure } {
+    let r: Repo = Repo.empty(prefix)?
+    errdefer Repo.close_quiet(move r)
+    r.write("detached.txt", "detached base line\n")?
+    r.commit("detached base")?
+    r.write("detached.txt", "detached base line\ndetached second line\n")?
+    r.commit("detached second")?
+    let _ = r.git(["checkout", "-q", "--detach", "HEAD~1"])?
+    r
+}
+
+pub fn Repo.bare(prefix: str) -> Repo needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.test.Asserts } fails { std.sys.IoError, Failure } {
+    let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix(prefix)?
+    errdefer std.r#test.TempDir.close_quiet(move td)
+    let base: str = td.path()
+    let work: str = std.path.join(base, "work")
+    let bare: str = std.path.join(base, "bare.git")
+    std.sys.Fs.make_dir_all(work)?
+    let init_args: Vec<str> = ["init", "-q", "-b", "main"]
+    let _ = git_ok(work, 1_700_000_000i64, init_args)?
+    write_at(work, "bare.txt", "bare commit line\n")?
+    let add_args: Vec<str> = ["add", "-A"]
+    let _ = git_ok(work, 1_700_000_060i64, add_args)?
+    let commit_args: Vec<str> = ["commit", "-q", "-m", "bare commit"]
+    let _ = git_ok(work, 1_700_000_060i64, commit_args)?
+    let clone_args: Vec<str> = ["clone", "-q", "--bare", work.clone(), bare.clone()]
+    let _ = git_ok(base, 0i64, clone_args)?
+    Repo { td, root: bare, clock: 1_700_000_120i64 }
+}
+
+pub fn Repo.unicode(prefix: str) -> Repo needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.test.Asserts } fails { std.sys.IoError, Failure } {
+    let r: Repo = Repo.empty(prefix)?
+    errdefer Repo.close_quiet(move r)
+    r.write("base.txt", "base\n")?
+    r.commit("base commit")?
+    r.write("unicode.txt", "unicode change marker\n")?
+    r.commit("unicode caf\u{e9} \u{65e5}\u{672c}\u{8a9e} \u{1f680}")?
+    r
+}
+
+pub fn Repo.renamed_binary(prefix: str) -> Repo needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.test.Asserts } fails { std.sys.IoError, Failure } {
+    let r: Repo = Repo.empty(prefix)?
+    errdefer Repo.close_quiet(move r)
+    r.write("old-name.txt", "rename me\n")?
+    r.commit("base files")?
+    let _ = r.git(["mv", "old-name.txt", "new-name.txt"])?
+    r.write("image.bin", "PNG\u{0}\u{1}\u{2}binary payload\n")?
+    r.commit("rename and add binary")?
+    r
+}
+
+/// Untracked file whose path bytes are `n\xffx`; used to verify safe path rendering.
+pub fn Repo.non_utf8(prefix: str) -> Repo needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.test.Asserts } fails { std.sys.IoError, Failure } {
+    let r: Repo = Repo.empty(prefix)?
+    errdefer Repo.close_quiet(move r)
+    r.write("clean.txt", "clean\n")?
+    r.commit("base commit")?
+    r.write_non_utf8([110u8, 255u8, 120u8], "raw path data\n")?
+    r
+}

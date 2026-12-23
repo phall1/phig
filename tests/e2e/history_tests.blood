@@ -1,0 +1,344 @@
+/// History list, commit detail, diff navigation and terminal lifecycle scenarios.
+namespace phig.e2e
+
+test "startup shows only history; Enter opens the commit beside the list at 140 and over it at 80; Esc returns; q restores" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.sys.SleepSys } {
+        let .Some(bin) = require_bin() else { return }
+        let r: Repo = Repo.linear("phig-e2e-open")?
+        defer Repo.close_quiet(move r)
+        let root: str = Repo.path(r)
+        let s: Session = Session.open(bin, [], root, 140u64, 30u64)?
+        defer Session.close_quiet(move s)
+
+        s.expect_text("third commit", 5000u64)?
+        s.expect_text("second commit", 1000u64)?
+        s.expect_no_text("@@")?
+        s.expect_no_text("diff --git")?
+        s.expect_no_text("known changed line")?
+
+        s.key("enter")
+        s.expect_text("known changed line", 3000u64)?
+        s.expect_text("@@", 1500u64)?
+        // 140 columns: the list remains visible next to the open commit.
+        s.expect_text("second commit", 1000u64)?
+
+        // 80 columns: the open commit covers the list.
+        s.resize(80u64, 30u64)?
+        s.expect_text("known changed line", 3000u64)?
+        s.expect_gone("second commit", 3000u64)?
+
+        s.key("esc")
+        s.expect_text("second commit", 3000u64)?
+        s.expect_gone("known changed line", 3000u64)?
+        s.expect_gone("@@", 1500u64)?
+
+        s.key("q")
+        s.expect_exit(0u64, 5000u64)?
+        s.expect_restored()?
+        s.expect_that(s.saw_alt_screen(), "expected the alternate screen to have been entered before restoring")?
+    }
+}
+
+test "dirty tree shows Uncommitted changes as the first history row" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.sys.SleepSys } {
+        let .Some(bin) = require_bin() else { return }
+        let r: Repo = Repo.dirty("phig-e2e-dirty")?
+        defer Repo.close_quiet(move r)
+        let root: str = Repo.path(r)
+        let s: Session = Session.open(bin, [], root, 120u64, 30u64)?
+        defer Session.close_quiet(move s)
+
+        s.expect_text("Uncommitted changes", 5000u64)?
+        s.expect_text("main side commit", 3000u64)?
+        let (_, dirty_y) = s.expect_find("Uncommitted changes")?
+        let (_, commit_y) = s.expect_find("main side commit")?
+        s.expect_that(dirty_y < commit_y, "Uncommitted changes must precede every commit row (dirty row $dirty_y, commit row $commit_y)")?
+
+        s.key("q")
+        s.expect_exit(0u64, 5000u64)?
+        s.expect_restored()?
+    }
+}
+
+test "J and K step commits while a commit is open" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.sys.SleepSys } {
+        let .Some(bin) = require_bin() else { return }
+        let r: Repo = Repo.linear("phig-e2e-jk")?
+        defer Repo.close_quiet(move r)
+        let root: str = Repo.path(r)
+        let s: Session = Session.open(bin, [], root, 100u64, 24u64)?
+        defer Session.close_quiet(move s)
+
+        s.expect_text("third commit", 5000u64)?
+        s.key("enter")
+        s.expect_text("known changed line", 3000u64)?
+        s.key("J")
+        s.expect_text("note from second commit", 3000u64)?
+        s.expect_gone("known changed line", 2000u64)?
+        s.key("K")
+        s.expect_text("known changed line", 3000u64)?
+        s.expect_gone("note from second commit", 2000u64)?
+    }
+}
+
+test "bracket keys move between hunks and brace keys move between changed files" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.sys.SleepSys } {
+        let .Some(bin) = require_bin() else { return }
+        let r: Repo = Repo.navigation("phig-e2e-nav")?
+        defer Repo.close_quiet(move r)
+        let root: str = Repo.path(r)
+        let s: Session = Session.open(bin, [], root, 100u64, 18u64)?
+        defer Session.close_quiet(move s)
+
+        s.expect_text("navigation commit", 5000u64)?
+        s.key("enter")
+        s.expect_text("first hunk marker", 3000u64)?
+        s.expect_no_text("second hunk marker")?
+
+        let found_second: bool = false
+        for _ in 0..2u64 {
+            s.key("]")
+            if s.wait_text("second hunk marker", 700u64) {
+                found_second = true
+                break
+            }
+        }
+        s.expect_that(found_second, "']' did not move to the second hunk")?
+
+        s.key("[")
+        s.expect_text("first hunk marker", 1500u64)?
+        s.expect_gone("second hunk marker", 1500u64)?
+
+        s.key("}")
+        s.expect_text("other file unique marker", 2000u64)?
+        s.key("{")
+        s.expect_text("first hunk marker", 2000u64)?
+        s.expect_text("big.txt", 1000u64)?
+        s.expect_gone("other file unique marker", 1500u64)?
+    }
+}
+
+test "S switches to side-by-side at 200 columns" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.sys.SleepSys } {
+        let .Some(bin) = require_bin() else { return }
+        let r: Repo = Repo.fileview("phig-e2e-split")?
+        defer Repo.close_quiet(move r)
+        let root: str = Repo.path(r)
+        let s: Session = Session.open(bin, [], root, 200u64, 30u64)?
+        defer Session.close_quiet(move s)
+
+        s.expect_text("modify long file", 5000u64)?
+        s.key("enter")
+        s.expect_text("value = old_value", 3000u64)?
+        s.expect_text("value = new_value", 1000u64)?
+        let (_, old_y) = s.expect_find("value = old_value")?
+        let (_, new_y) = s.expect_find("value = new_value")?
+        s.expect_that(old_y != new_y, "expected unified diff rows to sit on different lines before S")?
+
+        s.key("S")
+        let deadline: u64 = std.perf.now_ns() + 2_000_000_000u64
+        let side_by_side: bool = false
+        loop {
+            s.pump(5u64)
+            let old_pos: Option<(u64, u64)> = s.find("value = old_value")
+            let new_pos: Option<(u64, u64)> = s.find("value = new_value")
+            if old_pos is .Some(op) && new_pos is .Some(np) && op.1 == np.1 && op.0 != np.0 {
+                side_by_side = true
+                break
+            }
+            if std.perf.now_ns() >= deadline { break }
+        }
+        s.expect_that(side_by_side, "S did not place old and new content side by side on one row")?
+    }
+}
+
+test "w hides unchanged context lines" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.sys.SleepSys } {
+        let .Some(bin) = require_bin() else { return }
+        let r: Repo = Repo.fileview("phig-e2e-context")?
+        defer Repo.close_quiet(move r)
+        let root: str = Repo.path(r)
+        let s: Session = Session.open(bin, [], root, 140u64, 24u64)?
+        defer Session.close_quiet(move s)
+
+        s.expect_text("modify long file", 5000u64)?
+        s.key("enter")
+        s.expect_text("unchanged context marker", 3000u64)?
+        s.expect_text("value = new_value", 1000u64)?
+
+        s.key("w")
+        s.expect_gone("unchanged context marker", 2000u64)?
+        s.expect_text("value = new_value", 1000u64)?
+    }
+}
+
+test "F expands the commit to full width" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.sys.SleepSys } {
+        let .Some(bin) = require_bin() else { return }
+        let r: Repo = Repo.fileview("phig-e2e-full")?
+        defer Repo.close_quiet(move r)
+        let root: str = Repo.path(r)
+        let s: Session = Session.open(bin, [], root, 140u64, 24u64)?
+        defer Session.close_quiet(move s)
+
+        s.expect_text("base file commit", 5000u64)?
+        s.key("enter")
+        s.expect_text("value = old_value", 3000u64)?
+        s.expect_text("base file commit", 1000u64)?
+
+        s.key("F")
+        s.expect_gone("base file commit", 2000u64)?
+        s.expect_text("value = new_value", 1500u64)?
+    }
+}
+
+test "f opens the changed-file picker and Enter jumps to the typed file" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.sys.SleepSys } {
+        let .Some(bin) = require_bin() else { return }
+        let r: Repo = Repo.navigation("phig-e2e-picker")?
+        defer Repo.close_quiet(move r)
+        let root: str = Repo.path(r)
+        let s: Session = Session.open(bin, [], root, 140u64, 24u64)?
+        defer Session.close_quiet(move s)
+
+        s.expect_text("navigation commit", 5000u64)?
+        s.key("enter")
+        s.expect_text("first hunk marker", 3000u64)?
+        s.expect_no_text("other file unique marker")?
+
+        s.key("f")
+        s.keys("other")
+        s.key("enter")
+        s.expect_text("other file unique marker", 2500u64)?
+    }
+}
+
+test "T opens the changed-file tree and Esc returns to the patch" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.sys.SleepSys } {
+        let .Some(bin) = require_bin() else { return }
+        let r: Repo = Repo.navigation("phig-e2e-tree")?
+        defer Repo.close_quiet(move r)
+        let root: str = Repo.path(r)
+        let s: Session = Session.open(bin, [], root, 140u64, 24u64)?
+        defer Session.close_quiet(move s)
+
+        s.expect_text("navigation commit", 5000u64)?
+        s.key("enter")
+        s.expect_text("first hunk marker", 3000u64)?
+        s.expect_no_text("other.txt")?
+
+        s.key("T")
+        s.expect_text("big.txt", 1500u64)?
+        s.expect_text("other.txt", 1500u64)?
+        s.key("esc")
+        s.expect_gone("other.txt", 2000u64)?
+        s.expect_text("first hunk marker", 1500u64)?
+    }
+}
+
+test "o opens the whole file and b shows blame" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.sys.SleepSys } {
+        let .Some(bin) = require_bin() else { return }
+        let r: Repo = Repo.fileview("phig-e2e-openfile")?
+        defer Repo.close_quiet(move r)
+        let root: str = Repo.path(r)
+        let s: Session = Session.open(bin, [], root, 140u64, 24u64)?
+        defer Session.close_quiet(move s)
+
+        s.expect_text("modify long file", 5000u64)?
+        s.key("enter")
+        s.expect_text("value = new_value", 3000u64)?
+        s.expect_no_text("whole file early marker")?
+        s.key("]")
+        s.key("o")
+        s.expect_text("whole file early marker", 2500u64)?
+
+        let before: str = s.screen_text()
+        s.key("b")
+        s.expect_changed(before, 2000u64)?
+        s.expect_text("E2E Author", 2000u64)?
+        s.expect_text("long line 1", 1500u64)?
+    }
+}
+
+test "resize 140 to 60 to 140 keeps the selected commit" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.sys.SleepSys } {
+        let .Some(bin) = require_bin() else { return }
+        let r: Repo = Repo.history("phig-e2e-resize", 12u64)?
+        defer Repo.close_quiet(move r)
+        let root: str = Repo.path(r)
+        let s: Session = Session.open(bin, [], root, 140u64, 25u64)?
+        defer Session.close_quiet(move s)
+
+        s.expect_text("commit 12", 5000u64)?
+        for _ in 0..3u64 {
+            let before: str = s.screen_text()
+            s.key("j")
+            s.expect_changed(before, 1500u64)?
+        }
+        let before_resize: str = s.screen_text()
+        s.resize(60u64, 25u64)?
+        s.expect_changed(before_resize, 2000u64)?
+        let narrow: str = s.screen_text()
+        s.resize(140u64, 25u64)?
+        s.expect_changed(narrow, 2000u64)?
+        s.expect_text("commit 12", 1500u64)?
+
+        s.key("enter")
+        s.expect_text("change for commit 9", 3000u64)?
+    }
+}
+
+test "20x5 tiny terminal renders and does not crash" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.sys.SleepSys } {
+        let .Some(bin) = require_bin() else { return }
+        let r: Repo = Repo.linear("phig-e2e-tiny")?
+        defer Repo.close_quiet(move r)
+        let root: str = Repo.path(r)
+        let s: Session = Session.open(bin, [], root, 20u64, 5u64)?
+        defer Session.close_quiet(move s)
+
+        s.expect_that(s.wait_any_content(4000u64), "20x5 terminal painted nothing")?
+        s.key("enter")
+        let _ = s.settle(20u64)
+        s.key("esc")
+        let _ = s.settle(20u64)
+        s.key("q")
+        s.expect_exit(0u64, 5000u64)?
+        s.expect_restored()?
+    }
+}
+
+test "Ctrl-C exits 130 and restores the terminal" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.sys.SleepSys } {
+        let .Some(bin) = require_bin() else { return }
+        let r: Repo = Repo.linear("phig-e2e-ctrl-c")?
+        defer Repo.close_quiet(move r)
+        let root: str = Repo.path(r)
+        let s: Session = Session.open(bin, [], root, 100u64, 24u64)?
+        defer Session.close_quiet(move s)
+
+        s.expect_text("third commit", 5000u64)?
+        s.key("ctrl-c")
+        s.expect_exit(130u64, 5000u64)?
+        s.expect_restored()?
+        s.expect_that(s.saw_alt_screen(), "expected alternate screen use before Ctrl-C restore")?
+    }
+}
+
+test "SIGTERM exits 143 and restores the terminal" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.sys.SleepSys } {
+        let .Some(bin) = require_bin() else { return }
+        let r: Repo = Repo.linear("phig-e2e-sigterm")?
+        defer Repo.close_quiet(move r)
+        let root: str = Repo.path(r)
+        let s: Session = Session.open(bin, [], root, 100u64, 24u64)?
+        defer Session.close_quiet(move s)
+
+        s.expect_text("third commit", 5000u64)?
+        s.signal(pty.Signal.Terminate)?
+        s.expect_exit(143u64, 5000u64)?
+        s.expect_restored()?
+        s.expect_that(s.saw_alt_screen(), "expected alternate screen use before SIGTERM restore")?
+    }
+}
