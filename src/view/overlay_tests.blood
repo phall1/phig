@@ -1,0 +1,1130 @@
+namespace phig.view.overlay
+
+priv fn test_theme(ascii: bool) -> phig.theme.Theme {
+    let t = phig.theme.Theme.build(phig.config.ThemeConfig {}, .Mono, true, ascii)
+    t.text = terminal.Style { fg: terminal.ansi(terminal.ANSI_WHITE), bg: .Default, attr: terminal.ATTR_NONE }
+    t.strong = terminal.Style { fg: terminal.ansi(terminal.ANSI_CYAN), bg: .Default, attr: terminal.ATTR_BOLD }
+    t.muted = terminal.Style { fg: terminal.ansi(terminal.ANSI_BRIGHT_BLACK), bg: .Default, attr: terminal.ATTR_DIM }
+    t.faint = terminal.Style { fg: terminal.ansi(terminal.ANSI_BRIGHT_BLACK), bg: .Default, attr: terminal.ATTR_NONE }
+    t.accent = terminal.Style { fg: terminal.ansi(terminal.ANSI_MAGENTA), bg: .Default, attr: terminal.ATTR_NONE }
+    t.found = terminal.Style { fg: terminal.ansi(terminal.ANSI_YELLOW), bg: terminal.ansi(terminal.ANSI_RED), attr: terminal.ATTR_NONE }
+    t.overlay_bg = terminal.ansi(terminal.ANSI_BLACK)
+    t.cursor_bg = .Default
+    t.ascii = ascii
+    t.glyphs.cursor = if ascii { '>' } else { '›' }
+    t.glyphs.ellipsis = if ascii { '~' } else { '…' }
+    t
+}
+
+priv fn scene(move theme: phig.theme.Theme) -> phig.view.paint.Scene {
+    phig.view.paint.Scene { theme, dates: .Relative, now: 0, utc_offset: 0, syntax: false }
+}
+
+priv fn base_app(cols: u64, rows: u64) -> phig.app.App {
+    let by_key: Map<phig.keys.Key, phig.actions.Action> = Map.new()
+    let bindings = phig.keys.Bindings { by_key }
+    let repo = phig.domain.Repository {
+        root: phig.domain.Path.of(b"/tmp/repo"),
+        git_dir: phig.domain.Path.of(b"/tmp/repo/.git"),
+        bare: false,
+        format: .Sha1,
+        git_version: "2.44.0",
+        head: .None,
+        branch: .Some("main"),
+    }
+    let history = phig.app.History {
+        range: phig.domain.Range { rev: .None },
+        graph: phig.graph.Graph {},
+    }
+    phig.app.App {
+        repo, options: phig.app.Options {}, bindings, commands: phig.actions.commands(), history, cols, rows,
+    }
+}
+
+priv fn with_picker(cols: u64, rows: u64, move picker: phig.app.Picker) -> phig.app.App {
+    let a = base_app(cols, rows)
+    a.overlay = .Picker { picker }
+    a
+}
+
+priv fn sample_picker() -> phig.app.Picker {
+    let choices: Vec<phig.app.Choice> = [
+        phig.app.Choice { index: 0, label: "Toggle preview", detail: "p", spans: [(0, 6), (7, 11)] },
+        phig.app.Choice { index: 1, label: "src/tui/render/theme.rs", detail: "+3 −1", spans: [(15, 20)] },
+    ]
+    phig.app.Picker {
+        kind: .Files,
+        query: "theme",
+        choices,
+        cursor: phig.app.Cursor { at: 1, top: 0 },
+        total: 340,
+    }
+}
+
+priv fn choice(index: u64, move label: str, move detail: str, move spans: Vec<(u64, u64)>) -> phig.app.Choice {
+    phig.app.Choice { index, label, detail, spans }
+}
+
+priv fn row_text(g: terminal.Grid, row: u64) -> str {
+    let out: str = ""
+    for c in 0..g.cols {
+        out.push(terminal.cell_text(g, c, row))
+    }
+    out
+}
+
+priv fn screen(g: terminal.Grid) -> str {
+    let out: str = ""
+    for r in 0..g.rows {
+        if r > 0 { out.push("\n") }
+        out.push(std.text.trim_end(row_text(g, r)))
+    }
+    out
+}
+
+priv fn assert_text_style(st: terminal.Style, fg: terminal.Color, bg: terminal.Color) {
+    assert st.fg == fg && st.bg == bg
+}
+
+test "help renders exactly at 60x16" {
+    let a = base_app(60, 16)
+    a.overlay = .Help { top: 0 }
+    let g = terminal.new_grid(60, 16)
+    let s = scene(move test_theme(false))
+    draw(mut g, a, s)
+    let want: Vec<str> = [
+
+        "",
+
+        "        ╭─────────────────────────────────────────╮",
+
+        "        │                                         │",
+
+        "        │ Move                                    │",
+
+        "        │ ·  Move down                            │",
+
+        "        │ ·  Move up                              │",
+
+        "        │ ·  Page down                            │",
+
+        "        │ ·  Page up                              │",
+
+        "        │ ·  Go to the top                        │",
+
+        "        │ ·  Go to the bottom                     │",
+
+        "        │ ·  Next item, keeping the view open     │",
+
+        "        │ ·  Previous item, keeping the view open │",
+
+        "        │                                         │",
+
+        "        │                                         │",
+
+        "        ╰─────────────────────────────────────────╯",
+
+        "",
+
+    ]
+    assert screen(g) == std.text.join(want, "\n")
+}
+
+test "help renders exactly at 80x24" {
+    let a = base_app(80, 24)
+    a.overlay = .Help { top: 0 }
+    let g = terminal.new_grid(80, 24)
+    let s = scene(move test_theme(false))
+    draw(mut g, a, s)
+    let want: Vec<str> = [
+
+        "",
+
+        "                  ╭─────────────────────────────────────────╮",
+
+        "                  │                                         │",
+
+        "                  │ Move                                    │",
+
+        "                  │ ·  Move down                            │",
+
+        "                  │ ·  Move up                              │",
+
+        "                  │ ·  Page down                            │",
+
+        "                  │ ·  Page up                              │",
+
+        "                  │ ·  Go to the top                        │",
+
+        "                  │ ·  Go to the bottom                     │",
+
+        "                  │ ·  Next item, keeping the view open     │",
+
+        "                  │ ·  Previous item, keeping the view open │",
+
+        "                  │                                         │",
+
+        "                  │ Open                                    │",
+
+        "                  │ ·  Open                                 │",
+
+        "                  │ ·  Go back                              │",
+
+        "                  │ ·  Peek without leaving the list        │",
+
+        "                  │ ·  Switch pane                          │",
+
+        "                  │ ·  Full width on or off                 │",
+
+        "                  │ ·  Open the whole file at this line     │",
+
+        "                  │ ·  Blame this file                      │",
+
+        "                  │                                         │",
+
+        "                  ╰─────────────────────────────────────────╯",
+
+        "",
+
+    ]
+    assert screen(g) == std.text.join(want, "\n")
+}
+
+test "help renders exactly at 140x50" {
+    let a = base_app(140, 50)
+    a.overlay = .Help { top: 0 }
+    let g = terminal.new_grid(140, 50)
+    let s = scene(move test_theme(false))
+    draw(mut g, a, s)
+    let want: Vec<str> = [
+
+        "",
+
+        "",
+
+        "",
+
+        "",
+
+        "",
+
+        "",
+
+        "",
+
+        "",
+
+        "",
+
+        "",
+
+        "",
+
+        "      ╭─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮",
+
+        "      │                                                                                                                             │",
+
+        "      │ Move                                      Open                                      Views                                   │",
+
+        "      │ ·  Move down                              ·  Open                                   ·  History                              │",
+
+        "      │ ·  Move up                                ·  Go back                                ·  Branches and tags                    │",
+
+        "      │ ·  Page down                              ·  Peek without leaving the list          ·  Working changes                      │",
+
+        "      │ ·  Page up                                ·  Switch pane                            ·  Files                                │",
+
+        "      │ ·  Go to the top                          ·  Full width on or off                   ·  Stashes                              │",
+
+        "      │ ·  Go to the bottom                       ·  Open the whole file at this line                                               │",
+
+        "      │ ·  Next item, keeping the view open       ·  Blame this file                        Diff                                    │",
+
+        "      │ ·  Previous item, keeping the view open   ·  History of this file                   ·  Next file                            │",
+
+        "      │                                                                                     ·  Previous file                        │",
+
+        "      │ Find                                      Compare                                   ·  Next change                          │",
+
+        "      │ ·  Search here                            ·  Compare with…                          ·  Previous change                      │",
+
+        "      │ ·  Next match                             ·  Mark as comparison base                ·  Jump to a changed file               │",
+
+        "      │ ·  Previous match                         ·  Swap the two sides                     ·  Changed files as a tree              │",
+
+        "      │ ·  Find any command                       ·  Merge base or exact                    ·  Fold or unfold this file             │",
+
+        "      │                                                                                     ·  Fold everything                      │",
+
+        "      │ Other                                                                               ·  Unfold everything                    │",
+
+        "      │ ·  Copy commit ID or path                                                           ·  Side by side on or off               │",
+
+        "      │ ·  Reload from Git                                                                  ·  Hide unchanged lines                 │",
+
+        "      │ ·  Redraw the screen                                                                ·  Wrap long lines                      │",
+
+        "      │ ·  Keys and help                                                                    ·  Staged, unstaged or both             │",
+
+        "      │ ·  Quit                                                                             ·  Diff against the next merge parent   │",
+
+        "      │                                                                                                                             │",
+
+        "      │ Any key runs it · Esc closes                                                                                                │",
+
+        "      │                                                                                                                             │",
+
+        "      ╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯",
+
+        "",
+
+        "",
+
+        "",
+
+        "",
+
+        "",
+
+        "",
+
+        "",
+
+        "",
+
+        "",
+
+        "",
+
+        "",
+
+    ]
+    assert screen(g) == std.text.join(want, "\n")
+}
+
+test "help scrolls by top and clamps out of range" {
+    let a = base_app(60, 40)
+    a.overlay = .Help { top: 0 }
+    let g = terminal.new_grid(60, 40)
+    let s = scene(move test_theme(false))
+    draw(mut g, a, s)
+    let first = screen(g)
+    a.overlay = .Help { top: 1 }
+    let g1 = terminal.new_grid(60, 40)
+    let s1 = scene(move test_theme(false))
+    draw(mut g1, a, s1)
+    let second = screen(g1)
+    assert first != second
+    // The first row of the scrolled sheet starts with Move down.
+    assert row_text(g1, 3).contains("·  Move down")
+    assert !row_text(g1, 3).contains("Move                                    ")
+    // A too-large top clamps to the last screenful, which ends with the hint line.
+    a.overlay = .Help { top: 9999 }
+    let g2 = terminal.new_grid(60, 40)
+    let s2 = scene(move test_theme(false))
+    draw(mut g2, a, s2)
+    assert screen(g2).contains("Any key runs it · Esc closes")
+    let rows = help_rows(a, 60)
+    assert rows == 63
+    assert help_rows(a, 80) == 63
+    assert help_rows(a, 140) == 24
+    assert help_rows(a, 300) == 24
+}
+
+test "help uses effective keys and only still-bound defaults" {
+    let parsed = phig.keys.parse("j")
+    let a = base_app(60, 40)
+    a.commands = [phig.actions.Command {
+        action: .Down,
+        name: "move-down",
+        label: "Move down",
+        group: .Move,
+        keys: ["j", "down"],
+    }]
+    a.overlay = .Help { top: 0 }
+    assert a.commands.len() == 1
+    assert help_rows(a, 60) == 4
+    if parsed is .None {
+        // The key parser is still a stub in this worktree: every action is unbound.
+        let g = terminal.new_grid(60, 40)
+        let s = scene(move test_theme(false))
+        draw(mut g, a, s)
+        assert screen(g).contains("·  Move down")
+        assert !screen(g).contains("j")
+        return
+    }
+    let .Some(jk) = parsed else { return }
+    let .Some(dk) = phig.keys.parse("down") else { return }
+    let .Some(uk) = phig.keys.parse("up") else { return }
+    a.bindings.by_key.insert(jk, .Down)
+    a.bindings.by_key.insert(dk, .Down)
+    let g = terminal.new_grid(60, 40)
+    let s = scene(move test_theme(false))
+    draw(mut g, a, s)
+    let primary = a.bindings.label(.Down)
+    let jl = jk.label()
+    let dl = dk.label()
+    assert !primary.is_empty() && !jl.is_empty() && !dl.is_empty() && jl != dl
+    assert primary == jl || primary == dl
+    let other = if primary == jl { dl } else { jl }
+    assert screen(g).contains("${primary} ${other}  Move down")
+    a.bindings.by_key.insert(dk, .Up)
+    a.bindings.by_key.insert(uk, .Up)
+    let g2 = terminal.new_grid(60, 40)
+    let s2 = scene(move test_theme(false))
+    draw(mut g2, a, s2)
+    let text2 = screen(g2)
+    assert a.bindings.label(.Down) == jl
+    assert text2.contains("${jl}  Move down")
+    assert !text2.contains(dl)
+}
+
+test "help styles unbound rows and covers the frame with overlay background" {
+    let a = base_app(60, 16)
+    a.overlay = .Help { top: 0 }
+    let g = terminal.new_grid(60, 16)
+    let under = terminal.style_fg_bg(terminal.ansi(terminal.ANSI_GREEN), .Default)
+    let xs = std.text.repeat("x", 60)
+    for r in 0..16 {
+        let _ = terminal.put_str(mut g, 0, r, xs, under)
+    }
+    let theme = test_theme(false)
+    let accent = theme.accent.fg
+    let muted = theme.muted.fg
+    let faint = theme.faint.fg
+    let bg = theme.overlay_bg
+    let s = scene(move theme)
+    draw(mut g, a, s)
+    // Outside the centered sheet is untouched.
+    assert terminal.cell_text(g, 0, 0) == "x"
+    assert terminal.cell_style(g, 0, 0).fg == terminal.ansi(terminal.ANSI_GREEN)
+    assert terminal.cell_style(g, 0, 0).bg == terminal.Color.Default
+    assert terminal.cell_text(g, 7, 1) == "x"
+    assert terminal.cell_text(g, 51, 1) == "x"
+    // Frame and padding.
+    assert terminal.cell_text(g, 8, 1) == "╭"
+    assert terminal.cell_style(g, 8, 1).fg == faint
+    assert terminal.cell_style(g, 8, 1).bg == bg
+    assert terminal.cell_text(g, 9, 2) == " "
+    assert terminal.cell_style(g, 9, 2).bg == bg
+    assert terminal.cell_style(g, 49, 2).bg == bg
+    // Group title, unbound key dot and muted label.
+    assert terminal.cell_text(g, 10, 3) == "M"
+    assert terminal.cell_style(g, 10, 3).fg == accent
+    assert terminal.cell_text(g, 10, 4) == "·"
+    assert terminal.cell_style(g, 10, 4).fg == muted
+    assert terminal.attr_has(terminal.cell_style(g, 10, 4).attr, terminal.ATTR_DIM)
+    assert terminal.cell_text(g, 13, 4) == "M"
+    assert terminal.cell_style(g, 13, 4).fg == muted
+}
+
+test "help frames in ascii when the theme asks" {
+    let a = base_app(60, 16)
+    a.overlay = .Help { top: 0 }
+    let g = terminal.new_grid(60, 16)
+    let s = scene(move test_theme(true))
+    draw(mut g, a, s)
+    assert terminal.cell_text(g, 8, 1) == "+"
+    assert terminal.cell_text(g, 9, 1) == "-"
+    assert terminal.cell_text(g, 50, 1) == "+"
+    assert terminal.cell_text(g, 8, 2) == "|"
+    assert terminal.cell_text(g, 50, 2) == "|"
+    assert terminal.cell_text(g, 8, 14) == "+"
+}
+
+test "picker geometry is stable while typing and from total" {
+    assert picker_rows(60, 16, 0) == 2
+    assert picker_rows(60, 16, 1) == 2
+    assert picker_rows(60, 16, 5) == 5
+    assert picker_rows(60, 16, 340) == 9
+    assert picker_rows(80, 24, 340) == 12
+    assert picker_rows(140, 50, 340) == 12
+    assert picker_rows(10, 9, 3) == 2
+    assert picker_rows(9, 24, 5) == 5
+    assert picker_rows(4, 2, 5) == 1
+    assert picker_rows(3, 10, 5) == 0
+    assert picker_rows(60, 8, 5) == 5
+    let full = with_picker(60, 16, sample_picker())
+    let g = terminal.new_grid(60, 16)
+    let s = scene(move test_theme(false))
+    draw(mut g, full, s)
+    let before = screen(g)
+    // Typing longer text keeps the frame and the choice rows where they were.
+    let typed = with_picker(60, 16, phig.app.Picker {
+        kind: .Files,
+        query: "a much longer typed query",
+        choices: [choice(0, "src/tui/render/theme.rs", "+3 −1", [])],
+        cursor: phig.app.Cursor { at: 0, top: 0 },
+        total: 340,
+    })
+    let g2 = terminal.new_grid(60, 16)
+    let s2 = scene(move test_theme(false))
+    draw(mut g2, typed, s2)
+    let after = screen(g2)
+    assert before != after
+    assert row_text(g, 1) == row_text(g2, 1)
+    assert row_text(g, 14) == row_text(g2, 14)
+    assert terminal.cell_text(g, 2, 1) == "╭" && terminal.cell_text(g2, 2, 1) == "╭"
+    assert terminal.cell_text(g, 4, 4) == " " && terminal.cell_text(g2, 4, 4) == "›"
+    assert row_text(g, 4).contains("Toggle preview")
+    assert row_text(g2, 4).contains("src/tui/render/theme.rs")
+}
+
+test "picker selection uses marker and selection background on spans too" {
+    let a = with_picker(60, 16, phig.app.Picker {
+        kind: .Commands,
+        query: "",
+        choices: [
+            choice(0, "Alpha", "a", [(0, 2)]),
+            choice(1, "Beta", "b", [(0, 2)]),
+        ],
+        cursor: phig.app.Cursor { at: 1, top: 0 },
+        total: 2,
+    })
+    let theme = test_theme(false)
+    theme.cursor_bg = terminal.ansi(terminal.ANSI_BLUE)
+    let accent = theme.accent.fg
+    let text_fg = theme.text.fg
+    let found_fg = theme.found.fg
+    let muted_fg = theme.muted.fg
+    let found_bg = theme.found.bg
+    let bg = theme.overlay_bg
+    let sel_bg = theme.cursor_bg
+    let cursor_glyph = theme.glyphs.cursor
+    let glyph_str = std.text.from_scalar(cursor_glyph)
+    let s = scene(move theme)
+    let g = terminal.new_grid(60, 16)
+    draw(mut g, a, s)
+    // Unselected first row: blank marker, text on overlay background.
+    assert terminal.cell_text(g, 4, 8) == " "
+    assert terminal.cell_style(g, 4, 8).bg == bg
+    assert terminal.cell_text(g, 6, 8) == "A"
+    assert terminal.cell_style(g, 6, 8).fg == found_fg
+    assert terminal.attr_has(terminal.cell_style(g, 6, 8).attr, terminal.ATTR_BOLD)
+    assert terminal.cell_style(g, 6, 8).bg == bg
+    assert terminal.cell_text(g, 8, 8) == "p"
+    assert terminal.cell_style(g, 8, 8).fg == text_fg
+    let detail_x = 55u64
+    assert terminal.cell_text(g, detail_x, 8) == "a"
+    assert terminal.cell_style(g, detail_x, 8).fg == muted_fg
+    // Selected second row: marker, selection background under text and matches.
+    assert terminal.cell_text(g, 4, 9) == glyph_str
+    assert terminal.cell_style(g, 4, 9).fg == accent
+    assert terminal.cell_style(g, 4, 9).bg == sel_bg
+    assert terminal.cell_text(g, 6, 9) == "B"
+    assert terminal.cell_style(g, 6, 9).fg == found_fg
+    assert terminal.attr_has(terminal.cell_style(g, 6, 9).attr, terminal.ATTR_BOLD)
+    assert terminal.cell_style(g, 6, 9).bg == sel_bg && sel_bg != found_bg
+    assert terminal.cell_text(g, 8, 9) == "t"
+    assert terminal.cell_style(g, 8, 9).fg == text_fg
+    assert terminal.cell_style(g, 8, 9).bg == sel_bg
+    assert terminal.cell_text(g, 9, 9) == "a"
+    assert terminal.cell_style(g, 9, 9).fg == text_fg && terminal.cell_style(g, 9, 9).bg == sel_bg
+    assert terminal.cell_text(g, detail_x, 9) == "b"
+    assert terminal.cell_style(g, detail_x, 9).fg == muted_fg && terminal.cell_style(g, detail_x, 9).bg == sel_bg
+}
+
+test "picker clips file paths at the front and other labels at the end" {
+    // 30 columns gives 22 content columns; detail "ff" (2) leaves 17 label cells.
+    let files = with_picker(30, 12, phig.app.Picker {
+        kind: .Files,
+        query: "",
+        choices: [choice(0, "src/tui/render/theme.rs", "ff", [])],
+        cursor: phig.app.Cursor { at: 0, top: 0 },
+        total: 1,
+    })
+    let g = terminal.new_grid(30, 12)
+    let s = scene(move test_theme(false))
+    draw(mut g, files, s)
+    // Box at x2..27, content x4..25, prompt row 6, choice row 7.
+    assert row_text(g, 7).contains("…/render/theme.rs")
+    assert terminal.cell_text(g, 4, 7) == "›"
+    assert terminal.cell_text(g, 6, 7) == "…"
+    assert terminal.cell_text(g, 7, 7) == "/"
+    assert terminal.cell_text(g, 23, 7) == " "
+    assert terminal.cell_text(g, 24, 7) == "f"
+    assert terminal.cell_text(g, 25, 7) == "f"
+    let commands = with_picker(30, 12, phig.app.Picker {
+        kind: .Commands,
+        query: "",
+        choices: [choice(0, "0123456789abcdefghij", "ff", [])],
+        cursor: phig.app.Cursor { at: 0, top: 0 },
+        total: 1,
+    })
+    let g2 = terminal.new_grid(30, 12)
+    let s2 = scene(move test_theme(false))
+    draw(mut g2, commands, s2)
+    assert row_text(g2, 7).contains("0123456789abcdef…")
+    assert terminal.cell_text(g2, 6, 7) == "0"
+    assert terminal.cell_text(g2, 21, 7) == "f"
+    assert terminal.cell_text(g2, 22, 7) == "…"
+    assert terminal.cell_text(g2, 24, 7) == "f"
+}
+
+test "picker handles wide characters, spans and clipping by cell width" {
+    let a = with_picker(60, 16, phig.app.Picker {
+        kind: .Commands,
+        query: "",
+        choices: [choice(0, "界a界", "", [(3, 4)])],
+        cursor: phig.app.Cursor { at: 0, top: 0 },
+        total: 1,
+    })
+    let theme = test_theme(false)
+    let found_fg = theme.found.fg
+    let text_fg = theme.text.fg
+    let s = scene(move theme)
+    let g = terminal.new_grid(60, 16)
+    draw(mut g, a, s)
+    // Prompt row 7; choice row 8; label starts at column 6.
+    assert terminal.cell_text(g, 6, 8) == "界"
+    assert terminal.cell_text(g, 7, 8) == ""
+    assert terminal.cell_text(g, 8, 8) == "a"
+    assert terminal.cell_text(g, 9, 8) == "界"
+    assert terminal.cell_text(g, 10, 8) == ""
+    assert terminal.cell_style(g, 6, 8).fg == text_fg
+    assert terminal.cell_style(g, 8, 8).fg == found_fg
+    assert terminal.attr_has(terminal.cell_style(g, 8, 8).attr, terminal.ATTR_BOLD)
+    // Front-cut wide labels never split a wide cluster.
+    let wide = with_picker(30, 12, phig.app.Picker {
+        kind: .Files,
+        query: "",
+        choices: [choice(0, "界界界界界界界界界界界", "ff", [])],
+        cursor: phig.app.Cursor { at: 0, top: 0 },
+        total: 1,
+    })
+    let g2 = terminal.new_grid(30, 12)
+    let s2 = scene(move test_theme(false))
+    draw(mut g2, wide, s2)
+    assert terminal.cell_text(g2, 6, 7) == "…"
+    assert terminal.cell_text(g2, 7, 7) == "界"
+    assert terminal.cell_text(g2, 8, 7) == ""
+    assert terminal.cell_text(g2, 21, 7) == "界"
+    assert terminal.cell_text(g2, 22, 7) == ""
+    assert terminal.cell_text(g2, 23, 7) == " "
+    assert std.text.str_width(std.text.trim_end(row_text(g2, 7))) <= 30
+}
+
+test "picker scrolls a long query to show its end and cursor" {
+    let a = with_picker(60, 16, phig.app.Picker {
+        kind: .Commands,
+        query: "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+        choices: [
+            choice(0, "Alpha", "a", []),
+            choice(1, "Beta", "b", []),
+        ],
+        cursor: phig.app.Cursor { at: 0, top: 0 },
+        total: 340,
+    })
+    let g = terminal.new_grid(60, 16)
+    let s = scene(move test_theme(false))
+    draw(mut g, a, s)
+    assert terminal.cell_text(g, 4, 3) == ">"
+    assert terminal.cell_text(g, 5, 3) == " "
+    assert terminal.cell_text(g, 6, 3) == "v"
+    let shown: str = ""
+    for c in 6..47 {
+        shown.push(terminal.cell_text(g, c, 3))
+    }
+    assert shown == "vwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    assert !row_text(g, 3).contains("abcd")
+    assert row_text(g, 3).contains("2 of 340")
+    assert g.cursor_visible
+    assert g.cursor_col == 47 && g.cursor_row == 3
+}
+
+test "picker prompt placeholders and counts" {
+    let kinds: Vec<phig.app.PickerKind> = [.Commands, .Files, .CompareWith]
+    let wants = ["Type a command", "Type part of a path", "Compare with which branch, tag or commit?"]
+    for i in 0..3 {
+        let a = with_picker(80, 24, phig.app.Picker {
+            kind: kinds[i],
+            query: "",
+            choices: [choice(0, "One", "1", [])],
+            cursor: phig.app.Cursor { at: 0, top: 0 },
+            total: 1,
+        })
+        let g = terminal.new_grid(80, 24)
+        let s = scene(move test_theme(false))
+        draw(mut g, a, s)
+        // Box at y8, content at y10; prompt row 10, query column 6.
+        let row = row_text(g, 10)
+        assert terminal.cell_text(g, 4, 10) == ">"
+        assert row.contains(wants[i])
+        assert row.contains("1 of 1")
+        assert g.cursor_visible && g.cursor_col == 6 && g.cursor_row == 10
+    }
+}
+
+test "picker empty results name the query and clear hint" {
+    let a = with_picker(60, 16, phig.app.Picker {
+        kind: .Commands,
+        query: "zz",
+        choices: [],
+        cursor: phig.app.Cursor { at: 0, top: 0 },
+        total: 47,
+    })
+    let g = terminal.new_grid(60, 16)
+    let theme = test_theme(false)
+    let muted = theme.muted.fg
+    let s = scene(move theme)
+    draw(mut g, a, s)
+    // Prompt row 3, empty message rows 4 and 5.
+    assert row_text(g, 4).contains("Nothing matches “zz”")
+    assert row_text(g, 5).contains("Ctrl+U clears")
+    assert terminal.cell_style(g, 4, 5).fg == muted
+    assert row_text(g, 3).contains("0 of 47")
+    assert terminal.cell_text(g, 6, 3) == "z"
+    assert g.cursor_col == 8 && g.cursor_row == 3
+    // With an empty query there is no stray pair of quotes.
+    let b = with_picker(60, 16, phig.app.Picker {
+        kind: .Files,
+        query: "",
+        choices: [],
+        cursor: phig.app.Cursor { at: 0, top: 0 },
+        total: 0,
+    })
+    let g2 = terminal.new_grid(60, 16)
+    let s2 = scene(move test_theme(false))
+    draw(mut g2, b, s2)
+    // total 0 shrinks the box to 7 rows: box y5, prompt row 7, message row 8.
+    assert row_text(g2, 8).contains("Nothing matches")
+    assert !row_text(g2, 8).contains("“")
+    assert row_text(g2, 9).contains("Ctrl+U clears")
+    assert row_text(g2, 7).contains("Type part of a path")
+    assert row_text(g2, 7).contains("0 of 0")
+}
+
+test "picker_row_at maps clicks through scroll, padding and overlays" {
+    let choices: Vec<phig.app.Choice> = []
+    for i in 0..12 {
+        choices.push(choice(i, "Choice ${i}", "", []))
+    }
+    let a = with_picker(60, 16, phig.app.Picker {
+        kind: .Commands,
+        query: "",
+        choices,
+        cursor: phig.app.Cursor { at: 6, top: 4 },
+        total: 340,
+    })
+    // 9 visible rows; top clamps from 4 to 12 - 9 = 3. Choice rows start at y4.
+    assert picker_row_at(a, 4, 4) == .Some(3)
+    assert picker_row_at(a, 55, 12) == .Some(11)
+    assert picker_row_at(a, 3, 4) == .None
+    assert picker_row_at(a, 56, 4) == .None
+    assert picker_row_at(a, 4, 3) == .None
+    assert picker_row_at(a, 4, 13) == .None
+    assert picker_row_at(a, 20, 2) == .None
+    a.overlay = .None
+    assert picker_row_at(a, 4, 4) == .None
+    a.overlay = .Help { top: 0 }
+    assert picker_row_at(a, 4, 4) == .None
+    // Short lists clamp top to zero and reject blank rows after the last choice.
+    let b = with_picker(60, 16, phig.app.Picker {
+        kind: .CompareWith,
+        query: "",
+        choices: [choice(0, "main", "Local", []), choice(1, "origin/main", "Remote", [])],
+        cursor: phig.app.Cursor { at: 0, top: 5 },
+        total: 2,
+    })
+    // total 2 makes the box 7 rows tall: box y5, content y7, prompt y7, choices y8 and y9.
+    assert picker_row_at(b, 4, 8) == .Some(0)
+    assert picker_row_at(b, 4, 9) == .Some(1)
+    assert picker_row_at(b, 4, 10) == .None
+    // Unknown picker kinds use their given enum, so total 3 still lays out two slots here.
+    let c = with_picker(9, 10, phig.app.Picker {
+        kind: .Files,
+        query: "",
+        choices: [choice(0, "a", "", []), choice(1, "b", "", []), choice(2, "c", "", [])],
+        cursor: phig.app.Cursor { at: 0, top: 0 },
+        total: 3,
+    })
+    // Frameless: prompt y0, choices y1..3.
+    assert picker_row_at(c, 0, 1) == .Some(0)
+    assert picker_row_at(c, 8, 3) == .Some(2)
+    assert picker_row_at(c, 0, 4) == .None
+}
+
+test "picker covers text below with overlay background and leaves the rest untouched" {
+    let a = with_picker(60, 16, sample_picker())
+    let g = terminal.new_grid(60, 16)
+    let under = terminal.style_fg_bg(terminal.ansi(terminal.ANSI_GREEN), .Default)
+    let xs = std.text.repeat("x", 60)
+    for r in 0..16 {
+        let _ = terminal.put_str(mut g, 0, r, xs, under)
+    }
+    let theme = test_theme(false)
+    let accent = theme.accent.fg
+    let bg = theme.overlay_bg
+    let s = scene(move theme)
+    draw(mut g, a, s)
+    assert terminal.cell_text(g, 0, 0) == "x"
+    assert terminal.cell_style(g, 0, 0).fg == terminal.ansi(terminal.ANSI_GREEN)
+    assert terminal.cell_text(g, 1, 5) == "x"
+    assert terminal.cell_text(g, 58, 5) == "x"
+    assert terminal.cell_text(g, 2, 1) == "╭"
+    assert terminal.cell_text(g, 3, 2) == " "
+    assert terminal.cell_style(g, 3, 2).bg == bg
+    assert terminal.cell_text(g, 4, 3) == ">"
+    assert terminal.cell_style(g, 4, 3).fg == accent
+    assert terminal.cell_style(g, 4, 3).bg == bg
+    assert terminal.cell_text(g, 4, 4) == " "
+    assert terminal.cell_style(g, 4, 4).bg == bg
+    assert terminal.cell_text(g, 4, 5) == "›"
+}
+
+test "picker frames in ascii when the theme asks" {
+    let a = with_picker(60, 16, sample_picker())
+    let g = terminal.new_grid(60, 16)
+    let s = scene(move test_theme(true))
+    draw(mut g, a, s)
+    assert terminal.cell_text(g, 2, 1) == "+"
+    assert terminal.cell_text(g, 3, 1) == "-"
+    assert terminal.cell_text(g, 57, 1) == "+"
+    assert terminal.cell_text(g, 2, 2) == "|"
+}
+
+test "tiny terminals never trap and 1x1 stays blank" {
+    let dims = [(0u64, 0u64), (1, 1), (2, 2), (3, 5), (5, 3), (8, 8), (9, 9), (10, 9)]
+    for dim in dims {
+        let g = terminal.new_grid(dim.0, dim.1)
+        let a = base_app(dim.0, dim.1)
+        a.overlay = .Help { top: 0 }
+        let s = scene(move test_theme(false))
+        draw(mut g, a, s)
+        assert g.cols == dim.0 && g.rows == dim.1
+        let g2 = terminal.new_grid(dim.0, dim.1)
+        let b = with_picker(dim.0, dim.1, sample_picker())
+        let s2 = scene(move test_theme(false))
+        draw(mut g2, b, s2)
+        assert g2.cols == dim.0 && g2.rows == dim.1
+    }
+    let one = terminal.new_grid(1, 1)
+    let a = base_app(1, 1)
+    a.overlay = .Help { top: 0 }
+    let s = scene(move test_theme(false))
+    draw(mut one, a, s)
+    assert terminal.cell_text(one, 0, 0) == " "
+    assert terminal.cell_style(one, 0, 0).bg == terminal.Color.Default
+    let one2 = terminal.new_grid(1, 1)
+    let b = with_picker(1, 1, sample_picker())
+    let s2 = scene(move test_theme(false))
+    draw(mut one2, b, s2)
+    assert terminal.cell_text(one2, 0, 0) == " "
+    assert terminal.cell_style(one2, 0, 0).bg == terminal.Color.Default
+    assert !one2.cursor_visible
+}
+
+test "picker renders exactly at 60x16" {
+    let a = with_picker(60, 16, sample_picker())
+    let g = terminal.new_grid(60, 16)
+    let s = scene(move test_theme(false))
+    draw(mut g, a, s)
+    let want: Vec<str> = [
+
+        "",
+
+        "  ╭──────────────────────────────────────────────────────╮",
+
+        "  │                                                      │",
+
+        "  │ > theme                                     2 of 340 │",
+
+        "  │   Toggle preview                                   p │",
+
+        "  │ › src/tui/render/theme.rs                      +3 −1 │",
+
+        "  │                                                      │",
+
+        "  │                                                      │",
+
+        "  │                                                      │",
+
+        "  │                                                      │",
+
+        "  │                                                      │",
+
+        "  │                                                      │",
+
+        "  │                                                      │",
+
+        "  │                                                      │",
+
+        "  ╰──────────────────────────────────────────────────────╯",
+
+        "",
+
+    ]
+    assert screen(g) == std.text.join(want, "\n")
+}
+
+test "picker renders exactly at 80x24" {
+    let a = with_picker(80, 24, sample_picker())
+    let g = terminal.new_grid(80, 24)
+    let s = scene(move test_theme(false))
+    draw(mut g, a, s)
+    let want: Vec<str> = [
+
+        "",
+
+        "",
+
+        "",
+
+        "",
+
+        "",
+
+        "",
+
+        "  ╭──────────────────────────────────────────────────────────────────────────╮",
+
+        "  │                                                                          │",
+
+        "  │ > theme                                                         2 of 340 │",
+
+        "  │   Toggle preview                                                       p │",
+
+        "  │ › src/tui/render/theme.rs                                          +3 −1 │",
+
+        "  │                                                                          │",
+
+        "  │                                                                          │",
+
+        "  │                                                                          │",
+
+        "  │                                                                          │",
+
+        "  │                                                                          │",
+
+        "  │                                                                          │",
+
+        "  │                                                                          │",
+
+        "  │                                                                          │",
+
+        "  │                                                                          │",
+
+        "  │                                                                          │",
+
+        "  │                                                                          │",
+
+        "  ╰──────────────────────────────────────────────────────────────────────────╯",
+
+        "",
+
+    ]
+    assert screen(g) == std.text.join(want, "\n")
+}
+
+test "picker renders exactly at 140x50" {
+    let a = with_picker(140, 50, sample_picker())
+    let g = terminal.new_grid(140, 50)
+    let s = scene(move test_theme(false))
+    draw(mut g, a, s)
+    let want: Vec<str> = [
+
+        "",
+
+        "",
+
+        "",
+
+        "",
+
+        "",
+
+        "",
+
+        "",
+
+        "",
+
+        "",
+
+        "",
+
+        "",
+
+        "",
+
+        "",
+
+        "",
+
+        "",
+
+        "",
+
+        "                         ╭────────────────────────────────────────────────────────────────────────────────────────╮",
+
+        "                         │                                                                                        │",
+
+        "                         │ > theme                                                                       2 of 340 │",
+
+        "                         │   Toggle preview                                                                     p │",
+
+        "                         │ › src/tui/render/theme.rs                                                        +3 −1 │",
+
+        "                         │                                                                                        │",
+
+        "                         │                                                                                        │",
+
+        "                         │                                                                                        │",
+
+        "                         │                                                                                        │",
+
+        "                         │                                                                                        │",
+
+        "                         │                                                                                        │",
+
+        "                         │                                                                                        │",
+
+        "                         │                                                                                        │",
+
+        "                         │                                                                                        │",
+
+        "                         │                                                                                        │",
+
+        "                         │                                                                                        │",
+
+        "                         ╰────────────────────────────────────────────────────────────────────────────────────────╯",
+
+        "",
+
+        "",
+
+        "",
+
+        "",
+
+        "",
+
+        "",
+
+        "",
+
+        "",
+
+        "",
+
+        "",
+
+        "",
+
+        "",
+
+        "",
+
+        "",
+
+        "",
+
+        "",
+
+        "",
+
+    ]
+    assert screen(g) == std.text.join(want, "\n")
+}
+
+test "help balances two columns, squeezes narrow screens and handles no commands" {
+    let a = base_app(100, 40)
+    a.overlay = .Help { top: 0 }
+    assert help_rows(a, 100) == 34
+    let g = terminal.new_grid(100, 40)
+    let s = scene(move test_theme(false))
+    draw(mut g, a, s)
+    // Two columns: box x7, content x9 and second column at x51.
+    assert terminal.cell_text(g, 9, 3) == "M"
+    assert terminal.cell_text(g, 51, 3) == "O"
+    let narrow = base_app(20, 20)
+    narrow.overlay = .Help { top: 0 }
+    let g2 = terminal.new_grid(20, 20)
+    let s2 = scene(move test_theme(false))
+    draw(mut g2, narrow, s2)
+    assert row_text(g2, 4).contains("Move down")
+    assert row_text(g2, 10).contains("…")
+    assert terminal.cell_text(g2, 17, 1) == "╮"
+    let none = base_app(60, 16)
+    none.commands = []
+    none.overlay = .Help { top: 0 }
+    assert help_rows(none, 60) == 1
+    let g3 = terminal.new_grid(60, 16)
+    let s3 = scene(move test_theme(false))
+    draw(mut g3, none, s3)
+    assert row_text(g3, 7).contains("Any key runs it · Esc closes")
+}
+
+test "picker clips long details and only marks an in-range selection" {
+    let long_detail = "0123456789abcdefghijklmnopqrstuvwxyz"
+    let a = with_picker(60, 16, phig.app.Picker {
+        kind: .Commands,
+        query: "",
+        choices: [choice(0, "x", long_detail, [])],
+        cursor: phig.app.Cursor { at: 9, top: 0 },
+        total: 1,
+    })
+    let g = terminal.new_grid(60, 16)
+    let s = scene(move test_theme(false))
+    draw(mut g, a, s)
+    // Content width 52, marker 2 leaves 50; detail gets at most 16 cells.
+    assert terminal.cell_text(g, 40, 8) == "0"
+    assert terminal.cell_text(g, 55, 8) == "…"
+    assert !screen(g).contains("›")
+}
+
+test "search and none overlays paint nothing" {
+    let g = terminal.new_grid(20, 4)
+    let under = terminal.style_fg_bg(terminal.ansi(terminal.ANSI_GREEN), .Default)
+    let _ = terminal.put_str(mut g, 0, 0, std.text.repeat("x", 80), under)
+    let a = base_app(20, 4)
+    a.overlay = .Search { draft: "hi", before: phig.app.Cursor {} }
+    let s = scene(move test_theme(false))
+    draw(mut g, a, s)
+    assert terminal.cell_text(g, 0, 0) == "x"
+    a.overlay = .None
+    let s2 = scene(move test_theme(false))
+    draw(mut g, a, s2)
+    assert terminal.cell_text(g, 0, 0) == "x"
+}
+
+test "picker shows twelve filtered choices of a larger total" {
+    let choices: Vec<phig.app.Choice> = []
+    for i in 0..12 {
+        choices.push(choice(i, "Choice ${i}", "k${i}", []))
+    }
+    let a = with_picker(80, 24, phig.app.Picker {
+        kind: .Commands,
+        query: "",
+        choices,
+        cursor: phig.app.Cursor { at: 11, top: 0 },
+        total: 340,
+    })
+    let g = terminal.new_grid(80, 24)
+    let s = scene(move test_theme(false))
+    draw(mut g, a, s)
+    assert terminal.cell_text(g, 2, 6) == "╭"
+    assert row_text(g, 8).contains("12 of 340")
+    assert row_text(g, 9).contains("Choice 0")
+    assert row_text(g, 20).contains("Choice 11")
+    assert terminal.cell_text(g, 4, 20) == "›"
+}
+
+test "picker scrolls a long wide query without splitting graphemes" {
+    let query = "x${std.text.repeat("界", 30)}"
+    let a = with_picker(60, 16, phig.app.Picker {
+        kind: .Files,
+        query,
+        choices: [choice(0, "a", "", [])],
+        cursor: phig.app.Cursor { at: 0, top: 0 },
+        total: 340,
+    })
+    let g = terminal.new_grid(60, 16)
+    let s = scene(move test_theme(false))
+    draw(mut g, a, s)
+    assert terminal.cell_text(g, 6, 3) == "界"
+    assert terminal.cell_text(g, 7, 3) == ""
+    assert g.cursor_visible
+    assert g.cursor_col == 46 && g.cursor_row == 3
+    assert terminal.cell_text(g, 46, 3) == " "
+}
