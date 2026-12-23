@@ -977,12 +977,12 @@ priv fn commit_prefix_end(raw: [u8]) -> Option<u64> {
 priv fn load_commit_together(c: phig.git.Client, repo: phig.domain.Repository, target: str, stop: () -> bool) -> Option<phig.git.Loaded> needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
     let args: Vec<std.bytes.Bytes> = commit_combined_args(c, target)
     let limit: u64 = if c.patch_bytes > std.u64.MAX - c.output_bytes { std.u64.MAX } else { c.patch_bytes + c.output_bytes }
-    let out: phig.git.process.Output = run_git(c, root_cwd(repo), args, limit, "open the commit", stop) catch { _ => return Option.None }
+    let out: phig.git.process.Output = run_git(c, root_cwd(repo), args, limit, "open the commit", stop) catch { phig.git.Failure { .. } => return Option.None }
     if out.code != 0 || out.truncated { return Option.None }
     let raw: [u8] = out.stdout.view_of()
     let .Some(prefix_end) = commit_prefix_end(raw) else { return Option.None }
     if prefix_end > c.output_bytes { return Option.None }
-    let commit: phig.domain.Commit = phig.git.parse.commit(raw[0..prefix_end]) catch { _ => return Option.None }
+    let commit: phig.domain.Commit = phig.git.parse.commit(raw[0..prefix_end]) catch { phig.git.parse.Bad { .. } => return Option.None }
     let rest_at: u64 = if prefix_end < raw.len() && raw[prefix_end] == '\n' { prefix_end + 1u64 } else { prefix_end }
     let patch: [u8] = raw[rest_at..]
     if patch.len() > c.patch_bytes { return Option.None }

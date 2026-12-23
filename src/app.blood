@@ -192,4 +192,3 @@ pub fn App.commit_at(a: App, row: u64) -> Option<u64> {
 pub fn App.doc(a: App) -> Option<view phig.doc.Doc> {
     if a.docs.is_empty() { .None } else { .Some(a.docs[a.docs.len() - 1]) }
 }
-
