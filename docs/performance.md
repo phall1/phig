@@ -1,185 +1,97 @@
 # Performance
 
-Phig keeps Git work off the terminal thread, bounds queues and captured output,
-and loads history incrementally. Performance claims come from the committed
-fixture and standard-library harness rather than a developer's changing checkout.
+Phig keeps Git work off the terminal thread. Measurements below come from the
+repository's benchmark harness, a 1,000-commit fixture, and the same host for
+both binaries. They are one local comparison, not portable latency claims.
 
-## Release benchmark
+## Method
 
-### 1.10.0 candidate
+`scripts/benchmark.py` uses only the Python standard library. It creates or
+validates the fixture with `scripts/make-benchmark-repo.sh` (1,000 commits
+across 100 paths, fixture version 2), then measures each named binary in one
+pass:
 
-On 2026-12-20, Apple Silicon macOS 27.0.1, Rust 1.88.0, Git 2.56.1, a
-development build of 1.10.0 (release profile, based on `7eea51b`, before
-final review fixes) was compared with Homebrew 1.9.0. On a real 6,364-commit
-checkout at `cfa9a5cdb`, ten alternating launches per binary measured from
-process start to the first eight characters of the tip ID at 100×28:
+1. **Warm snapshot.** Three warmup calls to
+   `<binary> --repo <fixture> snapshot log`, then 20 timed subprocess runs. The
+   reported number is wall time for the whole process, including startup, Git,
+   and writing one JSON snapshot.
+2. **First useful frame.** Ten launches of
+   `<binary> --repo <fixture> --no-config --no-alt-screen` in a real
+   pseudo-terminal sized to 100 by 28, with `TERM=xterm-256color` and
+   `NO_COLOR=1`. Timing starts before the child spawn and stops when the
+   terminal stream first contains the fixture's short `HEAD` ID (the first
+   rendered history row). The harness then sends `q`, reaps the process, and
+   checks exit 0. The reported number is process start to first useful frame.
+3. **Peak RSS.** `wait4` resource usage for each launched process, normalized
+   from Linux KiB or Darwin bytes to MiB; the table reports the largest of the
+   ten samples.
+4. **Binary size.** File size in bytes, shown in MiB.
+5. **Gates.** The harness passes when warm snapshot p95 is at most 500 ms,
+   first-frame p95 is at most 1000 ms, and binary size is at most 15 MiB.
 
-| First useful history frame | Median | p95 |
-| --- | ---: | ---: |
-| 1.9.0 | 314.5 ms | 419.9 ms |
-| 1.10.0 candidate | 156.6 ms | 230.6 ms |
+`--json` prints the full record: source commit and dirty state, fixture commit
+and counts, platform, machine, Python, Git version, per-binary percentiles, and
+the gate result. Percentiles are nearest-rank with ceiling rounding.
 
-The synthetic 1,000-commit release fixture (`4130afd`) also passed the standard
-20 snapshot / 10 PTY gate: 156.5 ms snapshot p95, 199.8 ms PTY p95, 2.94 MiB
-binary. Host load varies; compare alternating runs on the same checkout.
+### Commands
 
-`diff_review_benchmark` exercises terminal-owned indexes in all four
-combinations of unified/split and full/changes-only. On the 102,000-line
-fixture, median move and paint time was 0.13–0.15 ms across those modes
-(200 samples each at 140×40). This measures the reducer and test backend;
-terminal display, input scheduling and Git latency are outside the timer.
-
-### ratcn migration
-
-On Apple Silicon macOS, Rust 1.88.0 and Git 2.56.0, the optimized builds at
-`4323d17` and `8436983` were measured on the same 1,000-commit, 100-path fixture
-(`4130afd`). Startup samples were interleaved between the binaries: 20 warm
-snapshots and 10 PTY launches per binary. The rendering probes below used 40
-samples at 120×28. These are same-host measurements, not portable latency claims.
-
-| Metric | Before p95 | After p95 |
-| --- | ---: | ---: |
-| Warm snapshot | 775.364 ms | 278.658 ms |
-| First useful PTY frame | 746.375 ms | 170.555 ms |
-| 50k commits, cached navigation and paint | 2.340 ms | 0.111 ms |
-| 50k paths, uncached fuzzy ranking | 16.816 ms | 7.511 ms |
-| 50k paths, cached picker movement and paint | 3.578 ms | 0.546 ms |
-
-The release binary grew from 2.714 to 2.826 MiB; measured peak PTY RSS stayed
-around 8.5 MiB. The candidate passed all release gates. The synthetic fixture
-took 26.69 s to generate with per-commit Git invocations and 0.15 s with one
-`git fast-import` on the same host. CI now builds and benchmarks the release
-alongside the test matrix, with the benchmark still required by `Quality`.
-
-To benchmark an already-built binary, add
-`--skip-build --binary /path/to/phig --binary-source REV` to the Python harness.
-
-### Cached interaction probe
+Build the candidate with the pinned compiler, then run the benchmark:
 
 ```sh
-MACOSX_DEPLOYMENT_TARGET=12.0 cargo test --release --lib interaction_benchmark -- --ignored --nocapture
+B=$(scripts/toolchain.sh)
+"$B" build phig.main -o target/release/phig
+python3 scripts/benchmark.py \
+  --repository /tmp/phig-benchmark \
+  --commits 1000 \
+  --binary blood=target/release/phig \
+  --binary baseline=/home/phall/.cache/phig-blood/rust-target/release/phig \
+  --json
 ```
 
-This opt-in probe builds 50,000 commits (25,000 independent tips followed by
-their roots) and 50,000 changed paths. It reports 40-sample p50/p95 times for a
-fresh history graph plus frame, cached navigation plus frame, uncached fuzzy
-ranking, and cached file-picker movement plus frame. Frames use Ratatui's
-120×28 test backend. The first optimized test build can take several minutes;
-normal `just check` skips this probe.
+The benchmark regenerates the fixture at `--repository` when it is absent or
+does not match its recorded metadata; `--commits` controls its size. To measure
+another binary, repeat `--binary NAME=PATH`; the first binary is the comparison
+baseline in the JSON's `comparisons` array. `scripts/benchmark.sh` is a small
+wrapper around the same script, and `just bench` builds `target/release/phig`
+first and runs it.
 
-The fresh/cached comparison measures this implementation with and without cache
-reuse. It is a rendering/ranking CPU measurement, not end-to-end terminal input
-latency or a comparison against an older release. Graphs retain a computed
-prefix for the terminal session and clear on history replacement, scope changes,
-or lane-width changes. File matches are retained only while their overlay is
-open and refresh when the active patch or query changes. Borrowed file metadata
-is compared before reuse so direct mutations through the public `App` fields
-cannot leave stale paths or jump anchors; unchanged entries avoid allocation
-and fuzzy scoring.
+## Measured comparison
 
-On 2026-09-07, the final Rust 1.88.0 optimized build on the Apple Silicon macOS
-development host, including public-mutation cache validation, produced:
+Measured on 2026-12-23 on one Linux x86-64 host (`Linux-7.0.0-1022-gcp-x86_64-with-glibc2.43`),
+Git 2.53.0, Python 3.14.4. Candidate: phig 2.0.0 built from commit
+`5f4454d27c5a2e58dae403a04fab2ca80842a3f4` with the pinned Blood compiler,
+binary SHA-256 `a646eea2bb30626ce22652664cfc91fe1aa15cf2ae3cff3dff5ca1ac1b489dde`.
+Baseline: phig 1.10.0 release binary at
+`/home/phall/.cache/phig-blood/rust-target/release/phig`, SHA-256
+`41c49b1f32240363ac82e8a78e54c49ab002044edfc658db4e49f952ff600b32`.
+Fixture: 1,000 commits over 100 paths at commit
+`4130afd3e952b67a142d2b809970a421b517c0e3`. Each binary had 20 warm snapshot
+samples and 10 PTY samples.
 
-| Probe | p50 | p95 |
+| Metric | phig 2.0.0 (candidate) | phig 1.10.0 (baseline) |
 | --- | ---: | ---: |
-| 50k commits, fresh graph + frame | 12.415 ms | 12.922 ms |
-| 50k commits, cached navigation + frame | 0.157 ms | 0.165 ms |
-| 50k files, uncached `srcrs` ranking | 18.460 ms | 25.134 ms |
-| 50k files, cached movement + frame | 0.641 ms | 0.671 ms |
+| Warm snapshot p50 | 13.631 ms | 19.485 ms |
+| Warm snapshot p95 | 14.231 ms | 29.512 ms |
+| First useful frame p50 | 20.970 ms | 18.347 ms |
+| First useful frame p95 | 37.332 ms | 43.641 ms |
+| Release binary size | 2.916 MiB | 3.481 MiB |
+| Peak RSS, largest of 10 PTY samples | 22.953 MiB | 24.953 MiB |
 
-These are not portable timing gates or claimed speedups over the previous
-release. Both cached p95 values were below the 16 ms cached-interaction target.
-Typing a new query still pays the ranking cost; arrow movement and redraw reuse
-it. An earlier run under heavy host contention was much slower; these final
-numbers supersede that run.
+Both binaries met the harness gates (snapshot p95 at most 500 ms, first-frame
+p95 at most 1000 ms, size at most 15 MiB). The candidate had lower snapshot
+times, lower first-frame p95, and a smaller binary; its first-frame p50 was
+2.623 ms higher than the baseline in this run. The harness measures the two
+binaries one after the other rather than alternating them, and each metric came
+from a single run, so small differences are within host and cache variation.
 
-### Startup and machine snapshots
+## What these numbers cover
 
-Functional PTY readiness checks keep five-second defaults in CI. If the host is
-busy enough that the installed release also misses that deadline, an explicit
-local override avoids mistaking host contention for an application regression:
-
-```sh
-PHIG_TEST_READINESS_MULTIPLIER=3 NEXTEST_TEST_THREADS=2 MACOSX_DEPLOYMENT_TARGET=12.0 just check
-```
-
-Only readiness waits are extended; cancellation/cleanup assertions and the
-release performance gates below retain their normal bounds. On assertion
-failure, PTY guards kill the test process group and reap its direct child.
-
-```sh
-scripts/benchmark.sh /tmp/phig-benchmark 1000 --json
-```
-
-The fixture contains 1,000 commits distributed across 100 paths. The Python
-standard-library harness builds the locked release binary, warms the deterministic
-`snapshot log` path, and records:
-
-- 20 warm snapshot samples with p50/p95;
-- 10 real PTY launches from process start to the first frame containing the
-  newest commit, with p50/p95;
-- release binary bytes/MiB;
-- per-process peak RSS for each PTY-launched phig via `wait4`;
-- source and fixture commits, source dirty state, platform, architecture, Git
-  and Python versions, and sample counts.
-
-The local release command fails if warm snapshot p95 exceeds 500 ms, PTY
-first-useful-frame p95 exceeds 1,000 ms, or the release binary exceeds 15 MiB.
-Shared CI runners use a 1,000/1,500 ms regression envelope with five samples to
-absorb noisy virtualization and cold ephemeral disks; `just release-check` runs
-the stricter full 20/10 gate. The PTY metric is a real rendered history frame,
-not terminal setup alone.
-
-The harness captures each PTY phig process with `wait4`, normalizes Darwin bytes
-and Linux KiB to MiB, and reports the largest sample. It is still reported rather
-than gated because allocator and OS accounting differ across platforms.
-
-## 1.1.0 release-candidate measurement
-
-This result compares the clean `c997d17` candidate with the installed 1.0.0
-release on the same fixture and host, using 30 warm snapshots and 20 real-PTY
-samples for each binary:
-
-| Metric | 1.0.0 | 1.1.0 | Change |
-| --- | ---: | ---: | ---: |
-| warm snapshot p50 | 210.139 ms | 240.276 ms | +14.3% |
-| warm snapshot p95 | 258.415 ms | 281.480 ms | +8.9% |
-| first useful frame p50 | 231.043 ms | 223.231 ms | -3.4% |
-| first useful frame p95 | 296.167 ms | 317.436 ms | +7.2% |
-| release binary | 2.153 MiB | 2.332 MiB | +8.3% |
-| representative peak RSS | 8.156 MiB | 8.172 MiB | +0.2% |
-
-The fixture was `90ec4a2d04ceddab52d3a7a8e032d714a54a0d63` with
-1,000 commits and 100 paths on Apple Silicon macOS 26.5.1 using Git 2.55.0 and
-Python 3.14.7. Both binaries were measured consecutively under the same elevated
-host load; the comparison remains within the 15% latency and 10% binary-size
-budgets, and the candidate remains comfortably inside every absolute release
-gate. Earlier isolated candidate runs measured 129–139 ms snapshot p95 and
-154–155 ms PTY p95, illustrating why the release decision uses a paired run
-rather than comparing unrelated host conditions.
-
-## 1.0.0 release-candidate measurement
-
-This result is from the clean release candidate at commit
-`ecaf54b1673d997fc5034698b2586b7bcc123430`, not from a published tag. It was
-measured on 2026-08-19 with Apple M4 Pro/arm64, macOS 26.5.1, Git 2.55.0, Python
-3.14.7, and fixture commit `7b46e04b7727121e1369ba05c6f223822c4d6ab5`:
-
-```text
-warm snapshot, 20 samples:       p50 133.609 ms  p95 139.570 ms
-PTY first useful frame, 10:      p50 162.799 ms  p95 166.430 ms
-release binary:                  2.316 MiB (2,428,960 bytes)
-representative phig peak RSS:    9.125 MiB
-```
-
-The measured release gates passed. Replace or supplement this record with the
-exact tag commit after publication; do not silently relabel candidate evidence
-as tagged-release evidence.
-
-## Targets not yet claimed
-
-The 150 ms first-useful-frame architectural target, cached key-to-paint latency,
-idle CPU, cancellation latency, and a 100,000-commit/10,000-path stress fixture
-remain unmeasured optimization goals. They are explicitly not 1.0 release claims
-or blockers. Any future claim must record the fixture, exact commit, platform,
-cache state, sample count, and measurement method together.
+- Warm snapshot measures a complete CLI process writing `phig snapshot log` for
+  the fixture.
+- First useful frame measures process startup, terminal setup, initial Git
+  history load, and delivery of the first rendered history row to the PTY.
+- Peak RSS is the maximum reported by `wait4` across the sampled PTY processes.
+- They do not measure interactive navigation latency, diff painting on large
+  patches, very large histories, idle CPU, memory under a 100,000-commit stress
+  fixture, or behavior on other hardware and operating systems. No such targets
+  are claimed here.

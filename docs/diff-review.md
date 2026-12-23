@@ -1,149 +1,136 @@
-# Diff review experience
+# Diff review
 
-## Summary
+Patches are the main reading surface in phig. The goal is to keep changed files
+scannable and the current hunk readable without losing the commit, file, or
+position you came from.
 
-Make patches easy to read and changed files easy to explore, with reversible
-navigation that retains the original commit, selection, and patch position.
-Design references: [Pierre](https://diffs.com/),
-[OpenCode](https://opencode.ai/v2/docs/cli/config#diffs),
-[Hunk](https://hunk.dev/), [SeenDiff](https://seendiff.com/), and
-[Tern](https://github.com/stencil-hq/tern).
+## What a patch shows
 
-## Behavior
+- Every changed file opens with a banner row. It has a fold glyph (`▾` or `▸`,
+  `v` or `>` in ASCII), a change badge (`A`, `D`, `M`, `R`, `C`, `T`), the path
+  (renames show `old → new`), and right-aligned `+N −M` counts. Git's `index`,
+  `---`, and `+++` headers are replaced by this banner.
+- A commit or comparison with more than one file lists file stat rows before
+  the patch: change badge, path, counts, and a ten-cell bar scaled to the
+  largest change in the document. The summary row above reads
+  `N files changed  +X −Y` (singular for one file).
+- Unified patches have old and new line-number gutters, sized to the largest
+  line number in the diff, then a sign column with `+` or `-`, then the line
+  text without Git's leading patch sign. Context lines have no sign. Hunk
+  headers read `line N` followed by the enclosing scope parsed from Git's
+  `@@ ... @@` header.
+- Mode changes, rename similarity, binary markers, and `\ No newline at end of
+  file` stay visible as muted note rows.
+- Removed and added lines in a replaced run get changed-word emphasis when the
+  two lines are similar enough. Unrelated additions and deletions keep
+  whole-line styling. Emphasis works in unified and side-by-side layouts and in
+  monochrome themes.
+- Side-by-side layout puts removed and context on the left and added and
+  context on the right, with one divider column. Removed lines pair with the
+  following added lines by position; either side is blank when the run lengths
+  differ. Added and removed sides keep quiet row backgrounds, and changed words
+  get a stronger background in color themes or bold/underline in monochrome.
+- While the cursor is inside a file and its banner scrolls off the top, the
+  banner remains as a sticky first row.
+- Binary files, empty files, empty diffs, and truncated output explain
+  themselves in words: `Binary file, <size>`, `Empty file`, `No changes`, `No
+  changed files`, `diff truncated at configured limit`, or `file truncated at
+  configured limit`.
 
-1. Each file opens with a one-row banner: its change badge (`A`/`D`/`M`/`R`),
-   path (`old → new` for renames), a quiet rule, and `+N -M` counts. The banner
-   replaces Git's `index`, `---`, and `+++` rows, which restate it; scrolling
-   and search targets on those rows land on the next drawn row. Mode changes,
-   similarity, binary notes, and `\ No newline` stay visible in the content
-   column. Unified patches show subdued old/new line numbers, sized to the
-   patch's largest line number, beside explicit `+`/`-` signs; hunk headers
-   keep the range quiet and the enclosing function readable. Replacement lines
-   emphasize their differing span; unrelated additions/deletions remain
-   whole-line changes. Unicode stays intact, and monochrome retains signs and
-   emphasis. Scrolling stops once the final page is full.
-2. `T` opens a changed-file tree for the active patch. It reads like a file
-   browser: box-drawing guides (`├`/`└`/`│`) mark nesting, directories sort
-   first (then files, case-insensitively) with every subtree kept contiguous
-   for folding, file rows carry a change badge (`A`/`D`/`M`/`R`), and
-   addition/deletion counts sit in right-aligned columns instead of trailing
-   text. A footer shows the selected full path and counts. The current file is
-   selected on open. This is a temporary review surface, available from any
-   loaded diff.
-3. `j`/`k`, arrows, paging, and first/last navigate the tree. `Left` collapses a
-   directory or goes to its parent; `Right` expands it. `-` folds and `+`
-   unfolds every directory. `Enter` toggles a directory or opens a file. On wide
-   terminals a file selection previews its patch; narrow terminals show the tree
-   alone until the file is opened.
-4. `Esc` cancels tree browsing and restores the exact original patch position.
-   Opening a file retains its chosen position and expands the patch when needed.
-   Opening the tree again selects that file. Existing `f` fuzzy search remains
-   available after leaving the tree; overlays do not stack.
-5. Fullscreen patches retain file/hunk location and show Git's hunk scope when
-   space permits. `J`/`K` step through history without closing the patch.
-   `Tab`/`Shift-Tab` move between
-   files in every dominant diff, including expanded previews and comparisons.
-   Expanding/restoring, tree browsing, and file/hunk jumps issue no Git requests.
-6. Empty diffs explain why there is no tree. Binary, rename, mode-only, and
-   truncated patches keep Git's metadata; paths retain byte identity. Incoming
-   patch replacements dismiss stale tree snapshots. Change badges derive from
-   diff header paths, so renames and deletions keep their kind in the tree.
-7. `S` switches unified/side-by-side presentation without changing the source
-   anchor. Split view pairs equally sized replacement runs and shows context on
-   both sides. Below 100 patch-pane columns it falls back to unified; widening
-   restores split. Movement and paging advance visual rows in the effective mode.
-8. `w` hides unchanged context in either layout without changing the source
-   anchor or asking Git for a new patch. File headers, hunk ranges, and patch
-   notes remain visible. Searching can reveal a hit in hidden context; cancelling
-   search restores the original mode and anchor.
+## Moving around a patch
 
-## Implementation and acceptance evidence
+- `j`/`k`, arrows, paging, `g`/`G`, `Home`/`End` move the cursor. Wrapped
+  continuation rows are skipped as cursor stops.
+- `]` and `[` jump to the next and previous hunk. `}` and `{` (also `)` and
+  `(`) jump to the next and previous file banner. `f` opens a fuzzy picker of
+  changed files and jumps to the chosen file.
+- `Enter` on a file banner folds or unfolds that file. `a` folds the file at the
+  cursor. `-` folds every file and `+` or `=` unfolds every file. Folding keeps
+  the logical cursor anchored in the patch.
+- `T` opens the changed-file tree in the list pane. Directories sort before
+  files, a single-child directory chain is joined (`src/app`), guides show
+  nesting, directories have fold glyphs, and file rows carry change badges.
+  Directory rows show aggregated `+N −M` counts. On wide terminals moving in
+  the tree previews the matching file; `Enter` toggles a directory or opens a
+  file. `Esc` closes the tree and restores the patch position. The tree is
+  available from any document with a diff and performs no Git requests.
+- `S` or `|` toggles side-by-side layout. It stays unified when the document
+  text area has fewer than 100 columns; widening the document or pressing `F`
+  for full width enables it. Changing layout preserves the source anchor.
+- `w` hides unchanged context lines. Each hidden context run becomes one row
+  such as `… 12 unchanged lines`. Showing context again preserves position.
+  Search does not match inside hidden runs until context is shown.
+- `W` toggles wrapping. Wrapped lines become continuation rows with a
+  continuation arrow before the text. With wrapping off, long lines clip with
+  an ellipsis. Layout changes keep the cursor on the same logical line.
+- `F` gives the document full width so the patch can use the whole terminal.
+  `Esc` or `F` restores the side-by-side layout at 120 columns and wider.
+- `o` opens the whole file at the current line. `b` opens blame for the target
+  file. `H` walks the history of that file. `y` copies the path on a file row or
+  the commit ID elsewhere. `R`/`F5` reloads the document from Git.
+- `/` searches patch text, file paths, hunk headers, notes, metadata, and the
+  commit message in the active document. Hits are highlighted; `n`/`N` move
+  between them. Search state survives movement inside the document.
 
-Presentation-only line indexes are built when patch results enter the reducer;
-they never enter machine JSON or Git records. Cached navigation constructs only
-visible styled rows. `similar` supplies Unicode word refinement, bounded to
-400-byte lines and equally sized adjacent replacement runs. The bound is by
-length rather than a wall-clock deadline, so emphasis is identical on every
-frame and machine. Both sides are refined together on demand; a bounded
-per-patch cache reuses the result across adjacent frames and layouts.
-Ambiguous pairings use whole-line styling. Library calls validate cached
-line kinds, hunk metadata and suppressed header prefixes. On taking ownership
-of an App, the terminal rebuilds any preloaded indexes. From then on only the
-reducer replaces patches and their indexes, so painting skips revalidation.
-The tree snapshots structural metadata on open,
-rebuilds its visible index only on collapse/expand, and paints a viewport slice.
-Entries are laid out as a depth-first preorder (directories first, then files,
-case-insensitively at every level) so a folded directory hides one contiguous
-run; parent lookups and collapse-all/expand-all reuse the same prefix index.
+Comparing two revisions uses the same patch surface. A comparison document
+shows its endpoints, mode (`since they split (merge-base)` or `exactly`), ahead
+and behind counts, merge-base short ID when applicable, file summary, and
+patch. `x` swaps sides; `M` toggles merge-base and exact mode and reloads the
+patch. Working-changes documents reuse the same patch rows; `d` cycles a mixed
+status entry through unstaged, staged, and combined patches.
 
-Verify parser-backed line numbers, Unicode emphasis, replacement bounds, reducer
-open/cancel/refresh behavior, semantic remaps, narrow/wide/monochrome UI buffers,
-and cached large-patch navigation. Run `just check`, review the final diff in a
-fresh context, and record measured complexity and performance evidence.
+## Implementation
 
-### Measured navigation
+- `src/git/patch.blood` parses Git's unified patch bytes into `Diff` records:
+  files with change kind, old/new paths and modes, hunk and line ranges, added
+  and removed counts; hunks with header position and line counts; lines tagged
+  as file header, hunk header, added, removed, context, or metadata. The parser
+  never fails: unknown text becomes metadata rows. A patch cut by the byte limit
+  drops a partial final line and sets `truncated`.
+- `src/doc.blood` turns `Diff` into document rows. `build_diff_rows` walks files
+  and hunks once and emits banners, stats, notes, hunk rows, unified lines,
+  side-by-side pairs, hidden-context rows, and wrapped continuations. It uses
+  the same indices for `file_at`, `hunk_at`, `place`, fold ranges, and anchor
+  resolution, so navigation and selection never rescan the raw patch per row.
+- `src/words.blood` computes changed byte ranges for two lines. It tokenizes into
+  word, whitespace, and single-punctuation runs, checks common prefix and
+  suffix, and uses an LCS table only for the middle. Lines longer than 2000
+  bytes or whose LCS table would exceed 250,000 cells get no word marks. If
+  fewer than 30% of non-space bytes are shared, it returns no marks.
+- `src/view/document.blood` is a pure painter over the document rows and a
+  `terminal.Grid`. Word marks are computed only for a line that belongs to an
+  equal-length removed/added pair within the 400-line run cap; longer runs get
+  whole-line styling instead. Syntax spans come from the `syntax` package
+  through `src/highlight.blood`, with a 256-line bounded lookback to keep
+  multi-line lexer state consistent. Unified, split, source, and blame painting
+  share one text painter for clipping, wrapping, syntax tones, word
+  backgrounds, and search hits.
+- `src/view/lists.blood` paints the changed-file tree from the preorder index in
+  `src/filetree.blood`, so folding a directory hides one contiguous range and
+  redraws use the visible index rather than walking the whole tree.
 
-The changes-only update (`db469c6`) was compared with `35971e8` on Apple
-Silicon macOS, Rust 1.99.1 release builds in separate target directories.
-The fixture contains 102,000 patch rows and 18,000 file headers. The
-140×40 TestBackend probe took 200 move-and-paint samples per mode:
+## Verification
 
-| Operation | Before | After |
-| --- | ---: | ---: |
-| Patch index construction (one sample) | 84.625 ms | 1.637 ms |
-| Unified move + buffer paint (p95) | 0.338 ms | 0.323 ms |
-| Split move + buffer paint (p95) | 0.367 ms | 0.322 ms |
-| Changes-only unified / split (p95) | — | 0.324 / 0.337 ms |
+- `src/git/patch_tests.blood` covers banners, deletions, additions, renames,
+  copies, modes, binary and quoted paths, no-newline notes, truncation,
+  malformed input, monotonic spans, and seeded random mutations.
+- `src/words_tests.blood` covers token boundaries, whitespace gaps, word merges,
+  similarity fallback, length and cell limits, and seeded invariants that marks
+  are ordered and removing marked ranges leaves equal token text.
+- `src/doc_tests.blood` covers unified and split row building, changes-only,
+  folding, wrapping, anchors across relayout, search, places, and seeded random
+  document operations.
+- `src/view/document_tests.blood` asserts exact grid cells and styles for
+  banners, gutters, word marks, split pairs, monochrome, ASCII, wrapping,
+  sticky banners, truncation notices, and search highlights.
+- `tests/e2e/history_tests.blood` drives the real binary in a pseudo-terminal:
+  opening a commit, moving hunks and files, side-by-side at 200 columns,
+  changes-only, full width, file picker, changed-file tree, open-file, blame,
+  and resize.
 
-This measures patch preparation and painting, not Git subprocess or terminal
-transport latency. The large indexing improvement comes from counting each
-file's rows once rather than scanning the file list again for each file.
+Run the relevant checks with:
 
-#### Earlier diff review measurements
-
-Local macOS/Apple Silicon, Rust 1.88 release build, Ratatui TestBackend 140×40,
-102,000 synthetic patch rows with replacements, 200 move-and-paint samples per mode:
-
-| Operation | p50 | p95 |
-| --- | --- | --- |
-| Unified move + buffer paint | 0.584 ms | 0.606 ms |
-| Split move + buffer paint | 0.779 ms | 2.708 ms |
-
-Final validation run: index construction took 1.470 ms. Run with
-`cargo test --release --lib diff_review_benchmark -- --ignored --nocapture`.
-These measure application/buffer work, not terminal transport or end-to-end Git
-latency. File/hunk seeking also no longer allocates a complete anchor vector.
-
-### Complexity and checks
-
-For the changes-only update, Lizard measured footer hint dispatch at **10 → 9**
-with a small patch-specific helper (4). Split-row drawing stayed at **7** and
-shrank from 61 to 38 lines. Unified painting and scrolling each gained one
-decision (**4 → 5** and **3 → 4**, respectively).
-
-Lizard's Rust measurements for the touched navigation/rendering functions:
-
-| Function | Before | After |
-| --- | --- | --- |
-| `seek_diff_anchor` | 5 | 3 |
-| `render_diff_value` | 5 | 6 |
-| `page_rows` | 9 | 9 |
-| `render_split` | new | 2 |
-| `render_split_row` | new | 6 |
-| `update_diff_tree` | 6 | 6 |
-| `collapse` | 4 | 5 |
-| `expand` | 4 | 4 |
-| `render_list` | 4 | 4 |
-| `entry_line` | 5 | 6 |
-| `TreeStatus::of` | new | 3 |
-| `collapse_all` / `expand_all` | new | 3 / 2 |
-| `parent_prefix` | new | 2 |
-| `by_kind` / `flatten` | new | 2 / 4 |
-| `guide_prefix` / `has_sibling_after` | new | 6 / 4 |
-| `status_style` / `footer_line` | new | 4 / 2 |
-
-Rendering is separated into unified, split, source-content styling, and tree
-helpers. New production functions measure at most 6. Validation passes on the
-pinned Rust 1.88 toolchain: `just check` (241 tests plus doc-test check),
-`just security`, real-PTY tree/open/split/restore navigation, and fresh-context
-review with both reported key-handling issues fixed and regression-tested.
+```sh
+just check
+PHIG_BIN="$PWD/target/release/phig" just e2e
+```
