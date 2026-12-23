@@ -916,3 +916,13 @@ test "P on a non-commit and F with nothing to show explain themselves" {
     assert b.notice == "Nothing to show here"
     assert b.docs.is_empty()
 }
+
+test "prepare finds a known commit by parsing the object id once" {
+    let a = started(120, 30)
+    answer(mut a, .History, .History { commits: test_commits(0, 4), more: false })
+    let upper = std.text.ascii_upper_str(test_id(2).hex())
+    a.replace_doc(.Commit { rev: upper, parent: 0, title: "" })
+    let .Some(next) = a.next else { assert false; return }
+    let .Some(known) = next.commit else { assert false; return }
+    assert known.id == test_id(2)
+}
