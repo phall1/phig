@@ -166,10 +166,35 @@ priv fn max_author_width(a: phig.app.App) -> u64 {
     std.num.min(width, AUTHOR_MAX)
 }
 
+priv fn digits_count(v0: u64) -> u64 {
+    let v = v0
+    let digits: u64 = 1
+    while v >= 10 { v /= 10; digits += 1 }
+    digits
+}
+
+/// Display width of [[phig.text.age]] without building the age string.
+priv fn age_width(now: i64, then: i64) -> u64 {
+    let s: u64 = if now > then { (now - then).to_u64() } else { 0 }
+    if s < 60 { return 3 }
+    if s < 3600 { return digits_count(s / 60) + 1 }
+    if s < 86400 { return digits_count(s / 3600) + 1 }
+    let days = s / 86400
+    if days < 14 { return digits_count(days) + 1 }
+    if days < 60 { return digits_count(days / 7) + 1 }
+    if days < 365 { return digits_count(days / 30) + 2 }
+    digits_count(days / 365) + 1
+}
+
+priv fn date_width(commit: phig.domain.Commit, s: phig.view.paint.Scene) -> u64 {
+    if s.dates is .Relative { return age_width(s.now, commit.author.time) }
+    phig.view.paint.width(date_text(commit, s))
+}
+
 priv fn max_age_width(a: phig.app.App, s: phig.view.paint.Scene) -> u64 {
     let width: u64 = 0
     for commit in a.history.commits {
-        width = std.num.max(width, phig.view.paint.width(date_text(commit, s)))
+        width = std.num.max(width, date_width(commit, s))
     }
     let work = a.work()
     if work > 0 { width = std.num.max(width, phig.view.paint.width(count_label(work))) }

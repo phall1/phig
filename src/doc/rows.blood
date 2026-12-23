@@ -5,7 +5,12 @@ namespace phig.doc
 // Building rows
 
 priv fn build_rows(d: Doc) -> Vec<Row> {
-    let rows: Vec<Row> = []
+    let expected: u64 = match d.subject {
+        .File { .. } => d.source.len() + 2,
+        .Blame { .. } => d.blame.len() + 2,
+        _ => d.diff.lines.len() + d.diff.hunks.len() + d.diff.files.len() * 2 + 16,
+    }
+    let rows: Vec<Row> = Vec.with_capacity(expected)
     match d.subject {
         .Commit { .. } => build_commit_rows(d, mut rows)
         .Compare { .. } => build_compare_rows(d, mut rows)

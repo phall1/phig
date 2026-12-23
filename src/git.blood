@@ -26,6 +26,8 @@ pub struct Client {
     pub algorithm: str = "histogram"
     /// `show`, `ignore-all`, `ignore-space-change` or `ignore-eol`.
     pub whitespace: str = "show"
+    /// Sanitized child environment built once per run; `None` builds it for each spawn.
+    pub child_env: Option<Vec<str>> = .None
 }
 
 /// Which side of a working-tree change to show. `All` is HEAD against the working tree.

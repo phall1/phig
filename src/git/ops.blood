@@ -539,9 +539,10 @@ priv fn git_below_minimum(version: str) -> bool {
     patch < 1u64
 }
 
-priv fn git_version(c: phig.git.Client) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { phig.git.Failure } {
+priv fn git_version_args() -> Vec<std.bytes.Bytes> { [arg("--version")] }
+
+priv fn parse_git_version(move out: phig.git.process.Output) -> str fails { phig.git.Failure } {
     let what: str = "check the Git version"
-    let out: phig.git.process.Output = run_git(c, "", [arg("--version")], c.output_bytes, what, { => false })?
     let ok: phig.git.process.Output = require_ok(move out, what)?
     let raw: [u8] = ok.stdout.view_of()
     let n: u64 = if raw.len() > 0u64 && raw[raw.len() - 1u64] == '\n' { raw.len() - 1u64 } else { raw.len() }
@@ -559,6 +560,12 @@ priv fn git_version(c: phig.git.Client) -> str needs { std.sys.Process, std.sys.
         }
     }
     version
+}
+
+priv fn git_version(c: phig.git.Client) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { phig.git.Failure } {
+    let what: str = "check the Git version"
+    let out: phig.git.process.Output = run_git(c, "", git_version_args(), c.output_bytes, what, { => false })?
+    parse_git_version(move out)?
 }
 
 priv fn worktree_probe(bytes: [u8], version: str) -> Option<phig.domain.Repository> {
@@ -839,7 +846,6 @@ pub fn discover(c: phig.git.Client, path: str) -> phig.domain.Repository needs {
             detail: "native Windows is unsupported: use phig under WSL",
         }
     }
-    let version: str = git_version(c)?
     let what: str = "open the repository"
     let probe_args: Vec<std.bytes.Bytes> = [
         arg("rev-parse"),
@@ -852,7 +858,11 @@ pub fn discover(c: phig.git.Client, path: str) -> phig.domain.Repository needs {
         arg("--show-toplevel"),
         arg("--"),
     ]
-    let probe: phig.git.process.Output = run_git(c, path, probe_args, c.output_bytes, what, { => false })?
+    let (version, probe): (str, phig.git.process.Output) =
+        match phig.git.process.run_pair(c, path, git_version_args(), probe_args.view_of(), c.output_bytes, "check the Git version", what) {
+            Option.Some { value: (ver_out, probe_out) } => (parse_git_version(move ver_out)?, probe_out),
+            Option.None => (git_version(c)?, run_git(c, path, probe_args, c.output_bytes, what, { => false })?),
+        }
     if probe.code == 0 && !probe.truncated && probe.stderr.is_empty() {
         match worktree_probe(probe.stdout.view_of(), version) {
             Option.Some { value: repo } => return repo,

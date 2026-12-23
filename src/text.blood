@@ -59,9 +59,19 @@ priv fn scalar_at(b: [u8], i: u64, size: u64) -> u32 {
 }
 
 pub fn visible(bytes: [u8]) -> str {
+    if all_printable_ascii(bytes) {
+        return std.bytes.to_str_ascii(bytes) catch { std.Malformed { .. } => "" }
+    }
     let out = std.bytes.Bytes.with_capacity(bytes.len())
     push_visible(mut out, bytes)
     out.to_str() ?? ""
+}
+
+priv fn all_printable_ascii(bytes: [u8]) -> bool {
+    for b in bytes {
+        if b < 0x20 || b >= 0x7f { return false }
+    }
+    true
 }
 
 /// `bytes` with tabs expanded to the next multiple of `tab`, for source lines.
