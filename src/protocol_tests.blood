@@ -1,0 +1,1226 @@
+/// Protocol encoding, selection and schema-shape tests.
+namespace phig.protocol
+
+test "version envelope matches the checked-in fixture" {
+    provide { std.sys.Host } {
+        let expected: str = std.sys.Fs.read_text("tests/fixtures/version.json")?
+        assert version("1.10.0") == expected.trim()
+        assert version("1.10.0").contains("\"gitMinimum\":\"2.45.1\"")
+    }
+}
+
+priv fn fixture_text(name: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text("tests/fixtures/$name") ?? ""
+}
+
+priv fn p(text: str) -> phig.domain.Path {
+    phig.domain.Path.of(std.bytes.of_str(text))
+}
+
+priv fn oid(hex: str) -> phig.domain.Oid {
+    match phig.domain.Oid.parse(std.bytes.of_str(hex)) {
+        .Some(id) => id
+        .None => { assert false; phig.domain.Oid { len: 20u8, raw: [0u8; 32] } }
+    }
+}
+
+priv fn selection_repo_root() -> phig.domain.Path { p("/repo") }
+
+test "selection envelopes match captured Rust fixtures for every kind" {
+    provide { std.sys.Host } {
+        let head = oid("2e40c42ceec9cc7f94865e007513ddbb0f48b766")
+        let base = oid("b903a89b5dbc1157c3e139871aea385ba72d38f1")
+        let commit = Selection { root: selection_repo_root(), generation: .Some(head), kind: "commit", oid: .Some(head), parent: .Some(base) }
+        assert selection(commit) == fixture_text("snapshots/selection-commit.json").trim()
+
+        let reference = Selection { root: selection_repo_root(), generation: .Some(head), kind: "ref", oid: .Some(head), reference: .Some(p("refs/heads/feature")) }
+        assert selection(reference) == fixture_text("snapshots/selection-ref.json").trim()
+
+        let file = Selection {
+            root: selection_repo_root(), generation: .Some(head), kind: "file", oid: .Some(head), parent: .Some(base),
+            path: .Some(p("file.txt")), old_path: .Some(p("file.txt"))
+        }
+        assert selection(file) == fixture_text("snapshots/selection-file.json").trim()
+
+        let hunk = Selection {
+            root: selection_repo_root(), generation: .Some(head), kind: "hunk", oid: .Some(head), parent: .Some(base),
+            path: .Some(p("file.txt")), old_path: .Some(p("file.txt")),
+            hunk: .Some(HunkLocator { old_start: 1, old_lines: 3, new_start: 1, new_lines: 3 })
+        }
+        assert selection(hunk) == fixture_text("snapshots/selection-hunk.json").trim()
+
+        let line = Selection {
+            root: selection_repo_root(), generation: .Some(head), kind: "line", oid: .Some(base),
+            path: .Some(p("file.txt")),
+            line: .Some(LineLocator { number: 1, original_number: 1 })
+        }
+        assert selection(line) == fixture_text("snapshots/selection-line.json").trim()
+
+        let compare = Selection {
+            root: selection_repo_root(), generation: .Some(head), kind: "compare", oid: .Some(head),
+            compare: .Some(CompareLocator { mode: .MergeBase, base, head, merge_base: .Some(base) })
+        }
+        assert selection(compare) == fixture_text("snapshots/selection-compare.json").trim()
+
+        let minimal = Selection { root: selection_repo_root(), generation: .Some(oid("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")), kind: "commit", oid: .Some(oid("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")) }
+        assert selection(minimal) == fixture_text("selection.json").trim()
+        assert Selection.oid(minimal) == .Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+        assert Selection.oid(Selection { root: selection_repo_root(), kind: "commit" }) is .None
+    }
+}
+
+priv fn pb(bytes: [u8]) -> phig.domain.Path {
+    phig.domain.Path.of(bytes)
+}
+
+priv fn mk_sig(name: str, email: str, time: i64, zone: str) -> phig.domain.Signature {
+    phig.domain.Signature { name: name.clone(), email: email.clone(), time, zone: zone.clone() }
+}
+
+priv fn copy_conflict(c: phig.domain.Conflict) -> phig.domain.Conflict {
+    phig.domain.Conflict {
+        base: phig.domain.Stage { mode: c.base.mode.clone(), oid: c.base.oid }
+        ours: phig.domain.Stage { mode: c.ours.mode.clone(), oid: c.ours.oid }
+        theirs: phig.domain.Stage { mode: c.theirs.mode.clone(), oid: c.theirs.oid }
+        worktree_mode: c.worktree_mode.clone()
+    }
+}
+
+priv fn mk_commit(
+    id: str,
+    parents: Vec<str>,
+    author: phig.domain.Signature,
+    committer: phig.domain.Signature,
+    decorations: Vec<str>,
+    subject: str,
+    body: str,
+) -> phig.domain.Commit {
+    let parent_oids: Vec<phig.domain.Oid> = []
+    for hex in parents {
+        parent_oids.push(oid(hex))
+    }
+    let decos: Vec<str> = []
+    for deco in decorations {
+        decos.push(deco.clone())
+    }
+    phig.domain.Commit {
+        id: oid(id)
+        parents: parent_oids
+        author: author.clone()
+        committer: committer.clone()
+        decorations: decos
+        subject: subject.clone()
+        body: body.clone()
+    }
+}
+
+priv fn mk_repo(head: Option<str>, format: phig.domain.ObjectFormat) -> phig.domain.Repository {
+    let head_oid: Option<phig.domain.Oid> = match head {
+        .Some(hex) => .Some(oid(hex))
+        .None => .None
+    }
+    phig.domain.Repository {
+        root: p("/repo")
+        git_dir: p("/repo/.git")
+        bare: false
+        format
+        git_version: "2.45.1"
+        head: head_oid
+        branch: .None
+    }
+}
+
+priv fn mk_file(
+    header: u32,
+    old_path: Option<phig.domain.Path>,
+    new_path: Option<phig.domain.Path>,
+    first_hunk: u32,
+    end_hunk: u32,
+) -> phig.domain.DiffFile {
+    phig.domain.DiffFile {
+        header
+        end: end_hunk
+        old_path: copy_opt_path(old_path)
+        new_path: copy_opt_path(new_path)
+        change: .Modified
+        binary: false
+        added: 0u32
+        removed: 0u32
+        first_hunk
+        end_hunk
+    }
+}
+
+priv fn mk_hunk(
+    header: u32,
+    file: u32,
+    old_start: u32,
+    old_lines: u32,
+    new_start: u32,
+    new_lines: u32,
+) -> phig.domain.Hunk {
+    phig.domain.Hunk { header, file, old_start, old_lines, new_start, new_lines }
+}
+
+priv fn mk_diff(
+    kinds: Vec<phig.domain.LineKind>,
+    texts: Vec<str>,
+    truncated: bool,
+) -> phig.domain.Diff {
+    let text: Vec<u8> = []
+    let lines: Vec<phig.domain.DiffLine> = []
+    for i in 0..texts.len() {
+        let start = text.len().to_u32()
+        text.push_str(texts[i])
+        let end = text.len().to_u32()
+        text.push_byte(10u8)
+        lines.push(phig.domain.DiffLine { kind: kinds[i], start, end })
+    }
+    phig.domain.Diff { text, lines, files: [], hunks: [], truncated }
+}
+
+priv fn mk_stage(mode: str, oid_hex: Option<str>) -> phig.domain.Stage {
+    let id: Option<phig.domain.Oid> = match oid_hex {
+        .Some(hex) => .Some(oid(hex))
+        .None => .None
+    }
+    phig.domain.Stage { mode: mode.clone(), oid: id }
+}
+
+priv fn mk_conflict(
+    base_mode: str, base_oid: Option<str>,
+    ours_mode: str, ours_oid: Option<str>,
+    theirs_mode: str, theirs_oid: Option<str>,
+    worktree_mode: str,
+) -> phig.domain.Conflict {
+    phig.domain.Conflict {
+        base: mk_stage(base_mode, base_oid)
+        ours: mk_stage(ours_mode, ours_oid)
+        theirs: mk_stage(theirs_mode, theirs_oid)
+        worktree_mode: worktree_mode.clone()
+    }
+}
+
+priv fn mk_status_entry(
+    index: u8,
+    worktree: u8,
+    path: phig.domain.Path,
+    original: Option<phig.domain.Path>,
+    submodule: str,
+    head_mode: Option<str>,
+    index_mode: Option<str>,
+    worktree_mode: Option<str>,
+    head_oid: Option<str>,
+    index_oid: Option<str>,
+    conflict: Option<phig.domain.Conflict>,
+) -> phig.domain.StatusEntry {
+    let head_id: Option<phig.domain.Oid> = match head_oid {
+        .Some(hex) => .Some(oid(hex))
+        .None => .None
+    }
+    let index_id: Option<phig.domain.Oid> = match index_oid {
+        .Some(hex) => .Some(oid(hex))
+        .None => .None
+    }
+    let cf: Option<phig.domain.Conflict> = match conflict {
+        .Some(c) => .Some(copy_conflict(c))
+        .None => .None
+    }
+    phig.domain.StatusEntry {
+        index
+        worktree
+        path: copy_path(path)
+        original: copy_opt_path(original)
+        submodule: submodule.clone()
+        head_mode: copy_opt_str(head_mode)
+        index_mode: copy_opt_str(index_mode)
+        worktree_mode: copy_opt_str(worktree_mode)
+        head_oid: head_id
+        index_oid: index_id
+        conflict: cf
+    }
+}
+
+priv fn mk_ref(
+    full: phig.domain.Path,
+    short: phig.domain.Path,
+    kind: phig.domain.RefKind,
+    target: str,
+    peeled: Option<str>,
+    upstream: Option<phig.domain.Path>,
+    subject: str,
+    time: Option<i64>,
+    is_head: bool,
+) -> phig.domain.Ref {
+    let peeled_oid: Option<phig.domain.Oid> = match peeled {
+        .Some(hex) => .Some(oid(hex))
+        .None => .None
+    }
+    phig.domain.Ref {
+        full: copy_path(full)
+        short: copy_path(short)
+        kind
+        target: oid(target)
+        peeled: peeled_oid
+        upstream: copy_opt_path(upstream)
+        subject: subject.clone()
+        time
+        is_head
+    }
+}
+
+priv fn mk_tree_entry(
+    mode: str,
+    kind: phig.domain.EntryKind,
+    id: str,
+    size: Option<u64>,
+    path: phig.domain.Path,
+) -> phig.domain.TreeEntry {
+    phig.domain.TreeEntry { mode: mode.clone(), kind, id: oid(id), size, path: copy_path(path) }
+}
+
+priv fn mk_blame(
+    final_line: u64,
+    original_line: u64,
+    id: str,
+    author: str,
+    author_mail: str,
+    author_time: Option<i64>,
+    summary: str,
+    filename: phig.domain.Path,
+    content: str,
+    boundary: bool,
+    previous: Option<(str, phig.domain.Path)>,
+) -> phig.domain.BlameLine {
+    let prev: Option<(phig.domain.Oid, phig.domain.Path)> = match previous {
+        .Some(value) => .Some((oid(value.0), copy_path(value.1)))
+        .None => .None
+    }
+    phig.domain.BlameLine {
+        final_line
+        original_line
+        id: oid(id)
+        author: author.clone()
+        author_mail: author_mail.clone()
+        author_time
+        summary: summary.clone()
+        filename: copy_path(filename)
+        content: std.bytes.of_str(content)
+        boundary
+        previous: prev
+    }
+}
+
+priv fn mk_stash(selector: str, id: str, parents: Vec<str>, time: Option<i64>, subject: str) -> phig.domain.Stash {
+    let parent_oids: Vec<phig.domain.Oid> = []
+    for hex in parents {
+        parent_oids.push(oid(hex))
+    }
+    phig.domain.Stash { selector: selector.clone(), id: oid(id), parents: parent_oids, time, subject: subject.clone() }
+}
+
+
+test "snapshot fixture log matches Rust output" {
+    provide { std.sys.Host } {
+        let repo0 = mk_repo(.Some("2e40c42ceec9cc7f94865e007513ddbb0f48b766"), .Sha1)
+        let target0: phig.protocol.Target = phig.protocol.Target.Log { range: phig.domain.Range { rev: .Some("HEAD"), scope: phig.domain.RefScope { all: false, branches: false, remotes: false, tags: false }, paths: [] } }
+        let loaded0: phig.git.Loaded = phig.git.Loaded.History { commits: [mk_commit("2e40c42ceec9cc7f94865e007513ddbb0f48b766", ["b903a89b5dbc1157c3e139871aea385ba72d38f1"], mk_sig("Alice Ü", "alice@example.invalid", 1706933106i64, "Z"), mk_sig("Alice Ü", "alice@example.invalid", 1706933106i64, "Z"), ["HEAD -> refs/heads/feature", "tag: refs/tags/v0.3", "refs/remotes/origin/feature"], "feature commit", ""), mk_commit("b903a89b5dbc1157c3e139871aea385ba72d38f1", [], mk_sig("Alice Ü", "alice@example.invalid", 1704157445i64, "+02:00"), mk_sig("Alice Ü", "alice@example.invalid", 1704157445i64, "+02:00"), ["tag: refs/tags/v0.2", "tag: refs/tags/v0.1", "refs/remotes/origin/main", "refs/heads/main"], "base commit", "")], more: false }
+        let got = encode_snapshot(repo0, target0, 0u64, 256u64, loaded0)
+        assert got == fixture_text("snapshots/log.json").trim()
+    }
+}
+
+test "snapshot fixture log-page1 matches Rust output" {
+    provide { std.sys.Host } {
+        let repo0 = mk_repo(.Some("2e40c42ceec9cc7f94865e007513ddbb0f48b766"), .Sha1)
+        let target0: phig.protocol.Target = phig.protocol.Target.Log { range: phig.domain.Range { rev: .Some("HEAD"), scope: phig.domain.RefScope { all: false, branches: false, remotes: false, tags: false }, paths: [] } }
+        let loaded0: phig.git.Loaded = phig.git.Loaded.History { commits: [mk_commit("2e40c42ceec9cc7f94865e007513ddbb0f48b766", ["b903a89b5dbc1157c3e139871aea385ba72d38f1"], mk_sig("Alice Ü", "alice@example.invalid", 1706933106i64, "Z"), mk_sig("Alice Ü", "alice@example.invalid", 1706933106i64, "Z"), ["HEAD -> refs/heads/feature", "tag: refs/tags/v0.3", "refs/remotes/origin/feature"], "feature commit", "")], more: true }
+        let got = encode_snapshot(repo0, target0, 0u64, 1u64, loaded0)
+        assert got == fixture_text("snapshots/log-page1.json").trim()
+    }
+}
+
+test "snapshot fixture log-page2 matches Rust output" {
+    provide { std.sys.Host } {
+        let repo0 = mk_repo(.Some("2e40c42ceec9cc7f94865e007513ddbb0f48b766"), .Sha1)
+        let target0: phig.protocol.Target = phig.protocol.Target.Log { range: phig.domain.Range { rev: .Some("HEAD"), scope: phig.domain.RefScope { all: false, branches: false, remotes: false, tags: false }, paths: [] } }
+        let loaded0: phig.git.Loaded = phig.git.Loaded.History { commits: [mk_commit("b903a89b5dbc1157c3e139871aea385ba72d38f1", [], mk_sig("Alice Ü", "alice@example.invalid", 1704157445i64, "+02:00"), mk_sig("Alice Ü", "alice@example.invalid", 1704157445i64, "+02:00"), ["tag: refs/tags/v0.2", "tag: refs/tags/v0.1", "refs/remotes/origin/main", "refs/heads/main"], "base commit", "")], more: false }
+        let got = encode_snapshot(repo0, target0, 1u64, 1u64, loaded0)
+        assert got == fixture_text("snapshots/log-page2.json").trim()
+    }
+}
+
+test "snapshot fixture show matches Rust output" {
+    provide { std.sys.Host } {
+        let diff0 = mk_diff([.FileHeader, .Metadata, .FileHeader, .FileHeader, .HunkHeader, .Context, .Removed, .Added, .Context, .FileHeader, .Metadata, .Metadata, .Metadata], ["diff --git a/file.txt b/file.txt", "index 4cb29ea..289bbda 100644", "--- a/file.txt", "+++ b/file.txt", "@@ -1,3 +1,3 @@", " one", "-two", "+two changed", " three", "diff --git a/alpha.txt b/renamed.txt", "similarity index 100%", "rename from alpha.txt", "rename to renamed.txt"], false)
+        diff0.files = [mk_file(0u32, .Some(p("file.txt")), .Some(p("file.txt")), 0u32, 1u32), mk_file(9u32, .Some(p("alpha.txt")), .Some(p("renamed.txt")), 1u32, 1u32)]
+        diff0.hunks = [mk_hunk(4u32, 0u32, 1u32, 3u32, 1u32, 3u32)]
+        let repo0 = mk_repo(.Some("2e40c42ceec9cc7f94865e007513ddbb0f48b766"), .Sha1)
+        let target0: phig.protocol.Target = phig.protocol.Target.Show { rev: "HEAD", paths: [] }
+        let loaded0: phig.git.Loaded = phig.git.Loaded.Commit { detail: phig.domain.CommitDetail { commit: mk_commit("2e40c42ceec9cc7f94865e007513ddbb0f48b766", ["b903a89b5dbc1157c3e139871aea385ba72d38f1"], mk_sig("Alice Ü", "alice@example.invalid", 1706933106i64, "Z"), mk_sig("Alice Ü", "alice@example.invalid", 1706933106i64, "Z"), ["HEAD -> refs/heads/feature", "tag: refs/tags/v0.3", "refs/remotes/origin/feature"], "feature commit", ""), diff: diff0, parent: .Some(oid("b903a89b5dbc1157c3e139871aea385ba72d38f1")) } }
+        let got = encode_snapshot(repo0, target0, 0u64, 256u64, loaded0)
+        assert got == fixture_text("snapshots/show.json").trim()
+    }
+}
+
+test "snapshot fixture show-merge matches Rust output" {
+    provide { std.sys.Host } {
+        let diff0 = mk_diff([.FileHeader, .Metadata, .FileHeader, .FileHeader, .HunkHeader, .Context, .Removed, .Added, .Context, .Context, .FileHeader, .Metadata, .Metadata], ["diff --git a/a.txt b/a.txt", "index d68dd40..a7bc997 100644", "--- a/a.txt", "+++ b/a.txt", "@@ -1,4 +1,4 @@", " a", "-b", "+B", " c", " d", "diff --git a/bin.dat b/bin.dat", "index b90c11a..358f7ae 100644", "Binary files a/bin.dat and b/bin.dat differ"], false)
+        diff0.files = [mk_file(0u32, .Some(p("a.txt")), .Some(p("a.txt")), 0u32, 1u32), mk_file(10u32, .Some(p("bin.dat")), .Some(p("bin.dat")), 1u32, 1u32)]
+        diff0.hunks = [mk_hunk(4u32, 0u32, 1u32, 4u32, 1u32, 4u32)]
+        let repo0 = mk_repo(.Some("c57f399aa7bb647034095299d59f6b2f0c86f393"), .Sha1)
+        let target0: phig.protocol.Target = phig.protocol.Target.Show { rev: "HEAD", paths: [] }
+        let loaded0: phig.git.Loaded = phig.git.Loaded.Commit { detail: phig.domain.CommitDetail { commit: mk_commit("c57f399aa7bb647034095299d59f6b2f0c86f393", ["9e15a611748c509c9a7dce72a0f49211fa4e4795", "7c77e4ef4dca8768b71f6354d899f9e6ae4cfc65"], mk_sig("Bob", "bob@example.invalid", 1704326400i64, "Z"), mk_sig("Bob", "bob@example.invalid", 1704326400i64, "Z"), ["HEAD -> refs/heads/main"], "merge side", "Merge body line 1\nMerge body line 2\n"), diff: diff0, parent: .Some(oid("9e15a611748c509c9a7dce72a0f49211fa4e4795")) } }
+        let got = encode_snapshot(repo0, target0, 0u64, 256u64, loaded0)
+        assert got == fixture_text("snapshots/show-merge.json").trim()
+    }
+}
+
+test "snapshot fixture compare matches Rust output" {
+    provide { std.sys.Host } {
+        let diff0 = mk_diff([.FileHeader, .Metadata, .FileHeader, .FileHeader, .HunkHeader, .Context, .Removed, .Added, .Context, .FileHeader, .Metadata, .Metadata, .Metadata], ["diff --git a/file.txt b/file.txt", "index 4cb29ea..289bbda 100644", "--- a/file.txt", "+++ b/file.txt", "@@ -1,3 +1,3 @@", " one", "-two", "+two changed", " three", "diff --git a/alpha.txt b/renamed.txt", "similarity index 100%", "rename from alpha.txt", "rename to renamed.txt"], false)
+        diff0.files = [mk_file(0u32, .Some(p("file.txt")), .Some(p("file.txt")), 0u32, 1u32), mk_file(9u32, .Some(p("alpha.txt")), .Some(p("renamed.txt")), 1u32, 1u32)]
+        diff0.hunks = [mk_hunk(4u32, 0u32, 1u32, 3u32, 1u32, 3u32)]
+        let comparison0 = phig.domain.Comparison { mode: .MergeBase, requested_base: "main", requested_head: "HEAD", base: oid("b903a89b5dbc1157c3e139871aea385ba72d38f1"), head: oid("2e40c42ceec9cc7f94865e007513ddbb0f48b766"), merge_base: .Some(oid("b903a89b5dbc1157c3e139871aea385ba72d38f1")), ahead: 1u64, behind: 0u64 }
+        let repo0 = mk_repo(.Some("2e40c42ceec9cc7f94865e007513ddbb0f48b766"), .Sha1)
+        let target0: phig.protocol.Target = phig.protocol.Target.Compare { base: .Some("main"), head: "HEAD", paths: [] }
+        let loaded0: phig.git.Loaded = phig.git.Loaded.Compare { comparison: comparison0, diff: diff0 }
+        let got = encode_snapshot(repo0, target0, 0u64, 256u64, loaded0)
+        assert got == fixture_text("snapshots/compare.json").trim()
+    }
+}
+
+test "snapshot fixture diff matches Rust output" {
+    provide { std.sys.Host } {
+        let diff0 = mk_diff([.FileHeader, .Metadata, .FileHeader, .FileHeader, .HunkHeader, .Context, .Removed, .Added, .Context, .FileHeader, .Metadata, .Metadata, .Metadata], ["diff --git a/file.txt b/file.txt", "index 4cb29ea..289bbda 100644", "--- a/file.txt", "+++ b/file.txt", "@@ -1,3 +1,3 @@", " one", "-two", "+two changed", " three", "diff --git a/alpha.txt b/renamed.txt", "similarity index 100%", "rename from alpha.txt", "rename to renamed.txt"], false)
+        diff0.files = [mk_file(0u32, .Some(p("file.txt")), .Some(p("file.txt")), 0u32, 1u32), mk_file(9u32, .Some(p("alpha.txt")), .Some(p("renamed.txt")), 1u32, 1u32)]
+        diff0.hunks = [mk_hunk(4u32, 0u32, 1u32, 3u32, 1u32, 3u32)]
+        let comparison0 = phig.domain.Comparison { mode: .Exact, requested_base: "main", requested_head: "HEAD", base: oid("b903a89b5dbc1157c3e139871aea385ba72d38f1"), head: oid("2e40c42ceec9cc7f94865e007513ddbb0f48b766"), merge_base: .None, ahead: 1u64, behind: 0u64 }
+        let repo0 = mk_repo(.Some("2e40c42ceec9cc7f94865e007513ddbb0f48b766"), .Sha1)
+        let target0: phig.protocol.Target = phig.protocol.Target.Diff { left: "main", right: "HEAD", paths: [] }
+        let loaded0: phig.git.Loaded = phig.git.Loaded.Compare { comparison: comparison0, diff: diff0 }
+        let got = encode_snapshot(repo0, target0, 0u64, 256u64, loaded0)
+        assert got == fixture_text("snapshots/diff.json").trim()
+    }
+}
+
+test "snapshot fixture refs matches Rust output" {
+    provide { std.sys.Host } {
+        let repo0 = mk_repo(.Some("2e40c42ceec9cc7f94865e007513ddbb0f48b766"), .Sha1)
+        let target0: phig.protocol.Target = phig.protocol.Target.Refs
+        let loaded0: phig.git.Loaded = phig.git.Loaded.Refs { refs: [mk_ref(p("refs/heads/feature"), p("feature"), .Local, "2e40c42ceec9cc7f94865e007513ddbb0f48b766", .None, .Some(p("origin/feature")), "feature commit", .Some(1706933106i64), true), mk_ref(p("refs/heads/main"), p("main"), .Local, "b903a89b5dbc1157c3e139871aea385ba72d38f1", .None, .None, "base commit", .Some(1704157445i64), false), mk_ref(p("refs/remotes/origin/feature"), p("origin/feature"), .Remote, "2e40c42ceec9cc7f94865e007513ddbb0f48b766", .None, .None, "feature commit", .Some(1706933106i64), false), mk_ref(p("refs/remotes/origin/main"), p("origin/main"), .Remote, "b903a89b5dbc1157c3e139871aea385ba72d38f1", .None, .None, "base commit", .Some(1704157445i64), false), mk_ref(p("refs/stash"), p("stash"), .Stash, "a916671ce861d2222a2e9ff93db35bd2df8101cd", .None, .None, "On feature: saved work", .Some(1709546767i64), false), mk_ref(p("refs/tags/v0.1"), p("v0.1"), .Tag, "b903a89b5dbc1157c3e139871aea385ba72d38f1", .None, .None, "base commit", .Some(1704157445i64), false), mk_ref(p("refs/tags/v0.2"), p("v0.2"), .Tag, "886ea77039c0cf8484005aeb18d93fc976af3985", .Some("b903a89b5dbc1157c3e139871aea385ba72d38f1"), .None, "annotated tag", .Some(1798026061i64), false), mk_ref(p("refs/tags/v0.3"), p("v0.3"), .Tag, "4e2221a632079dc8165b4ddb54dcd9e6df6a6679", .Some("2e40c42ceec9cc7f94865e007513ddbb0f48b766"), .None, "tag msg", .Some(1798026507i64), false)] }
+        let got = encode_snapshot(repo0, target0, 0u64, 256u64, loaded0)
+        assert got == fixture_text("snapshots/refs.json").trim()
+    }
+}
+
+test "snapshot fixture refs-page matches Rust output" {
+    provide { std.sys.Host } {
+        let repo0 = mk_repo(.Some("2e40c42ceec9cc7f94865e007513ddbb0f48b766"), .Sha1)
+        let target0: phig.protocol.Target = phig.protocol.Target.Refs
+        let loaded0: phig.git.Loaded = phig.git.Loaded.Refs { refs: [mk_ref(p("refs/heads/feature"), p("feature"), .Local, "2e40c42ceec9cc7f94865e007513ddbb0f48b766", .None, .Some(p("origin/feature")), "feature commit", .Some(1706933106i64), true), mk_ref(p("refs/heads/main"), p("main"), .Local, "b903a89b5dbc1157c3e139871aea385ba72d38f1", .None, .None, "base commit", .Some(1704157445i64), false), mk_ref(p("refs/remotes/origin/feature"), p("origin/feature"), .Remote, "2e40c42ceec9cc7f94865e007513ddbb0f48b766", .None, .None, "feature commit", .Some(1706933106i64), false), mk_ref(p("refs/remotes/origin/main"), p("origin/main"), .Remote, "b903a89b5dbc1157c3e139871aea385ba72d38f1", .None, .None, "base commit", .Some(1704157445i64), false), mk_ref(p("refs/stash"), p("stash"), .Stash, "a916671ce861d2222a2e9ff93db35bd2df8101cd", .None, .None, "On feature: saved work", .Some(1709546767i64), false), mk_ref(p("refs/tags/v0.1"), p("v0.1"), .Tag, "b903a89b5dbc1157c3e139871aea385ba72d38f1", .None, .None, "base commit", .Some(1704157445i64), false), mk_ref(p("refs/tags/v0.2"), p("v0.2"), .Tag, "886ea77039c0cf8484005aeb18d93fc976af3985", .Some("b903a89b5dbc1157c3e139871aea385ba72d38f1"), .None, "annotated tag", .Some(1798026061i64), false), mk_ref(p("refs/tags/v0.3"), p("v0.3"), .Tag, "4e2221a632079dc8165b4ddb54dcd9e6df6a6679", .Some("2e40c42ceec9cc7f94865e007513ddbb0f48b766"), .None, "tag msg", .Some(1798026507i64), false)] }
+        let got = encode_snapshot(repo0, target0, 0u64, 1u64, loaded0)
+        assert got == fixture_text("snapshots/refs-page.json").trim()
+    }
+}
+
+test "snapshot fixture status-showcase matches Rust output" {
+    provide { std.sys.Host } {
+        let status0 = phig.domain.Status { branch: .Some("main"), oid: .Some(oid("ce801d95225ba4bc9029269a2a146b8496a468c8")), upstream: .None, ahead: 0u64, behind: 0u64, entries: [mk_status_entry(65u8, 46u8, p("added.txt"), .None, "N...", .Some("000000"), .Some("100644"), .Some("100644"), .None, .Some("aa39060d7ee7daa8833a5ad2354c3f77d35cac71"), .None), mk_status_entry(77u8, 77u8, p("both.txt"), .None, "N...", .Some("100644"), .Some("100644"), .Some("100644"), .Some("df967b96a579e45a18b8251732d16804b2e56a55"), .Some("771c76ed7bbaef705fa0bccbf3265769b7aba538"), .None), mk_status_entry(46u8, 68u8, p("del.txt"), .None, "N...", .Some("100644"), .Some("100644"), .Some("000000"), .Some("4bcfe98e640c8284511312660fb8709b0afa888e"), .Some("4bcfe98e640c8284511312660fb8709b0afa888e"), .None), mk_status_entry(77u8, 46u8, p("idx.txt"), .None, "N...", .Some("100644"), .Some("100644"), .Some("100644"), .Some("0ddf2bae71d08623786db120996eea00b75f8237"), .Some("a27b0765047d3dfb313a246b3458a89e727376ba"), .None), mk_status_entry(82u8, 46u8, p("new.txt"), .Some(p("old.txt")), "N...", .Some("100644"), .Some("100644"), .Some("100644"), .Some("3367afdbbf91e638efe983616377c60477cc6612"), .Some("3367afdbbf91e638efe983616377c60477cc6612"), .None), mk_status_entry(63u8, 63u8, p("untracked.txt"), .None, "", .None, .None, .None, .None, .None, .None), mk_status_entry(46u8, 77u8, p("wt.txt"), .None, "N...", .Some("100644"), .Some("100644"), .Some("100644"), .Some("e556b830cfd4d2bf3f4501b4ff7cf2ce00c052ef"), .Some("e556b830cfd4d2bf3f4501b4ff7cf2ce00c052ef"), .None)] }
+        let repo0 = mk_repo(.Some("ce801d95225ba4bc9029269a2a146b8496a468c8"), .Sha1)
+        let target0: phig.protocol.Target = phig.protocol.Target.Status
+        let loaded0: phig.git.Loaded = phig.git.Loaded.Status { status: status0 }
+        let got = encode_snapshot(repo0, target0, 0u64, 256u64, loaded0)
+        assert got == fixture_text("snapshots/status-showcase.json").trim()
+    }
+}
+
+test "snapshot fixture status-conflict matches Rust output" {
+    provide { std.sys.Host } {
+        let status0 = phig.domain.Status { branch: .Some("main"), oid: .Some(oid("ea6be013d398070fb781fbbdfae1d7bca6d1a224")), upstream: .None, ahead: 0u64, behind: 0u64, entries: [mk_status_entry(85u8, 85u8, p("f.txt"), .None, "N...", .Some("100644"), .Some("100644"), .Some("100644"), .Some("df967b96a579e45a18b8251732d16804b2e56a55"), .Some("b19a1e93bec1317dc6097229e12afaffbfa74dc2"), .Some(mk_conflict("100644", .Some("df967b96a579e45a18b8251732d16804b2e56a55"), "100644", .Some("b19a1e93bec1317dc6097229e12afaffbfa74dc2"), "100644", .Some("950b81b7eee953d050aa05a641f8e056c85dd1bd"), "100644")))] }
+        let repo0 = mk_repo(.Some("ea6be013d398070fb781fbbdfae1d7bca6d1a224"), .Sha1)
+        let target0: phig.protocol.Target = phig.protocol.Target.Status
+        let loaded0: phig.git.Loaded = phig.git.Loaded.Status { status: status0 }
+        let got = encode_snapshot(repo0, target0, 0u64, 256u64, loaded0)
+        assert got == fixture_text("snapshots/status-conflict.json").trim()
+    }
+}
+
+test "snapshot fixture status-typechange matches Rust output" {
+    provide { std.sys.Host } {
+        let status0 = phig.domain.Status { branch: .Some("main"), oid: .Some(oid("adeddc1aa8184303b9fef24e7deac263407e15f5")), upstream: .None, ahead: 0u64, behind: 0u64, entries: [mk_status_entry(84u8, 46u8, p("x"), .None, "N...", .Some("100644"), .Some("120000"), .Some("120000"), .Some("78981922613b2afb6025042ff6bd878ac1994e85"), .Some("a459bc245bdbc45e1bca99e7fe61731da5c48da4"), .None)] }
+        let repo0 = mk_repo(.Some("adeddc1aa8184303b9fef24e7deac263407e15f5"), .Sha1)
+        let target0: phig.protocol.Target = phig.protocol.Target.Status
+        let loaded0: phig.git.Loaded = phig.git.Loaded.Status { status: status0 }
+        let got = encode_snapshot(repo0, target0, 0u64, 256u64, loaded0)
+        assert got == fixture_text("snapshots/status-typechange.json").trim()
+    }
+}
+
+test "snapshot fixture status-nonutf8 matches Rust output" {
+    provide { std.sys.Host } {
+        let status0 = phig.domain.Status { branch: .Some("main"), oid: .Some(oid("a1ff2d9a0c05feca0e02b830f06cb2a1954a89e0")), upstream: .None, ahead: 0u64, behind: 0u64, entries: [mk_status_entry(63u8, 63u8, pb([110u8, 255u8, 120u8]), .None, "", .None, .None, .None, .None, .None, .None)] }
+        let repo0 = mk_repo(.Some("a1ff2d9a0c05feca0e02b830f06cb2a1954a89e0"), .Sha1)
+        let target0: phig.protocol.Target = phig.protocol.Target.Status
+        let loaded0: phig.git.Loaded = phig.git.Loaded.Status { status: status0 }
+        let got = encode_snapshot(repo0, target0, 0u64, 256u64, loaded0)
+        assert got == fixture_text("snapshots/status-nonutf8.json").trim()
+    }
+}
+
+test "snapshot fixture tree matches Rust output" {
+    provide { std.sys.Host } {
+        let repo0 = mk_repo(.Some("44612f706bab9ce2a97b8f3cfbe42a2df7996120"), .Sha1)
+        let target0: phig.protocol.Target = phig.protocol.Target.Tree { rev: "HEAD", path: .None }
+        let loaded0: phig.git.Loaded = phig.git.Loaded.Tree { entries: [mk_tree_entry("100644", .Blob, "ba01f6b05bdbb386b35f4d086e268c5d422cafb9", .Some(2u64), p("bin.dat")), mk_tree_entry("040000", .Tree, "439255d44d1e3f2cd1abd6590e150516b80109c9", .None, p("dir")), mk_tree_entry("100644", .Blob, "ddc897f039f57aa91e16efa6dfde386c4255206f", .Some(14u64), p("renamed.txt"))] }
+        let got = encode_snapshot(repo0, target0, 0u64, 256u64, loaded0)
+        assert got == fixture_text("snapshots/tree.json").trim()
+    }
+}
+
+test "snapshot fixture tree-path matches Rust output" {
+    provide { std.sys.Host } {
+        let repo0 = mk_repo(.Some("44612f706bab9ce2a97b8f3cfbe42a2df7996120"), .Sha1)
+        let target0: phig.protocol.Target = phig.protocol.Target.Tree { rev: "HEAD", path: .Some(p("dir")) }
+        let loaded0: phig.git.Loaded = phig.git.Loaded.Tree { entries: [mk_tree_entry("100644", .Blob, "4eda4a28b1f0eb1b9cd331694d9d8cddc9db6279", .Some(9u64), p("b.txt"))] }
+        let got = encode_snapshot(repo0, target0, 0u64, 256u64, loaded0)
+        assert got == fixture_text("snapshots/tree-path.json").trim()
+    }
+}
+
+test "snapshot fixture blame matches Rust output" {
+    provide { std.sys.Host } {
+        let repo0 = mk_repo(.Some("2e40c42ceec9cc7f94865e007513ddbb0f48b766"), .Sha1)
+        let target0: phig.protocol.Target = phig.protocol.Target.Blame { rev: "HEAD", path: p("file.txt") }
+        let loaded0: phig.git.Loaded = phig.git.Loaded.Blame { lines: [mk_blame(1u64, 1u64, "b903a89b5dbc1157c3e139871aea385ba72d38f1", "Alice Ü", "<alice@example.invalid>", .Some(1704157445i64), "base commit", p("file.txt"), "one", false, .None), mk_blame(2u64, 2u64, "2e40c42ceec9cc7f94865e007513ddbb0f48b766", "Alice Ü", "<alice@example.invalid>", .Some(1706933106i64), "feature commit", p("file.txt"), "two changed", false, .Some(("b903a89b5dbc1157c3e139871aea385ba72d38f1", p("file.txt")))), mk_blame(3u64, 3u64, "b903a89b5dbc1157c3e139871aea385ba72d38f1", "Alice Ü", "<alice@example.invalid>", .Some(1704157445i64), "base commit", p("file.txt"), "three", false, .None)] }
+        let got = encode_snapshot(repo0, target0, 0u64, 256u64, loaded0)
+        assert got == fixture_text("snapshots/blame.json").trim()
+    }
+}
+
+test "snapshot fixture stash matches Rust output" {
+    provide { std.sys.Host } {
+        let repo0 = mk_repo(.Some("2e40c42ceec9cc7f94865e007513ddbb0f48b766"), .Sha1)
+        let target0: phig.protocol.Target = phig.protocol.Target.Stash
+        let loaded0: phig.git.Loaded = phig.git.Loaded.Stashes { stashes: [mk_stash("stash@{0}", "a916671ce861d2222a2e9ff93db35bd2df8101cd", ["2e40c42ceec9cc7f94865e007513ddbb0f48b766", "fba7cc90baa70ee859a77ceb7ad8dad2c3cae0ea"], .Some(1709546767i64), "On feature: saved work")] }
+        let got = encode_snapshot(repo0, target0, 0u64, 256u64, loaded0)
+        assert got == fixture_text("snapshots/stash.json").trim()
+    }
+}
+
+
+priv fn feature_commit() -> phig.domain.Commit {
+    mk_commit(
+        "2e40c42ceec9cc7f94865e007513ddbb0f48b766",
+        ["b903a89b5dbc1157c3e139871aea385ba72d38f1"],
+        mk_sig("Alice Ü", "alice@example.invalid", 1706933106i64, "Z"),
+        mk_sig("Alice Ü", "alice@example.invalid", 1706933106i64, "Z"),
+        ["HEAD -> refs/heads/feature", "tag: refs/tags/v0.3", "refs/remotes/origin/feature"],
+        "feature commit",
+        "",
+    )
+}
+
+priv fn base_commit() -> phig.domain.Commit {
+    mk_commit(
+        "b903a89b5dbc1157c3e139871aea385ba72d38f1",
+        [],
+        mk_sig("Alice Ü", "alice@example.invalid", 1704157445i64, "+02:00"),
+        mk_sig("Alice Ü", "alice@example.invalid", 1704157445i64, "+02:00"),
+        ["tag: refs/tags/v0.2", "tag: refs/tags/v0.1", "refs/remotes/origin/main", "refs/heads/main"],
+        "base commit",
+        "",
+    )
+}
+
+priv fn mk_app(head: Option<str>, format: phig.domain.ObjectFormat) -> phig.app.App {
+    phig.app.App {
+        repo: mk_repo(head, format)
+        options: phig.app.Options {}
+        bindings: phig.keys.Bindings { by_key: Map.new() }
+        commands: []
+        history: phig.app.History { range: phig.domain.Range { rev: .None }, graph: phig.graph.Graph {} }
+    }
+}
+
+priv fn mk_doc(move subject: phig.doc.Subject) -> phig.doc.Doc {
+    phig.doc.Doc { subject, diff: phig.domain.Diff.empty() }
+}
+
+priv fn feature_head() -> str { "2e40c42ceec9cc7f94865e007513ddbb0f48b766" }
+priv fn base_head() -> str { "b903a89b5dbc1157c3e139871aea385ba72d38f1" }
+
+test "select commit uses the history row and first parent, falling back to an open document" {
+    provide { std.sys.Host } {
+        let expected = fixture_text("snapshots/selection-commit.json").trim()
+        let app = mk_app(.Some(feature_head()), .Sha1)
+        app.history.commits.push(feature_commit())
+        app.history.commits.push(base_commit())
+        match select(app, .Commit) {
+            .Some(s) => assert selection(s) == expected
+            .None => assert false
+        }
+        // a document row can supply the selected parent
+        let app_doc = mk_app(.Some(feature_head()), .Sha1)
+        let doc = mk_doc(move .Commit { rev: "HEAD", parent: 0u64, title: "" })
+        doc.commit = .Some(feature_commit())
+        doc.parent = .Some(oid(base_head()))
+        app_doc.docs.push(doc)
+        match select(app_doc, .Commit) {
+            .Some(s) => assert selection(s) == expected
+            .None => assert false
+        }
+        // open commit document without history rows
+        let app_only = mk_app(.Some(feature_head()), .Sha1)
+        let doc2 = mk_doc(move .Commit { rev: "HEAD", parent: 0u64, title: "" })
+        doc2.commit = .Some(feature_commit())
+        doc2.parent = .Some(oid(base_head()))
+        app_only.docs.push(doc2)
+        match select(app_only, .Commit) {
+            .Some(s) => assert selection(s) == expected
+            .None => assert false
+        }
+        // an uncommitted-changes row has no commit
+        let app_work = mk_app(.Some(feature_head()), .Sha1)
+        app_work.history.commits.push(feature_commit())
+        app_work.changes.status = .Some(phig.domain.Status { branch: .Some("feature"), oid: .Some(oid(feature_head())), upstream: .None, ahead: 0u64, behind: 0u64, entries: [mk_status_entry(46u8, 77u8, p("file.txt"), .None, "N...", .Some("100644"), .Some("100644"), .Some("100644"), .Some(feature_head()), .Some(feature_head()), .None)] })
+        assert app_work.work() == 1u64
+        assert select(app_work, .Commit) is .None
+    }
+}
+
+test "select ref and compare build their locators" {
+    provide { std.sys.Host } {
+        let app = mk_app(.Some(feature_head()), .Sha1)
+        app.refs.refs.push(mk_ref(p("refs/heads/feature"), p("feature"), .Local, feature_head(), .None, .Some(p("origin/feature")), "feature commit", .Some(1706933106i64), true))
+        match select(app, .Ref) {
+            .Some(s) => assert selection(s) == fixture_text("snapshots/selection-ref.json").trim()
+            .None => assert false
+        }
+        app.refs.cursor.at = 1u64
+        assert select(app, .Ref) is .None
+
+        let app_cmp = mk_app(.Some(feature_head()), .Sha1)
+        let doc = mk_doc(move .Compare { base: "main", head: "HEAD", mode: .MergeBase })
+        doc.comparison = .Some(phig.domain.Comparison {
+            mode: .MergeBase
+            requested_base: "main"
+            requested_head: "HEAD"
+            base: oid(base_head())
+            head: oid(feature_head())
+            merge_base: .Some(oid(base_head()))
+            ahead: 1u64
+            behind: 0u64
+        })
+        app_cmp.docs.push(doc)
+        match select(app_cmp, .Compare) {
+            .Some(s) => assert selection(s) == fixture_text("snapshots/selection-compare.json").trim()
+            .None => assert false
+        }
+        app_cmp.docs[0].comparison = .None
+        assert select(app_cmp, .Compare) is .None
+    }
+}
+
+priv fn doc_with_diff() -> phig.doc.Doc {
+    let doc = mk_doc(move .Commit { rev: "HEAD", parent: 0u64, title: "" })
+    doc.commit = .Some(feature_commit())
+    doc.parent = .Some(oid(base_head()))
+    let diff = mk_diff([.HunkHeader], ["@@ -1,3 +1,3 @@"], false)
+    diff.files = [mk_file(0u32, .Some(p("file.txt")), .Some(p("file.txt")), 0u32, 1u32)]
+    diff.hunks = [mk_hunk(0u32, 0u32, 1u32, 3u32, 1u32, 3u32)]
+    doc.diff = diff
+    doc.rows = [phig.doc.Row { kind: .Hunk, a: 0u32 }]
+    doc
+}
+
+test "select file and hunk derive locators from the visible diff" {
+    provide { std.sys.Host } {
+        let app = mk_app(.Some(feature_head()), .Sha1)
+        app.docs.push(doc_with_diff())
+        match select(app, .File) {
+            .Some(s) => assert selection(s) == fixture_text("snapshots/selection-file.json").trim()
+            .None => assert false
+        }
+        match select(app, .Hunk) {
+            .Some(s) => assert selection(s) == fixture_text("snapshots/selection-hunk.json").trim()
+            .None => assert false
+        }
+        // a file without hunks has no hunk locator
+        let app_nohunk = mk_app(.Some(feature_head()), .Sha1)
+        let doc = doc_with_diff()
+        doc.diff.hunks = []
+        doc.diff.files = [mk_file(0u32, .Some(p("bin.dat")), .Some(p("bin.dat")), 0u32, 0u32)]
+        doc.rows = [phig.doc.Row { kind: .File, a: 0u32 }]
+        app_nohunk.docs.push(doc)
+        assert select(app_nohunk, .Hunk) is .None
+        match select(app_nohunk, .File) {
+            .Some(s) => assert selection(s).contains("\"path\":{\"bytesBase64\":\"YmluLmRhdA==\",\"display\":\"bin.dat\"}")
+            .None => assert false
+        }
+        // a deleted file uses its old path as the reader-known path
+        let app_del = mk_app(.Some(feature_head()), .Sha1)
+        let d2 = doc_with_diff()
+        d2.diff.hunks = []
+        d2.diff.files = [mk_file(0u32, .Some(p("old.txt")), .None, 0u32, 0u32)]
+        d2.rows = [phig.doc.Row { kind: .File, a: 0u32 }]
+        app_del.docs.push(d2)
+        match select(app_del, .File) {
+            .Some(s) => {
+                let text = selection(s)
+                assert text.contains("\"path\":{\"bytesBase64\":\"b2xkLnR4dA==\",\"display\":\"old.txt\"}")
+                assert text.contains("\"oldPath\":{\"bytesBase64\":\"b2xkLnR4dA==\",\"display\":\"old.txt\"}")
+            }
+            .None => assert false
+        }
+        // no diff files at all
+        let app_empty = mk_app(.Some(feature_head()), .Sha1)
+        let d3 = mk_doc(move .Commit { rev: "HEAD", parent: 0u64, title: "" })
+        d3.rows = [phig.doc.Row { kind: .Title }]
+        app_empty.docs.push(d3)
+        assert select(app_empty, .File) is .None
+        assert select(app_empty, .Hunk) is .None
+    }
+}
+
+test "select line reads blame rows, current path and differing source path" {
+    provide { std.sys.Host } {
+        let app = mk_app(.Some(feature_head()), .Sha1)
+        let doc = mk_doc(move .Blame { rev: "HEAD", path: p("file.txt") })
+        doc.blame.push(mk_blame(1u64, 1u64, base_head(), "Alice Ü", "<alice@example.invalid>", .Some(1704157445i64), "base commit", p("file.txt"), "one", false, .None))
+        doc.rows.push(phig.doc.Row { kind: .Blame, a: 0u32 })
+        doc.cursor = 0u64
+        app.docs.push(doc)
+        match select(app, .Line) {
+            .Some(s) => assert selection(s) == fixture_text("snapshots/selection-line.json").trim()
+            .None => assert false
+        }
+        // source path differs when the blame record came from an older filename
+        let app2 = mk_app(.Some(feature_head()), .Sha1)
+        let doc2 = mk_doc(move .Blame { rev: "HEAD", path: p("renamed.txt") })
+        doc2.blame.push(mk_blame(2u64, 5u64, base_head(), "Alice Ü", "<alice@example.invalid>", .Some(1704157445i64), "base commit", p("old.txt"), "two", false, .None))
+        doc2.rows.push(phig.doc.Row { kind: .Blame, a: 0u32 })
+        doc2.cursor = 0u64
+        app2.docs.push(doc2)
+        match select(app2, .Line) {
+            .Some(s) => {
+                let text = selection(s)
+                assert text.contains("\"path\":{\"bytesBase64\":\"cmVuYW1lZC50eHQ=\",\"display\":\"renamed.txt\"}")
+                assert text.contains("\"sourcePath\":{\"bytesBase64\":\"b2xkLnR4dA==\",\"display\":\"old.txt\"}")
+                assert text.contains("\"line\":{\"number\":2,\"originalNumber\":5}")
+            }
+            .None => assert false
+        }
+        // empty blame has nothing to select
+        let app3 = mk_app(.Some(feature_head()), .Sha1)
+        let empty_blame = mk_doc(move .Blame { rev: "HEAD", path: p("file.txt") })
+        empty_blame.rows = [phig.doc.Row { kind: .Title }]
+        app3.docs.push(empty_blame)
+        assert select(app3, .Line) is .None
+        // no documents at all
+        let app4 = mk_app(.Some(feature_head()), .Sha1)
+        assert select(app4, .Line) is .None
+        assert select(app4, .File) is .None
+        assert select(app4, .Hunk) is .None
+        assert select(app4, .Compare) is .None
+        assert select(app4, .Commit) is .None
+        assert select(app4, .Ref) is .None
+    }
+}
+
+priv fn fault_of(
+    client: phig.git.Client,
+    repo: phig.domain.Repository,
+    target: Target,
+    offset: u64,
+) -> Option<Fault> needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    try {
+        let _ = snapshot(client, repo, target, offset, 256u64)?
+        Option.None
+    } catch {
+        e => Option.Some(e)
+    }
+}
+
+test "snapshot rejects zero-offset-only targets and maps Git failures distinctly" {
+    provide { std.sys.Host } {
+        let client: phig.git.Client = phig.git.Client {}
+        let repo = mk_repo(.Some(feature_head()), .Sha1)
+        let show: Target = .Show { rev: "HEAD", paths: [] }
+        let compare: Target = .Compare { base: .Some("main"), head: "HEAD", paths: [] }
+        let diff: Target = .Diff { left: "main", right: "HEAD", paths: [] }
+        let targets: [Target; 3] = [show, compare, diff]
+        let names: [str; 3] = ["show", "compare", "diff"]
+        for i in 0..3 {
+            let fault = fault_of(client, repo, targets[i], 1u64)
+            match fault {
+                .Some(value) => {
+                    let message = Fault.message(value)
+                    assert message == "snapshot target `${names[i]}` does not accept a nonzero --offset"
+                    match value {
+                        .InvalidOffset { target } => assert target == names[i]
+                        .Git { .. } => assert false
+                    }
+                }
+                .None => assert false
+            }
+        }
+        // an allowed call that reaches Git surfaces the Git failure, not InvalidOffset
+        let absent = mk_repo(.Some(feature_head()), .Sha1)
+        absent.root = p("/phig-test-repository-does-not-exist")
+        let git_fault = fault_of(client, absent, .Show { rev: "HEAD", paths: [] }, 0u64)
+        match git_fault {
+            .Some(Fault.Git { failure }) => assert failure.detail.len() > 0
+            .Some(Fault.InvalidOffset { .. }) => assert false
+            .None => assert false
+        }
+    }
+}
+
+
+priv fn simple_entry(name: str, index: u8, worktree: u8) -> phig.domain.StatusEntry {
+    mk_status_entry(index, worktree, p(name), .None, "N...", .Some("100644"), .Some("100644"), .Some("100644"), .Some(feature_head()), .Some(feature_head()), .None)
+}
+
+test "oid serialization derives sha256 and repository object format" {
+    provide { std.sys.Host } {
+        let hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        let s = Selection { root: p("/repo"), generation: .Some(oid(hex)), kind: "commit", oid: .Some(oid(hex)) }
+        let text = selection(s)
+        assert text.contains("{\"algorithm\":\"sha256\",\"hex\":\"$hex\"}")
+        assert text.contains("\"generation\":{\"algorithm\":\"sha256\",\"hex\":\"$hex\"}")
+        assert text.contains("\"oid\":{\"algorithm\":\"sha256\",\"hex\":\"$hex\"}")
+        let repo = mk_repo(.None, .Sha256)
+        let target: Target = .Log { range: phig.domain.Range { rev: .None, scope: phig.domain.RefScope { all: false, branches: false, remotes: false, tags: false }, paths: [] } }
+        let loaded: phig.git.Loaded = .History { commits: [], more: false }
+        let snap = encode_snapshot(repo, target, 0u64, 10u64, loaded)
+        assert snap.contains("\"repository\":{\"root\":{\"display\":\"/repo\",\"bytesBase64\":\"L3JlcG8=\"},\"generation\":null,\"objectFormat\":\"sha256\"}")
+        assert snap.contains("\"request\":{\"paths\":[],\"revision\":null,\"scope\":{\"all\":false,\"branches\":false,\"remotes\":false,\"tags\":false}}")
+        assert snap.contains("\"offset\":0,\"data\":{\"commits\":[],\"has_more\":false,\"limit\":10,\"offset\":0},\"truncated\":false,\"continuation\":null}}")
+    }
+}
+
+test "JSON strings escape controls, quotes, backslashes and invalid UTF-8 visibly" {
+    provide { std.sys.Host } {
+        let repo = mk_repo(.Some(feature_head()), .Sha1)
+        let content = std.bytes.of_str("a\tb")
+        content.push_byte(27u8)
+        content.push_byte(255u8)
+        let line = phig.domain.BlameLine {
+            final_line: 1u64
+            original_line: 2u64
+            id: oid(feature_head())
+            author: "A\"B\\C"
+            author_mail: "<a@e>"
+            author_time: .Some(-5i64)
+            summary: "s"
+            filename: pb([102u8, 255u8])
+            content
+            boundary: true
+            previous: .None
+        }
+        let loaded: phig.git.Loaded = .Blame { lines: [line] }
+        let target: Target = .Blame { rev: "HEAD", path: p("src/a.txt") }
+        let got = encode_snapshot(repo, target, 0u64, 256u64, loaded)
+        assert got.contains("\"content\":\"a\\\\tb\\\\e\\\\xFF\"")
+        assert got.contains("\"author\":\"A\\\"B\\\\C\"")
+        assert got.contains("\"filename\":{\"bytesBase64\":\"Zv8=\",\"display\":\"f\\\\xFF\"}")
+        assert got.contains("\"author_time\":-5")
+        assert got.contains("\"boundary\":true")
+        assert got.contains("\"request\":{\"path\":{\"bytesBase64\":\"c3JjL2EudHh0\",\"display\":\"src/a.txt\"},\"revision\":\"HEAD\"}")
+
+        let raw = std.bytes.of_str("+a\t")
+        raw.push_byte(27u8)
+        raw.push_byte(255u8)
+        raw.push_byte(10u8)
+        let diff = phig.domain.Diff {
+            text: raw
+            lines: [phig.domain.DiffLine { kind: .Added, start: 0u32, end: 5u32 }]
+            files: []
+            hunks: []
+            truncated: true
+        }
+        let detail = phig.domain.CommitDetail { commit: feature_commit(), diff, parent: .Some(oid(base_head())) }
+        let show_loaded: phig.git.Loaded = .Commit { detail }
+        let show_target: Target = .Show { rev: "HEAD", paths: [] }
+        let shown = encode_snapshot(repo, show_target, 0u64, 256u64, show_loaded)
+        assert shown.contains("\"text\":\"+a\\\\t\\\\e\\\\xFF\"")
+        assert shown.contains("\"diff\":{\"files\":[],\"lines\":[{\"kind\":\"added\",\"text\":")
+        assert shown.ends_with("\"truncated\":true,\"continuation\":null}}")
+    }
+}
+
+test "pagination slices, sorts, truncates and continues exactly" {
+    provide { std.sys.Host } {
+        let repo = mk_repo(.None, .Sha1)
+        let s0 = mk_stash("stash@{0}", "1111111111111111111111111111111111111111", [feature_head()], .Some(100i64), "zero")
+        let s1 = mk_stash("stash@{1}", "2222222222222222222222222222222222222222", [base_head()], .None, "one")
+        let stashes: phig.git.Loaded = .Stashes { stashes: [s0, s1] }
+        let stash_target: Target = .Stash
+        let first = encode_snapshot(repo, stash_target, 0u64, 1u64, stashes)
+        assert first.contains("\"selector\":\"stash@{0}\"") && !first.contains("stash@{1}")
+        assert first.ends_with("\"truncated\":true,\"continuation\":1}}")
+        let second = encode_snapshot(repo, stash_target, 1u64, 1u64, stashes)
+        assert second.contains("\"selector\":\"stash@{1}\"") && !second.contains("stash@{0}")
+        assert second.contains("\"timestamp\":null")
+        assert first.contains("\"timestamp\":100")
+        assert second.ends_with("\"truncated\":false,\"continuation\":null}}")
+        let past = encode_snapshot(repo, stash_target, 5u64, 2u64, stashes)
+        assert past.contains("\"offset\":5,\"data\":[],\"truncated\":false,\"continuation\":null}}")
+        let zero = encode_snapshot(repo, stash_target, 0u64, 0u64, stashes)
+        assert zero.contains("\"offset\":0,\"data\":[],\"truncated\":true,\"continuation\":0}}")
+        let huge = encode_snapshot(repo, stash_target, std.u64.MAX, 2u64, stashes)
+        assert huge.contains("\"offset\":18446744073709551615,\"data\":[],\"truncated\":false,\"continuation\":null}}")
+        let empty: phig.git.Loaded = .Stashes { stashes: [] }
+        let none = encode_snapshot(repo, stash_target, 0u64, 256u64, empty)
+        assert none.contains("\"data\":[],\"truncated\":false,\"continuation\":null}}")
+
+        // refs sort by full-name bytes before slicing
+        let rz = mk_ref(p("refs/heads/z"), p("z"), .Local, feature_head(), .None, .None, "z", .Some(1i64), false)
+        let ra = mk_ref(p("refs/heads/a"), p("a"), .Local, base_head(), .None, .None, "a", .None, false)
+        let refs: phig.git.Loaded = .Refs { refs: [rz, ra] }
+        let refs_target: Target = .Refs
+        let r0 = encode_snapshot(repo, refs_target, 0u64, 1u64, refs)
+        let ria = r0.find("\"display\":\"refs/heads/a\"") ?? 0
+        assert ria > 0 && r0.contains("\"display\":\"a\"") && !r0.contains("refs/heads/z")
+        assert r0.ends_with("\"truncated\":true,\"continuation\":1}}")
+        let r1 = encode_snapshot(repo, refs_target, 1u64, 1u64, refs)
+        assert r1.contains("\"display\":\"refs/heads/z\"") && !r1.contains("refs/heads/a")
+        assert r1.ends_with("\"truncated\":false,\"continuation\":null}}")
+
+        // status sorts entries by path bytes, keeps the branch header, and slices only entries
+        let entries: Vec<phig.domain.StatusEntry> = [
+            simple_entry("z.txt", 46u8, 77u8),
+            simple_entry("a.txt", 77u8, 46u8),
+            simple_entry("m.txt", 63u8, 63u8),
+        ]
+        let status = phig.domain.Status {
+            branch: .Some("main")
+            oid: .Some(oid(feature_head()))
+            upstream: .Some("origin/main")
+            ahead: 2u64
+            behind: 3u64
+            entries
+        }
+        let status_loaded: phig.git.Loaded = .Status { status }
+        let status_target: Target = .Status
+        let st0 = encode_snapshot(repo, status_target, 0u64, 2u64, status_loaded)
+        assert st0.contains("\"data\":{\"ahead\":2,\"behind\":3,\"branch\":\"main\",\"entries\":[")
+        assert st0.contains("\"upstream\":\"origin/main\"")
+        let pos_a = st0.find("\"display\":\"a.txt\"") ?? 0
+        let pos_m = st0.find("\"display\":\"m.txt\"") ?? 0
+        assert pos_a > 0 && pos_a < pos_m && !st0.contains("\"display\":\"z.txt\"")
+        assert st0.ends_with("\"truncated\":true,\"continuation\":2}}")
+        let st1 = encode_snapshot(repo, status_target, 1u64, 2u64, status_loaded)
+        let pos_m1 = st1.find("\"display\":\"m.txt\"") ?? 0
+        let pos_z1 = st1.find("\"display\":\"z.txt\"") ?? 0
+        assert pos_m1 > 0 && pos_m1 < pos_z1 && !st1.contains("\"display\":\"a.txt\"")
+        assert st1.ends_with("\"truncated\":false,\"continuation\":null}}")
+
+        // tree sort compares raw path bytes (0x80 after ASCII z)
+        let ti = mk_tree_entry("100644", .Blob, feature_head(), .Some(1u64), pb([128u8]))
+        let tz = mk_tree_entry("100644", .Blob, base_head(), .Some(1u64), p("z"))
+        let tree_loaded: phig.git.Loaded = .Tree { entries: [ti, tz] }
+        let tree_target: Target = .Tree { rev: "HEAD", path: .None }
+        let t0 = encode_snapshot(repo, tree_target, 0u64, 1u64, tree_loaded)
+        assert t0.contains("\"display\":\"z\"") && !t0.contains("gA==")
+        assert t0.ends_with("\"truncated\":true,\"continuation\":1}}")
+        let t1 = encode_snapshot(repo, tree_target, 1u64, 1u64, tree_loaded)
+        assert t1.contains("\"bytesBase64\":\"gA==\"") && t1.contains("\"display\":\"\\\\x80\"")
+        assert t1.ends_with("\"truncated\":false,\"continuation\":null}}")
+
+        // blame paginates rows in source order
+        let l1 = mk_blame(1u64, 1u64, feature_head(), "A", "a@e", .None, "s", p("f.txt"), "one", false, .None)
+        let l2 = mk_blame(2u64, 3u64, base_head(), "B", "b@e", .Some(10i64), "s2", p("f.txt"), "two", true, .None)
+        let blame_loaded: phig.git.Loaded = .Blame { lines: [l1, l2] }
+        let blame_target: Target = .Blame { rev: "HEAD", path: p("f.txt") }
+        let b0 = encode_snapshot(repo, blame_target, 0u64, 1u64, blame_loaded)
+        assert b0.contains("\"final_line\":1,\"id\":") && !b0.contains("\"final_line\":2")
+        assert b0.contains("\"author_time\":null")
+        assert b0.ends_with("\"truncated\":true,\"continuation\":1}}")
+        let b1 = encode_snapshot(repo, blame_target, 1u64, 1u64, blame_loaded)
+        assert b1.contains("\"final_line\":2,\"id\":") && b1.contains("\"original_line\":3")
+        assert !b1.contains("\"final_line\":1")
+        assert b1.ends_with("\"truncated\":false,\"continuation\":null}}")
+    }
+}
+
+test "snapshot requests carry paths, absent revisions and absent compare bases" {
+    provide { std.sys.Host } {
+        let repo = mk_repo(.None, .Sha1)
+        let log_target: Target = .Log { range: phig.domain.Range { rev: .None, scope: phig.domain.RefScope { all: true, branches: false, remotes: false, tags: true }, paths: [p("src/a"), pb([98u8, 255u8])] } }
+        let history: phig.git.Loaded = .History { commits: [], more: false }
+        let log_out = encode_snapshot(repo, log_target, 0u64, 10u64, history)
+        assert log_out.contains("\"request\":{\"paths\":[{\"bytesBase64\":\"c3JjL2E=\",\"display\":\"src/a\"},{\"bytesBase64\":\"Yv8=\",\"display\":\"b\\\\xFF\"}],\"revision\":null,\"scope\":{\"all\":true,\"branches\":false,\"remotes\":false,\"tags\":true}}")
+
+        let show_target: Target = .Show { rev: "v1", paths: [p("a"), pb([255u8])] }
+        let detail = phig.domain.CommitDetail { commit: feature_commit(), diff: phig.domain.Diff.empty(), parent: .None }
+        let show_loaded: phig.git.Loaded = .Commit { detail }
+        let show_out = encode_snapshot(repo, show_target, 0u64, 256u64, show_loaded)
+        assert show_out.contains("\"request\":{\"paths\":[{\"bytesBase64\":\"YQ==\",\"display\":\"a\"},{\"bytesBase64\":\"/w==\",\"display\":\"\\\\xFF\"}],\"revision\":\"v1\"}")
+        assert show_out.contains("\"diff\":{\"files\":[],\"lines\":[],\"truncated\":false}")
+
+        let comparison = phig.domain.Comparison {
+            mode: .MergeBase
+            requested_base: "main"
+            requested_head: "HEAD"
+            base: oid(feature_head())
+            head: oid(feature_head())
+            merge_base: .None
+            ahead: 0u64
+            behind: 0u64
+        }
+        let cmp_loaded: phig.git.Loaded = .Compare { comparison, diff: phig.domain.Diff.empty() }
+        let cmp_target: Target = .Compare { base: .None, head: "HEAD", paths: [p("src/x")] }
+        let cmp_out = encode_snapshot(repo, cmp_target, 0u64, 256u64, cmp_loaded)
+        assert cmp_out.contains("\"request\":{\"base\":null,\"head\":\"HEAD\",\"mode\":\"merge-base\",\"paths\":[{\"bytesBase64\":\"c3JjL3g=\",\"display\":\"src/x\"}]}")
+        assert cmp_out.contains("\"data\":{\"ahead\":0,\"behind\":0,\"diff\":{\"files\":[],\"lines\":[],\"truncated\":false},\"merge_base\":null,\"mode\":\"merge-base\",\"requested_base\":\"main\",\"requested_head\":\"HEAD\"")
+
+        let exact = phig.domain.Comparison {
+            mode: .Exact
+            requested_base: "L"
+            requested_head: "R"
+            base: oid(feature_head())
+            head: oid(base_head())
+            merge_base: .None
+            ahead: 0u64
+            behind: 0u64
+        }
+        let diff_loaded: phig.git.Loaded = .Compare { comparison: exact, diff: phig.domain.Diff.empty() }
+        let diff_target: Target = .Diff { left: "L", right: "R", paths: [p("p")] }
+        let diff_out = encode_snapshot(repo, diff_target, 0u64, 256u64, diff_loaded)
+        assert diff_out.contains("\"request\":{\"left\":\"L\",\"mode\":\"exact\",\"paths\":[{\"bytesBase64\":\"cA==\",\"display\":\"p\"}],\"right\":\"R\"}")
+        assert diff_out.contains("\"mode\":\"exact\",\"requested_base\":\"L\",\"requested_head\":\"R\"")
+
+        let loaded_history: phig.git.Loaded = .History { commits: [], more: true }
+        let log_edge_target: Target = .Log { range: phig.domain.Range { rev: .Some("HEAD"), scope: phig.domain.RefScope { all: false, branches: false, remotes: false, tags: false }, paths: [] } }
+        let edge = encode_snapshot(repo, log_edge_target, 7u64, 5u64, loaded_history)
+        assert edge.contains("\"data\":{\"commits\":[],\"has_more\":true,\"limit\":5,\"offset\":7}")
+        assert edge.ends_with("\"truncated\":true,\"continuation\":7}}")
+        let edge_max = encode_snapshot(repo, log_edge_target, std.u64.MAX, 5u64, loaded_history)
+        assert edge_max.ends_with("\"truncated\":true,\"continuation\":18446744073709551615}}")
+    }
+}
+
+priv fn parse_json(text: str) -> Option<std.json.Value> {
+    try {
+        Option.Some(std.json.decode<std.json.Value>(text)?)
+    } catch {
+        e => {
+            let _ = e
+            Option.None
+        }
+    }
+}
+
+priv fn collect_required(v: std.json.Value, mut out: Vec<str>) {
+    match v {
+        .Object { keys, values } => {
+            let n = std.num.min(keys.len(), values.len())
+            for i in 0..n {
+                if keys[i] == "required" {
+                    match values[i] {
+                        .List { items } => {
+                            for j in 0..items.len() {
+                                let item = items[j]
+                                match item {
+                                    .Str { value } => out.push(value.clone())
+                                    _ => {}
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                collect_required(values[i], mut out)
+            }
+        }
+        .List { items } => {
+            for j in 0..items.len() {
+                collect_required(items[j], mut out)
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn required_of(schema: std.json.Value, def_name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    match schema.get_view("$$defs") {
+        .Some(defs) => match defs.get_view(def_name) {
+            .Some(def) => collect_required(def.clone(), mut out)
+            .None => {}
+        }
+        .None => {}
+    }
+    out
+}
+
+priv fn json_child(v: std.json.Value, key: str) -> std.json.Value {
+    match v.get_view(key) {
+        .Some(child) => child.to_owned()
+        .None => std.json.Value.Null
+    }
+}
+
+priv fn has_key_anywhere(v: std.json.Value, want: str) -> bool {
+    match v {
+        .Object { keys, values } => {
+            let n = std.num.min(keys.len(), values.len())
+            for i in 0..n {
+                if keys[i] == want {
+                    return true
+                }
+            }
+            for i in 0..n {
+                if has_key_anywhere(values[i], want) {
+                    return true
+                }
+            }
+            false
+        }
+        .List { items } => {
+            for j in 0..items.len() {
+                if has_key_anywhere(items[j], want) {
+                    return true
+                }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn assert_direct_required(v: std.json.Value, names: Vec<str>) {
+    for name in names {
+        assert v.get_view(name) is .Some(_)
+    }
+}
+
+priv fn assert_anywhere_required(v: std.json.Value, names: Vec<str>) {
+    for name in names {
+        assert has_key_anywhere(v, name)
+    }
+}
+
+priv fn assert_optional_oid(v: std.json.Value, names: Vec<str>) {
+    match v {
+        .Null => {}
+        .Object { .. } => assert_direct_required(v, names)
+        _ => assert false
+    }
+}
+
+test "every protocol kind carries the required fields declared by the schema" {
+    provide { std.sys.Host } {
+        let schema_text: str = std.sys.Fs.read_text("docs/schema/phig-1.schema.json")?
+        let schema = match parse_json(schema_text) {
+            .Some(value) => value
+            .None => {
+                assert false
+                return
+            }
+        }
+        let envelope_req = required_of(schema, "envelopeBase")
+        let version_req = required_of(schema, "versionEnvelope")
+        let snapshot_req = required_of(schema, "snapshotEnvelope")
+        let repository_req = required_of(schema, "snapshotRepository")
+        let path_req = required_of(schema, "path")
+        let oid_req = required_of(schema, "sha1Oid")
+        let common_req = required_of(schema, "selectionCommon")
+        assert envelope_req.len() >= 3u64
+        assert version_req.len() >= 2u64
+        assert snapshot_req.len() >= 7u64
+        assert repository_req.len() >= 3u64
+        assert path_req.len() >= 2u64
+        assert oid_req.len() >= 2u64
+        assert common_req.len() >= 3u64
+
+        let version_value = match parse_json(version("1.10.0")) {
+            .Some(value) => value
+            .None => {
+                assert false
+                return
+            }
+        }
+        assert_direct_required(version_value, envelope_req)
+        assert_direct_required(json_child(version_value, "payload"), version_req)
+
+        let snapshot_names: [str; 9] = [
+            "log", "show", "compare", "diff", "refs", "status-showcase", "tree", "blame", "stash",
+        ]
+        for name in snapshot_names {
+            let text = fixture_text("snapshots/$name.json")
+            let value = match parse_json(text) {
+                .Some(parsed) => parsed
+                .None => {
+                    assert false
+                    continue
+                }
+            }
+            assert_direct_required(value, envelope_req)
+            let payload = json_child(value, "payload")
+            assert_direct_required(payload, snapshot_req)
+            let repository = json_child(payload, "repository")
+            assert_direct_required(repository, repository_req)
+            assert_direct_required(json_child(repository, "root"), path_req)
+            assert_optional_oid(json_child(repository, "generation"), oid_req)
+            assert json_child(payload, "request") is .Object { .. }
+        }
+
+        let selection_names: [str; 6] = ["commit", "ref", "file", "hunk", "line", "compare"]
+        for name in selection_names {
+            let text = fixture_text("snapshots/selection-$name.json")
+            let value = match parse_json(text) {
+                .Some(parsed) => parsed
+                .None => {
+                    assert false
+                    continue
+                }
+            }
+            assert_direct_required(value, envelope_req)
+            let payload = json_child(value, "payload")
+            assert_direct_required(payload, common_req)
+            let repository = json_child(payload, "repository")
+            assert_direct_required(repository, path_req)
+            assert_optional_oid(json_child(payload, "generation"), oid_req)
+            let kind_req = match json_child(payload, "kind") {
+                .Str { value } => match value {
+                    "commit" => required_of(schema, "commitSelection")
+                    "ref" => required_of(schema, "refSelection")
+                    "file" => required_of(schema, "fileSelection")
+                    "hunk" => required_of(schema, "hunkSelection")
+                    "line" => required_of(schema, "lineSelection")
+                    "compare" => required_of(schema, "compareSelection")
+                    _ => []
+                }
+                _ => []
+            }
+            assert kind_req.len() >= 1u64
+            assert_anywhere_required(payload, kind_req)
+            assert_direct_required(json_child(payload, "oid"), oid_req)
+        }
+    }
+}
+
+
+test "absent diff endpoints, selected parent and selection generation serialize as null" {
+    provide { std.sys.Host } {
+        let repo = mk_repo(.Some(feature_head()), .Sha1)
+        let diff = phig.domain.Diff.empty()
+        diff.files = [
+            mk_file(0u32, .None, .Some(p("new.txt")), 0u32, 0u32),
+            mk_file(1u32, .Some(p("gone.txt")), .None, 0u32, 0u32),
+        ]
+        let detail = phig.domain.CommitDetail { commit: feature_commit(), diff, parent: .None }
+        let loaded: phig.git.Loaded = .Commit { detail }
+        let target: Target = .Show { rev: "HEAD", paths: [] }
+        let got = encode_snapshot(repo, target, 0u64, 256u64, loaded)
+        assert got.contains("\"files\":[{\"header_line\":0,\"hunks\":[],\"new_path\":{\"bytesBase64\":\"bmV3LnR4dA==\",\"display\":\"new.txt\"},\"old_path\":null},{\"header_line\":1,\"hunks\":[],\"new_path\":null,\"old_path\":{\"bytesBase64\":\"Z29uZS50eHQ=\",\"display\":\"gone.txt\"}}],\"lines\":[],\"truncated\":false}")
+        assert got.contains("\"selected_parent\":null")
+        assert got.ends_with("\"truncated\":false,\"continuation\":null}}")
+
+        let s = Selection { root: p("/repo"), kind: "ref", oid: .Some(oid(feature_head())), reference: .Some(p("refs/heads/feature")) }
+        assert selection(s).contains("\"generation\":null")
+    }
+}

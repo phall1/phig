@@ -1,0 +1,864 @@
+/// Direct compact JSON encoding for `phig/1` snapshots and selections.
+namespace phig.protocol.encode
+
+priv fn sat_add(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+priv fn raw(mut out: std.bytes.Bytes, s: str) {
+    out.push_str(s)
+}
+
+priv fn string(mut out: std.bytes.Bytes, s: str) {
+    std.json.push_str(mut out, s)
+}
+
+priv fn string_bytes(mut out: std.bytes.Bytes, bytes: [u8]) {
+    std.json.push_str_bytes(mut out, bytes)
+}
+
+priv fn uint(mut out: std.bytes.Bytes, n: u64) {
+    out.push_u64(n)
+}
+
+priv fn int(mut out: std.bytes.Bytes, n: i64) {
+    out.push_i64(n)
+}
+
+priv fn boolean(mut out: std.bytes.Bytes, b: bool) {
+    if b { out.push_str("true") } else { out.push_str("false") }
+}
+
+priv fn null(mut out: std.bytes.Bytes) {
+    out.push_str("null")
+}
+
+/// Appends a quoted RFC 4648 base64 string without an intermediate text copy.
+priv fn base64_string(mut out: std.bytes.Bytes, bytes: [u8]) {
+    out.push_byte('"')
+    if bytes.len() > 0 {
+        let need = std.enc.base64_encoded_len(bytes.len(), std.enc.Base64.Standard)
+        let start = out.len()
+        out.resize(start + need, 0)
+        let dst: [u8] = out.slice_mut(start, start + need)
+        let written = std.enc.base64_encode_into(bytes, std.enc.Base64.Standard, mut dst)
+        out.truncate(start + written)
+    }
+    out.push_byte('"')
+}
+
+priv fn finish(out: std.bytes.Bytes) -> str {
+    out.to_str() ?? ""
+}
+
+priv fn write_opt_str(mut out: std.bytes.Bytes, value: Option<str>) {
+    match value {
+        .Some(s) => string(mut out, s)
+        .None => null(mut out)
+    }
+}
+
+priv fn write_opt_i64(mut out: std.bytes.Bytes, value: Option<i64>) {
+    match value {
+        .Some(n) => int(mut out, n)
+        .None => null(mut out)
+    }
+}
+
+priv fn write_hex(mut out: std.bytes.Bytes, id: phig.domain.Oid) {
+    let digits: [u8; 16] = b"0123456789abcdef"
+    let n = std.num.min(id.len.to_u64(), 32u64)
+    for i in 0..n {
+        let b = id.raw[i]
+        out.push_byte(digits[(b >> 4).to_u64()])
+        out.push_byte(digits[(b & 15).to_u64()])
+    }
+}
+
+priv fn write_oid(mut out: std.bytes.Bytes, id: phig.domain.Oid) {
+    raw(mut out, "{\"algorithm\":")
+    string(mut out, id.format().name())
+    raw(mut out, ",\"hex\":\"")
+    write_hex(mut out, id)
+    raw(mut out, "\"}")
+}
+
+priv fn write_opt_oid(mut out: std.bytes.Bytes, value: Option<phig.domain.Oid>) {
+    match value {
+        .Some(id) => write_oid(mut out, id)
+        .None => null(mut out)
+    }
+}
+
+/// A GitPath: `bytesBase64` then `display`.
+priv fn write_path(mut out: std.bytes.Bytes, path: phig.domain.Path) {
+    raw(mut out, "{\"bytesBase64\":")
+    base64_string(mut out, path.bytes.view_of())
+    raw(mut out, ",\"display\":")
+    string(mut out, path.display)
+    out.push_byte('}')
+}
+
+priv fn write_opt_path(mut out: std.bytes.Bytes, value: Option<phig.domain.Path>) {
+    match value {
+        .Some(path) => write_path(mut out, path)
+        .None => null(mut out)
+    }
+}
+
+/// A repository locator path: `display` then `bytesBase64`.
+priv fn write_encoded_path(mut out: std.bytes.Bytes, path: phig.domain.Path) {
+    raw(mut out, "{\"display\":")
+    string(mut out, path.display)
+    raw(mut out, ",\"bytesBase64\":")
+    base64_string(mut out, path.bytes.view_of())
+    out.push_byte('}')
+}
+
+priv fn write_paths(mut out: std.bytes.Bytes, paths: Vec<phig.domain.Path>) {
+    out.push_byte('[')
+    for i in 0..paths.len() {
+        if i > 0 { out.push_byte(',') }
+        write_path(mut out, paths[i])
+    }
+    out.push_byte(']')
+}
+
+priv fn write_signature(mut out: std.bytes.Bytes, sig: phig.domain.Signature) {
+    raw(mut out, "{\"email\":")
+    string(mut out, sig.email)
+    raw(mut out, ",\"name\":")
+    string(mut out, sig.name)
+    raw(mut out, ",\"timestamp\":")
+    int(mut out, sig.time)
+    raw(mut out, ",\"timezone\":")
+    string(mut out, sig.zone)
+    out.push_byte('}')
+}
+
+priv fn append_short_ref_name(mut out: std.bytes.Bytes, name: str) {
+    if name.starts_with("refs/heads/") {
+        out.push_str(name[11..])
+    } else if name.starts_with("refs/remotes/") {
+        out.push_str(name[13..])
+    } else if name.starts_with("refs/tags/") {
+        out.push_str(name[10..])
+    } else {
+        out.push_str(name)
+    }
+}
+
+/// Git's `--decorate=short` spelling of a full-refname decoration.
+priv fn short_decoration(decoration: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(decoration.len())
+    if decoration.starts_with("HEAD -> ") {
+        out.push_str("HEAD -> ")
+        append_short_ref_name(mut out, decoration[8..])
+    } else if decoration.starts_with("tag: ") {
+        out.push_str("tag: ")
+        append_short_ref_name(mut out, decoration[5..])
+    } else {
+        append_short_ref_name(mut out, decoration)
+    }
+    finish(out)
+}
+
+priv fn write_decorations(mut out: std.bytes.Bytes, decorations: Vec<str>) {
+    out.push_byte('[')
+    for i in 0..decorations.len() {
+        if i > 0 { out.push_byte(',') }
+        string(mut out, short_decoration(decorations[i]))
+    }
+    out.push_byte(']')
+}
+
+priv fn write_commit(mut out: std.bytes.Bytes, commit: phig.domain.Commit) {
+    raw(mut out, "{\"author\":")
+    write_signature(mut out, commit.author)
+    raw(mut out, ",\"body\":")
+    string(mut out, commit.body)
+    raw(mut out, ",\"committer\":")
+    write_signature(mut out, commit.committer)
+    raw(mut out, ",\"decorations\":")
+    write_decorations(mut out, commit.decorations)
+    raw(mut out, ",\"id\":")
+    write_oid(mut out, commit.id)
+    raw(mut out, ",\"parents\":[")
+    for i in 0..commit.parents.len() {
+        if i > 0 { out.push_byte(',') }
+        write_oid(mut out, commit.parents[i])
+    }
+    raw(mut out, "],\"subject\":")
+    string(mut out, commit.subject)
+    out.push_byte('}')
+}
+
+priv fn write_ref_scope(mut out: std.bytes.Bytes, scope: phig.domain.RefScope) {
+    raw(mut out, "{\"all\":")
+    boolean(mut out, scope.all)
+    raw(mut out, ",\"branches\":")
+    boolean(mut out, scope.branches)
+    raw(mut out, ",\"remotes\":")
+    boolean(mut out, scope.remotes)
+    raw(mut out, ",\"tags\":")
+    boolean(mut out, scope.tags)
+    out.push_byte('}')
+}
+
+priv fn write_history_page(mut out: std.bytes.Bytes, commits: Vec<phig.domain.Commit>, offset: u64, items: u64, more: bool) {
+    raw(mut out, "{\"commits\":[")
+    for i in 0..commits.len() {
+        if i > 0 { out.push_byte(',') }
+        write_commit(mut out, commits[i])
+    }
+    raw(mut out, "],\"has_more\":")
+    boolean(mut out, more)
+    raw(mut out, ",\"limit\":")
+    uint(mut out, items)
+    raw(mut out, ",\"offset\":")
+    uint(mut out, offset)
+    out.push_byte('}')
+}
+
+priv fn line_kind_name(kind: phig.domain.LineKind) -> str {
+    match kind {
+        .FileHeader => "file-header"
+        .HunkHeader => "hunk-header"
+        .Added => "added"
+        .Removed => "removed"
+        .Context => "context"
+        .Metadata => "metadata"
+    }
+}
+
+priv fn write_hunk(mut out: std.bytes.Bytes, hunk: phig.domain.Hunk) {
+    raw(mut out, "{\"header_line\":")
+    uint(mut out, hunk.header.to_u64())
+    raw(mut out, ",\"new_lines\":")
+    uint(mut out, hunk.new_lines.to_u64())
+    raw(mut out, ",\"new_start\":")
+    uint(mut out, hunk.new_start.to_u64())
+    raw(mut out, ",\"old_lines\":")
+    uint(mut out, hunk.old_lines.to_u64())
+    raw(mut out, ",\"old_start\":")
+    uint(mut out, hunk.old_start.to_u64())
+    out.push_byte('}')
+}
+
+priv fn write_diff_file(mut out: std.bytes.Bytes, diff: phig.domain.Diff, file: phig.domain.DiffFile) {
+    raw(mut out, "{\"header_line\":")
+    uint(mut out, file.header.to_u64())
+    raw(mut out, ",\"hunks\":[")
+    let total = diff.hunks.len()
+    let from = std.num.min(file.first_hunk.to_u64(), total)
+    let to = std.num.min(file.end_hunk.to_u64(), total)
+    for i in from..to {
+        if i > from { out.push_byte(',') }
+        write_hunk(mut out, diff.hunks[i])
+    }
+    raw(mut out, "],\"new_path\":")
+    write_opt_path(mut out, file.new_path)
+    raw(mut out, ",\"old_path\":")
+    write_opt_path(mut out, file.old_path)
+    out.push_byte('}')
+}
+
+priv fn write_diff(mut out: std.bytes.Bytes, diff: phig.domain.Diff) {
+    raw(mut out, "{\"files\":[")
+    for i in 0..diff.files.len() {
+        if i > 0 { out.push_byte(',') }
+        write_diff_file(mut out, diff, diff.files[i])
+    }
+    raw(mut out, "],\"lines\":[")
+    let scratch = std.bytes.Bytes.with_capacity(128)
+    for i in 0..diff.lines.len() {
+        if i > 0 { out.push_byte(',') }
+        let line = diff.lines[i]
+        raw(mut out, "{\"kind\":")
+        string(mut out, line_kind_name(line.kind))
+        raw(mut out, ",\"text\":")
+        scratch.clear()
+        phig.text.push_visible(mut scratch, diff.line_text(i))
+        string_bytes(mut out, scratch.view_of())
+        out.push_byte('}')
+    }
+    raw(mut out, "],\"truncated\":")
+    boolean(mut out, diff.truncated)
+    out.push_byte('}')
+}
+
+priv fn write_commit_detail(mut out: std.bytes.Bytes, detail: phig.domain.CommitDetail) {
+    raw(mut out, "{\"commit\":")
+    write_commit(mut out, detail.commit)
+    raw(mut out, ",\"diff\":")
+    write_diff(mut out, detail.diff)
+    raw(mut out, ",\"selected_parent\":")
+    write_opt_oid(mut out, detail.parent)
+    out.push_byte('}')
+}
+
+priv fn write_comparison(mut out: std.bytes.Bytes, comparison: phig.domain.Comparison, diff: phig.domain.Diff) {
+    raw(mut out, "{\"ahead\":")
+    uint(mut out, comparison.ahead)
+    raw(mut out, ",\"behind\":")
+    uint(mut out, comparison.behind)
+    raw(mut out, ",\"diff\":")
+    write_diff(mut out, diff)
+    raw(mut out, ",\"merge_base\":")
+    write_opt_oid(mut out, comparison.merge_base)
+    raw(mut out, ",\"mode\":")
+    string(mut out, comparison.mode.name())
+    raw(mut out, ",\"requested_base\":")
+    string(mut out, comparison.requested_base)
+    raw(mut out, ",\"requested_head\":")
+    string(mut out, comparison.requested_head)
+    raw(mut out, ",\"resolved_base\":")
+    write_oid(mut out, comparison.base)
+    raw(mut out, ",\"resolved_head\":")
+    write_oid(mut out, comparison.head)
+    out.push_byte('}')
+}
+
+priv fn ref_kind_name(kind: phig.domain.RefKind) -> str {
+    match kind {
+        .Local => "local-branch"
+        .Remote => "remote-branch"
+        .Tag => "tag"
+        .Stash => "stash"
+        .Other => "other"
+    }
+}
+
+priv fn write_ref(mut out: std.bytes.Bytes, r: phig.domain.Ref) {
+    raw(mut out, "{\"full_name\":")
+    write_path(mut out, r.full)
+    raw(mut out, ",\"is_head\":")
+    boolean(mut out, r.is_head)
+    raw(mut out, ",\"kind\":")
+    string(mut out, ref_kind_name(r.kind))
+    raw(mut out, ",\"peeled\":")
+    write_opt_oid(mut out, r.peeled)
+    raw(mut out, ",\"short_name\":")
+    write_path(mut out, r.short)
+    raw(mut out, ",\"subject\":")
+    string(mut out, r.subject)
+    raw(mut out, ",\"target\":")
+    write_oid(mut out, r.target)
+    raw(mut out, ",\"timestamp\":")
+    write_opt_i64(mut out, r.time)
+    raw(mut out, ",\"upstream\":")
+    write_opt_path(mut out, r.upstream)
+    out.push_byte('}')
+}
+
+priv fn write_status_code(mut out: std.bytes.Bytes, code: u8) {
+    if code == '.' || code == ' ' {
+        string(mut out, "Unmodified")
+        return
+    }
+    if code == 'M' {
+        string(mut out, "Modified")
+        return
+    }
+    if code == 'A' {
+        string(mut out, "Added")
+        return
+    }
+    if code == 'D' {
+        string(mut out, "Deleted")
+        return
+    }
+    if code == 'R' {
+        string(mut out, "Renamed")
+        return
+    }
+    if code == 'C' {
+        string(mut out, "Copied")
+        return
+    }
+    if code == 'U' {
+        string(mut out, "UpdatedButUnmerged")
+        return
+    }
+    if code == '?' {
+        string(mut out, "Untracked")
+        return
+    }
+    if code == '!' {
+        string(mut out, "Ignored")
+        return
+    }
+    raw(mut out, "{\"Unknown\":")
+    let tmp = std.bytes.Bytes.with_capacity(2)
+    let _ = tmp.push_scalar(code.to_u32())
+    string(mut out, finish(tmp))
+    out.push_byte('}')
+}
+
+priv fn write_stage(mut out: std.bytes.Bytes, stage: phig.domain.Stage) {
+    raw(mut out, "{\"mode\":")
+    string(mut out, stage.mode)
+    raw(mut out, ",\"oid\":")
+    write_opt_oid(mut out, stage.oid)
+    out.push_byte('}')
+}
+
+priv fn write_conflict(mut out: std.bytes.Bytes, conflict: phig.domain.Conflict) {
+    raw(mut out, "{\"base\":")
+    write_stage(mut out, conflict.base)
+    raw(mut out, ",\"ours\":")
+    write_stage(mut out, conflict.ours)
+    raw(mut out, ",\"theirs\":")
+    write_stage(mut out, conflict.theirs)
+    raw(mut out, ",\"worktree_mode\":")
+    string(mut out, conflict.worktree_mode)
+    out.push_byte('}')
+}
+
+priv fn write_status_entry(mut out: std.bytes.Bytes, entry: phig.domain.StatusEntry) {
+    raw(mut out, "{\"conflict\":")
+    match entry.conflict {
+        .Some(conflict) => write_conflict(mut out, conflict)
+        .None => null(mut out)
+    }
+    raw(mut out, ",\"head_mode\":")
+    write_opt_str(mut out, entry.head_mode)
+    raw(mut out, ",\"head_oid\":")
+    write_opt_oid(mut out, entry.head_oid)
+    raw(mut out, ",\"index\":")
+    write_status_code(mut out, entry.index)
+    raw(mut out, ",\"index_mode\":")
+    write_opt_str(mut out, entry.index_mode)
+    raw(mut out, ",\"index_oid\":")
+    write_opt_oid(mut out, entry.index_oid)
+    raw(mut out, ",\"original_path\":")
+    write_opt_path(mut out, entry.original)
+    raw(mut out, ",\"path\":")
+    write_path(mut out, entry.path)
+    raw(mut out, ",\"submodule\":")
+    string(mut out, entry.submodule)
+    raw(mut out, ",\"worktree\":")
+    write_status_code(mut out, entry.worktree)
+    raw(mut out, ",\"worktree_mode\":")
+    write_opt_str(mut out, entry.worktree_mode)
+    out.push_byte('}')
+}
+
+priv fn write_status(mut out: std.bytes.Bytes, status: phig.domain.Status, order: Vec<u64>, start: u64, end: u64) {
+    raw(mut out, "{\"ahead\":")
+    uint(mut out, status.ahead)
+    raw(mut out, ",\"behind\":")
+    uint(mut out, status.behind)
+    raw(mut out, ",\"branch\":")
+    write_opt_str(mut out, status.branch)
+    raw(mut out, ",\"entries\":[")
+    for pos in start..end {
+        if pos > start { out.push_byte(',') }
+        write_status_entry(mut out, status.entries[order[pos]])
+    }
+    raw(mut out, "],\"oid\":")
+    write_opt_oid(mut out, status.oid)
+    raw(mut out, ",\"upstream\":")
+    write_opt_str(mut out, status.upstream)
+    out.push_byte('}')
+}
+
+priv fn tree_kind_name(kind: phig.domain.EntryKind) -> str {
+    match kind {
+        .Blob => "blob"
+        .Tree => "tree"
+        .Commit => "commit"
+        .Unknown => "unknown"
+    }
+}
+
+priv fn write_tree_entry(mut out: std.bytes.Bytes, entry: phig.domain.TreeEntry) {
+    raw(mut out, "{\"id\":")
+    write_oid(mut out, entry.id)
+    raw(mut out, ",\"kind\":")
+    string(mut out, tree_kind_name(entry.kind))
+    raw(mut out, ",\"mode\":")
+    string(mut out, entry.mode)
+    raw(mut out, ",\"path\":")
+    write_path(mut out, entry.path)
+    raw(mut out, ",\"size\":")
+    match entry.size {
+        .Some(size) => uint(mut out, size)
+        .None => null(mut out)
+    }
+    out.push_byte('}')
+}
+
+priv fn write_blame_line(mut out: std.bytes.Bytes, line: phig.domain.BlameLine, mut scratch: std.bytes.Bytes) {
+    raw(mut out, "{\"author\":")
+    string(mut out, line.author)
+    raw(mut out, ",\"author_mail\":")
+    string(mut out, line.author_mail)
+    raw(mut out, ",\"author_time\":")
+    write_opt_i64(mut out, line.author_time)
+    raw(mut out, ",\"boundary\":")
+    boolean(mut out, line.boundary)
+    raw(mut out, ",\"content\":")
+    scratch.clear()
+    phig.text.push_visible(mut scratch, line.content.view_of())
+    string_bytes(mut out, scratch.view_of())
+    raw(mut out, ",\"filename\":")
+    write_path(mut out, line.filename)
+    raw(mut out, ",\"final_line\":")
+    uint(mut out, line.final_line)
+    raw(mut out, ",\"id\":")
+    write_oid(mut out, line.id)
+    raw(mut out, ",\"original_line\":")
+    uint(mut out, line.original_line)
+    raw(mut out, ",\"previous\":")
+    match line.previous {
+        .Some(previous) => {
+            raw(mut out, "[")
+            write_oid(mut out, previous.0)
+            out.push_byte(',')
+            write_path(mut out, previous.1)
+            out.push_byte(']')
+        }
+        .None => null(mut out)
+    }
+    raw(mut out, ",\"summary\":")
+    string(mut out, line.summary)
+    out.push_byte('}')
+}
+
+priv fn write_stash(mut out: std.bytes.Bytes, stash: phig.domain.Stash) {
+    raw(mut out, "{\"id\":")
+    write_oid(mut out, stash.id)
+    raw(mut out, ",\"parents\":[")
+    for i in 0..stash.parents.len() {
+        if i > 0 { out.push_byte(',') }
+        write_oid(mut out, stash.parents[i])
+    }
+    raw(mut out, "],\"selector\":")
+    string(mut out, stash.selector)
+    raw(mut out, ",\"subject\":")
+    string(mut out, stash.subject)
+    raw(mut out, ",\"timestamp\":")
+    write_opt_i64(mut out, stash.time)
+    out.push_byte('}')
+}
+
+priv fn target_name(target: phig.protocol.Target) -> str {
+    match target {
+        .Log { .. } => "log"
+        .Show { .. } => "show"
+        .Compare { .. } => "compare"
+        .Diff { .. } => "diff"
+        .Refs => "refs"
+        .Status => "status"
+        .Tree { .. } => "tree"
+        .Blame { .. } => "blame"
+        .Stash => "stash"
+    }
+}
+
+priv fn write_repository(mut out: std.bytes.Bytes, repo: phig.domain.Repository) {
+    raw(mut out, "{\"root\":")
+    write_encoded_path(mut out, repo.root)
+    raw(mut out, ",\"generation\":")
+    write_opt_oid(mut out, repo.head)
+    raw(mut out, ",\"objectFormat\":")
+    string(mut out, repo.format.name())
+    out.push_byte('}')
+}
+
+priv fn write_request(mut out: std.bytes.Bytes, target: phig.protocol.Target) {
+    out.push_byte('{')
+    match target {
+        .Log { range } => {
+            raw(mut out, "\"paths\":")
+            write_paths(mut out, range.paths)
+            raw(mut out, ",\"revision\":")
+            write_opt_str(mut out, range.rev)
+            raw(mut out, ",\"scope\":")
+            write_ref_scope(mut out, range.scope)
+        }
+        .Show { rev, paths } => {
+            raw(mut out, "\"paths\":")
+            write_paths(mut out, paths)
+            raw(mut out, ",\"revision\":")
+            string(mut out, rev)
+        }
+        .Compare { base, head, paths } => {
+            raw(mut out, "\"base\":")
+            write_opt_str(mut out, base)
+            raw(mut out, ",\"head\":")
+            string(mut out, head)
+            raw(mut out, ",\"mode\":\"merge-base\",\"paths\":")
+            write_paths(mut out, paths)
+        }
+        .Diff { left, right, paths } => {
+            raw(mut out, "\"left\":")
+            string(mut out, left)
+            raw(mut out, ",\"mode\":\"exact\",\"paths\":")
+            write_paths(mut out, paths)
+            raw(mut out, ",\"right\":")
+            string(mut out, right)
+        }
+        .Tree { rev, path } => {
+            raw(mut out, "\"path\":")
+            write_opt_path(mut out, path)
+            raw(mut out, ",\"revision\":")
+            string(mut out, rev)
+        }
+        .Blame { rev, path } => {
+            raw(mut out, "\"path\":")
+            write_path(mut out, path)
+            raw(mut out, ",\"revision\":")
+            string(mut out, rev)
+        }
+        .Refs | .Status | .Stash => {}
+    }
+    out.push_byte('}')
+}
+
+priv fn page_bounds(total: u64, offset: u64, items: u64) -> (u64, u64, bool, Option<u64>) {
+    let end = std.num.min(sat_add(offset, items), total)
+    let start = std.num.min(offset, total)
+    let more = end < total
+    let next: Option<u64> = if more { .Some(end) } else { .None }
+    (start, end, more, next)
+}
+
+priv fn indices(count: u64) -> Vec<u64> {
+    let order: Vec<u64> = Vec.with_capacity<u64>(count)
+    for i in 0..count { order.push(i) }
+    order
+}
+
+
+priv fn write_refs_data(mut out: std.bytes.Bytes, refs: Vec<phig.domain.Ref>, offset: u64, items: u64) -> (bool, Option<u64>) {
+    let total = refs.len()
+    let (start, end, more, next) = page_bounds(total, offset, items)
+    let order = indices(total)
+    if total > 1 {
+        order.sort_by(|a: u64, b: u64| -> std.Ordering {
+            std.bytes.cmp(refs[a].full.bytes.view_of(), refs[b].full.bytes.view_of())
+        })
+    }
+    out.push_byte('[')
+    for pos in start..end {
+        if pos > start { out.push_byte(',') }
+        write_ref(mut out, refs[order[pos]])
+    }
+    out.push_byte(']')
+    (more, next)
+}
+
+priv fn write_status_data(mut out: std.bytes.Bytes, status: phig.domain.Status, offset: u64, items: u64) -> (bool, Option<u64>) {
+    let total = status.entries.len()
+    let (start, end, more, next) = page_bounds(total, offset, items)
+    let order = indices(total)
+    if total > 1 {
+        order.sort_by(|a: u64, b: u64| -> std.Ordering {
+            std.bytes.cmp(status.entries[a].path.bytes.view_of(), status.entries[b].path.bytes.view_of())
+        })
+    }
+    write_status(mut out, status, order, start, end)
+    (more, next)
+}
+
+priv fn write_tree_data(mut out: std.bytes.Bytes, entries: Vec<phig.domain.TreeEntry>, offset: u64, items: u64) -> (bool, Option<u64>) {
+    let total = entries.len()
+    let (start, end, more, next) = page_bounds(total, offset, items)
+    let order = indices(total)
+    if total > 1 {
+        order.sort_by(|a: u64, b: u64| -> std.Ordering {
+            std.bytes.cmp(entries[a].path.bytes.view_of(), entries[b].path.bytes.view_of())
+        })
+    }
+    out.push_byte('[')
+    for pos in start..end {
+        if pos > start { out.push_byte(',') }
+        write_tree_entry(mut out, entries[order[pos]])
+    }
+    out.push_byte(']')
+    (more, next)
+}
+
+priv fn write_blame_data(mut out: std.bytes.Bytes, lines: Vec<phig.domain.BlameLine>, offset: u64, items: u64) -> (bool, Option<u64>) {
+    let total = lines.len()
+    let (start, end, more, next) = page_bounds(total, offset, items)
+    out.push_byte('[')
+    let scratch = std.bytes.Bytes.with_capacity(128)
+    for i in start..end {
+        if i > start { out.push_byte(',') }
+        write_blame_line(mut out, lines[i], mut scratch)
+    }
+    out.push_byte(']')
+    (more, next)
+}
+
+priv fn write_stash_data(mut out: std.bytes.Bytes, stashes: Vec<phig.domain.Stash>, offset: u64, items: u64) -> (bool, Option<u64>) {
+    let total = stashes.len()
+    let (start, end, more, next) = page_bounds(total, offset, items)
+    out.push_byte('[')
+    for i in start..end {
+        if i > start { out.push_byte(',') }
+        write_stash(mut out, stashes[i])
+    }
+    out.push_byte(']')
+    (more, next)
+}
+
+priv fn write_unknown_data(mut out: std.bytes.Bytes) -> (bool, Option<u64>) {
+    null(mut out)
+    (false, .None)
+}
+
+priv fn write_data(mut out: std.bytes.Bytes, target: phig.protocol.Target, offset: u64, items: u64, loaded: phig.git.Loaded) -> (bool, Option<u64>) {
+    match target {
+        .Log { .. } => match loaded {
+            .History { commits, more } => {
+                write_history_page(mut out, commits, offset, items, more)
+                let next: Option<u64> = if more { .Some(sat_add(offset, commits.len())) } else { .None }
+                (more, next)
+            }
+            _ => write_unknown_data(mut out)
+        }
+        .Show { .. } => match loaded {
+            .Commit { detail } => {
+                write_commit_detail(mut out, detail)
+                (detail.diff.truncated, .None)
+            }
+            _ => write_unknown_data(mut out)
+        }
+        .Compare { .. } | .Diff { .. } => match loaded {
+            .Compare { comparison, diff } => {
+                write_comparison(mut out, comparison, diff)
+                (diff.truncated, .None)
+            }
+            _ => write_unknown_data(mut out)
+        }
+        .Refs => match loaded {
+            .Refs { refs } => write_refs_data(mut out, refs, offset, items)
+            _ => write_unknown_data(mut out)
+        }
+        .Status => match loaded {
+            .Status { status } => write_status_data(mut out, status, offset, items)
+            _ => write_unknown_data(mut out)
+        }
+        .Tree { .. } => match loaded {
+            .Tree { entries } => write_tree_data(mut out, entries, offset, items)
+            _ => write_unknown_data(mut out)
+        }
+        .Blame { .. } => match loaded {
+            .Blame { lines } => write_blame_data(mut out, lines, offset, items)
+            _ => write_unknown_data(mut out)
+        }
+        .Stash => match loaded {
+            .Stashes { stashes } => write_stash_data(mut out, stashes, offset, items)
+            _ => write_unknown_data(mut out)
+        }
+    }
+}
+
+/// Encodes one complete snapshot envelope.
+pub fn snapshot(repo: phig.domain.Repository, target: phig.protocol.Target, offset: u64, items: u64, loaded: phig.git.Loaded) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024)
+    raw(mut out, "{\"protocol\":\"phig/1\",\"kind\":\"snapshot\",\"payload\":{\"repository\":")
+    write_repository(mut out, repo)
+    raw(mut out, ",\"target\":")
+    string(mut out, target_name(target))
+    raw(mut out, ",\"request\":")
+    write_request(mut out, target)
+    raw(mut out, ",\"offset\":")
+    uint(mut out, offset)
+    raw(mut out, ",\"data\":")
+    let (truncated, next) = write_data(mut out, target, offset, items, loaded)
+    raw(mut out, ",\"truncated\":")
+    boolean(mut out, truncated)
+    raw(mut out, ",\"continuation\":")
+    match next {
+        .Some(value) => uint(mut out, value)
+        .None => null(mut out)
+    }
+    raw(mut out, "}}")
+    finish(out)
+}
+
+priv fn write_selection_oid(mut out: std.bytes.Bytes, key: str, value: Option<phig.domain.Oid>) {
+    match value {
+        .Some(id) => {
+            raw(mut out, ",\"")
+            raw(mut out, key)
+            raw(mut out, "\":")
+            write_oid(mut out, id)
+        }
+        .None => {}
+    }
+}
+
+priv fn write_selection_path(mut out: std.bytes.Bytes, key: str, value: Option<phig.domain.Path>) {
+    match value {
+        .Some(path) => {
+            raw(mut out, ",\"")
+            raw(mut out, key)
+            raw(mut out, "\":")
+            write_path(mut out, path)
+        }
+        .None => {}
+    }
+}
+
+/// Encodes one complete selection envelope.
+pub fn selection(s: phig.protocol.Selection) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    raw(mut out, "{\"protocol\":\"phig/1\",\"kind\":\"selection\",\"payload\":{\"repository\":")
+    write_encoded_path(mut out, s.root)
+    raw(mut out, ",\"generation\":")
+    write_opt_oid(mut out, s.generation)
+    raw(mut out, ",\"kind\":")
+    string(mut out, s.kind)
+    write_selection_oid(mut out, "oid", s.oid)
+    write_selection_oid(mut out, "parent", s.parent)
+    write_selection_path(mut out, "path", s.path)
+    write_selection_path(mut out, "reference", s.reference)
+    write_selection_path(mut out, "oldPath", s.old_path)
+    write_selection_path(mut out, "sourcePath", s.source_path)
+    match s.hunk {
+        .Some(hunk) => {
+            raw(mut out, ",\"hunk\":{\"oldStart\":")
+            uint(mut out, hunk.old_start)
+            raw(mut out, ",\"oldLines\":")
+            uint(mut out, hunk.old_lines)
+            raw(mut out, ",\"newStart\":")
+            uint(mut out, hunk.new_start)
+            raw(mut out, ",\"newLines\":")
+            uint(mut out, hunk.new_lines)
+            out.push_byte('}')
+        }
+        .None => {}
+    }
+    match s.line {
+        .Some(line) => {
+            raw(mut out, ",\"line\":{\"number\":")
+            uint(mut out, line.number)
+            raw(mut out, ",\"originalNumber\":")
+            uint(mut out, line.original_number)
+            out.push_byte('}')
+        }
+        .None => {}
+    }
+    match s.compare {
+        .Some(compare) => {
+            raw(mut out, ",\"compare\":{\"mode\":")
+            string(mut out, compare.mode.name())
+            raw(mut out, ",\"base\":")
+            write_oid(mut out, compare.base)
+            raw(mut out, ",\"head\":")
+            write_oid(mut out, compare.head)
+            raw(mut out, ",\"mergeBase\":")
+            write_opt_oid(mut out, compare.merge_base)
+            out.push_byte('}')
+        }
+        .None => {}
+    }
+    raw(mut out, "}}")
+    finish(out)
+}

@@ -1,0 +1,1 @@
+{"protocol":"phig/1","kind":"selection","payload":{"repository":{"display":"/repo","bytesBase64":"L3JlcG8="},"generation":{"algorithm":"sha1","hex":"2e40c42ceec9cc7f94865e007513ddbb0f48b766"},"kind":"ref","oid":{"algorithm":"sha1","hex":"2e40c42ceec9cc7f94865e007513ddbb0f48b766"},"reference":{"bytesBase64":"cmVmcy9oZWFkcy9mZWF0dXJl","display":"refs/heads/feature"}}}
