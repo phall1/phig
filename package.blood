@@ -1,0 +1,17 @@
+/// `phig`: a fast, focused terminal lens on Git history. The terminal thread owns a pure
+/// reducer and never waits on Git; a small worker pool runs the installed Git with explicit
+/// argument vectors and hands typed records back.
+Package {
+    name: "phig"
+    version: "2.0.0"
+    src: "src"
+    entry: "phig.main"
+    deps: [
+        Dep { name: "terminal", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "032e1c4ae9e4f613381895612f519292c8dff3a8", path: "pkg/terminal" }, caps: [.Env], allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "032e1c4ae9e4f613381895612f519292c8dff3a8", path: "pkg/ui/tokens" } }
+        Dep { name: "fuzzy", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "032e1c4ae9e4f613381895612f519292c8dff3a8", path: "pkg/fuzzy" } }
+        Dep { name: "syntax", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "032e1c4ae9e4f613381895612f519292c8dff3a8", path: "pkg/syntax" } }
+        Dep { name: "toml", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "032e1c4ae9e4f613381895612f519292c8dff3a8", path: "pkg/toml" } }
+    ]
+    ffi: Ffi {}
+}

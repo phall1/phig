@@ -1,0 +1,2 @@
+/// Git workers. The terminal thread hands jobs in and is woken when an answer is ready.
+namespace phig.pool

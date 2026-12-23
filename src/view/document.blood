@@ -1,0 +1,4 @@
+/// Commits, comparisons, changes, files and blames.
+namespace phig.view.document
+
+pub fn draw(mut g: terminal.Grid, d: phig.doc.Doc, a: phig.app.App, s: phig.view.paint.Scene, r: phig.layout.Rect, focused: bool) {}

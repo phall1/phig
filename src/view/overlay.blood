@@ -1,0 +1,5 @@
+/// Help, pickers, search and errors.
+namespace phig.view.overlay
+
+/// Draws whichever overlay is open over the finished frame.
+pub fn draw(mut g: terminal.Grid, a: phig.app.App, s: phig.view.paint.Scene) {}

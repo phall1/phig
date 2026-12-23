@@ -1,0 +1,85 @@
+/// Every colour and glyph phig paints with, resolved once for this terminal and configuration.
+namespace phig.theme
+
+@derive(Copy)
+pub struct Glyphs {
+    /// Cursor marker, one column.
+    pub cursor: u32
+    pub vline: u32
+    pub hline: u32
+    pub ellipsis: u32
+    pub folded: u32
+    pub unfolded: u32
+    pub commit: u32
+    pub merge: u32
+    pub root: u32
+    pub more_lanes: u32
+    /// Box pieces by `graph` direction mask (`UP | DOWN | LEFT | RIGHT`).
+    pub edges: [u32; 16]
+    /// Change-size bar cell.
+    pub bar: u32
+    pub tree_branch: u32
+    pub tree_last: u32
+    pub bullet: u32
+    pub arrow: u32
+    pub minus: u32
+}
+
+/// Styles carry a foreground (and attributes) over the default background unless their name says
+/// `_bg`. Monochrome themes keep every distinction with bold, dim, underline and reverse.
+pub struct Theme {
+    pub dark: bool
+    pub mono: bool
+    pub ascii: bool
+    pub glyphs: Glyphs
+    pub text: terminal.Style
+    pub strong: terminal.Style
+    /// Secondary text: dates, authors, paths' directories.
+    pub muted: terminal.Style
+    /// Rules, guides, line numbers.
+    pub faint: terminal.Style
+    pub accent: terminal.Style
+    pub added: terminal.Style
+    pub removed: terminal.Style
+    pub warning: terminal.Style
+    pub error: terminal.Style
+    /// Search and fuzzy matches.
+    pub found: terminal.Style
+    pub hunk: terminal.Style
+    /// Commit IDs.
+    pub id: terminal.Style
+    pub ref_head: terminal.Style
+    pub ref_local: terminal.Style
+    pub ref_remote: terminal.Style
+    pub ref_tag: terminal.Style
+    /// Row backgrounds; `Default` where the terminal cannot show a quiet one.
+    pub cursor_bg: terminal.Color
+    /// The cursor row of the pane without the focus.
+    pub idle_bg: terminal.Color
+    pub banner_bg: terminal.Color
+    pub added_bg: terminal.Color
+    pub removed_bg: terminal.Color
+    pub added_word_bg: terminal.Color
+    pub removed_word_bg: terminal.Color
+    pub overlay_bg: terminal.Color
+    pub lanes: Vec<terminal.Color>
+}
+
+/// `depth` and `dark` come from the terminal; `ascii` from the glyph policy.
+pub fn Theme.build(config: phig.config.ThemeConfig, depth: terminal.ColorDepth, dark: bool, ascii: bool) -> Theme {
+    let d = terminal.default_style()
+    Theme {
+        dark, mono: depth is .Mono, ascii
+        glyphs: Glyphs {
+            cursor: '>', vline: '|', hline: '-', ellipsis: '~', folded: '>', unfolded: 'v', commit: '*', merge: 'M', root: 'o', more_lanes: '~'
+            edges: [32; 16], bar: '#', tree_branch: '|', tree_last: '`', bullet: '*', arrow: '>', minus: '-'
+        }
+        text: d, strong: d, muted: d, faint: d, accent: d, added: d, removed: d, warning: d, error: d, found: d, hunk: d, id: d
+        ref_head: d, ref_local: d, ref_remote: d, ref_tag: d
+        cursor_bg: .Default, idle_bg: .Default, banner_bg: .Default, added_bg: .Default, removed_bg: .Default
+        added_word_bg: .Default, removed_word_bg: .Default, overlay_bg: .Default, lanes: [.Default]
+    }
+}
+
+/// The style of a syntax token; `Plain` is `text`.
+pub fn Theme.tone(t: Theme, tone: syntax.Tone) -> terminal.Style { t.text }

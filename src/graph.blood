@@ -1,0 +1,41 @@
+/// Commit graph lanes: which column each commit sits in and which edges cross its row.
+namespace phig.graph
+
+pub const UP: u8 = 1
+pub const DOWN: u8 = 2
+pub const LEFT: u8 = 4
+pub const RIGHT: u8 = 8
+
+@derive(Copy, Eq, Show)
+pub enum Node { None, Commit, Merge, Root, Fold }
+
+/// One cell. A lane takes two cells: its column, then the gap horizontal runs cross.
+@derive(Copy, Eq, Show)
+pub struct Cell { pub mask: u8 = 0, pub node: Node = .None, pub lane: u32 = 0 }
+
+/// The row's cells are `Graph.cells[start..start + len]`; `node` is the commit's cell.
+@derive(Copy, Eq, Show)
+pub struct RowSpan { pub start: u32, pub len: u32, pub node: u32, pub color: u32 }
+
+/// Rows for the commits pushed so far, plus the open lanes needed to add the next page without
+/// recomputing earlier rows. `lane` in a cell is a branch's stable colour number, not a column.
+pub struct Graph {
+    pub cells: Vec<Cell> = []
+    pub rows: Vec<RowSpan> = []
+    /// What each open column waits for, and its colour.
+    pub open: Vec<Option<Lane>> = []
+    pub next_color: u32 = 0
+    /// Per colour, the ref name its branch tip carries, shown again when the tip is off screen.
+    pub names: Vec<str> = []
+}
+
+@derive(Copy, Eq)
+pub struct Lane { pub wants: phig.domain.Oid, pub color: u32 }
+
+pub fn Graph.clear(mut g: Graph) { g = Graph {} }
+
+/// Adds one row per commit, continuing from the open lanes.
+pub fn Graph.push(mut g: Graph, commits: [phig.domain.Commit]) {}
+
+/// The widest row so far, in cells.
+pub fn Graph.width(g: Graph) -> u64 { 0 }

@@ -1,0 +1,5 @@
+/// Syntax tones for source and patch lines.
+namespace phig.highlight
+
+/// The language `pkg/syntax` should use for a file name; empty when it knows none.
+pub fn language(path: str) -> str { "" }

@@ -1,0 +1,6 @@
+/// Which words changed between two versions of a line.
+namespace phig.words
+
+/// Changed byte ranges of `old` and `new`, sorted, merged and on word boundaries. Both are empty
+/// when the lines are too different (or too long) for the marks to help.
+pub fn changed(old: str, new: str) -> (Vec<(u64, u64)>, Vec<(u64, u64)>) { ([], []) }

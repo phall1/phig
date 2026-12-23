@@ -1,3 +1,0 @@
-[env]
-# Keep distributed macOS binaries compatible with the documented support floor.
-MACOSX_DEPLOYMENT_TARGET = "12.0"

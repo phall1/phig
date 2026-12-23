@@ -1,0 +1,14 @@
+/// Header, footer and the divider.
+namespace phig.view.chrome
+
+/// The top row: tabs on the left, where we are on the right.
+pub fn header(mut g: terminal.Grid, a: phig.app.App, s: phig.view.paint.Scene, r: phig.layout.Rect) {}
+
+/// The bottom row: notice, search or key hints on the left, position on the right.
+pub fn footer(mut g: terminal.Grid, a: phig.app.App, s: phig.view.paint.Scene, r: phig.layout.Rect) {}
+
+/// The tab at header column `x`, for clicks.
+pub fn tab_at(a: phig.app.App, x: u64) -> Option<phig.app.Tab> { .None }
+
+/// A message where a pane has nothing to list: loading, empty or failed, centred in `r`.
+pub fn blank(mut g: terminal.Grid, s: phig.view.paint.Scene, r: phig.layout.Rect, title: str, detail: str) {}

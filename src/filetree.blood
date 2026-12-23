@@ -1,0 +1,48 @@
+/// A diff's changed files as a foldable directory tree.
+namespace phig.filetree
+
+pub struct Node {
+    /// The last path component; a directory chain with one child is joined (`src/app`).
+    pub name: str
+    pub depth: u32
+    /// Index into `Diff.files`; `None` for a directory.
+    pub file: Option<u32>
+    pub open: bool
+    pub added: u64
+    pub removed: u64
+    /// One past the last descendant in `nodes`.
+    pub end: u32
+    /// Whether a sibling follows, for the guides.
+    pub more: bool
+}
+
+/// Depth-first preorder: directories first, then files, case-insensitively.
+pub struct FileTree {
+    pub nodes: Vec<Node>
+    /// Indexes of the nodes not hidden under a folded directory.
+    pub visible: Vec<u32>
+    pub at: u64 = 0
+    pub top: u64 = 0
+}
+
+pub fn FileTree.build(diff: phig.domain.Diff) -> FileTree { FileTree { nodes: [], visible: [] } }
+
+/// Puts the cursor on `file`, unfolding what hides it.
+pub fn FileTree.reveal(mut t: FileTree, file: u32) {}
+
+/// Moves the cursor by `delta` rows, clamped.
+pub fn FileTree.move_by(mut t: FileTree, delta: i64) {}
+
+/// The file under the cursor; `None` on a directory.
+pub fn FileTree.file(t: FileTree) -> Option<u32> { .None }
+
+/// Opens or folds the directory under the cursor. False when it is on a file.
+pub fn FileTree.toggle(mut t: FileTree) -> bool { false }
+
+/// Folds an open directory, or goes to the parent. False when there is nowhere to go.
+pub fn FileTree.collapse(mut t: FileTree) -> bool { false }
+
+/// Opens a folded directory, or steps into an open one. False on a file.
+pub fn FileTree.expand(mut t: FileTree) -> bool { false }
+
+pub fn FileTree.set_all(mut t: FileTree, open: bool) {}

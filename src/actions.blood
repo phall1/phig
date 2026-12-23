@@ -1,0 +1,93 @@
+/// Every semantic action, its stable configuration name, its default keys and where people read
+/// about it. Key resolution, the palette, help, footers and the manual all come from `COMMANDS`.
+namespace phig.actions
+
+@derive(Copy, Eq, Show)
+pub enum Action {
+    Down, Up, PageDown, PageUp, First, Last
+    NextCommit, PreviousCommit
+    Open, Back, Quit
+    Peek, SwitchPane, Fullscreen
+    ViewHistory, ViewRefs, ViewChanges, ViewFiles, ViewStashes
+    Blame, OpenFile, FileHistory
+    NextFile, PreviousFile, NextHunk, PreviousHunk
+    Fold, FoldAll, UnfoldAll
+    FilePicker, FileTree
+    SplitDiff, ChangesOnly, Wrap, OtherSide, NextParent
+    Search, NextMatch, PreviousMatch
+    Mark, Compare, SwapCompare, CompareMode
+    Copy, Refresh, Redraw
+    Palette, Help
+}
+
+@derive(Copy, Eq, Show)
+pub enum Group { Move, Open, Views, Diff, Find, Compare, Other }
+
+pub struct Command {
+    pub action: Action
+    /// The name `[keys]` uses.
+    pub name: str
+    /// What the palette and help call it.
+    pub label: str
+    pub group: Group
+    /// Default keys in `phig.keys.parse` form, the one worth advertising first.
+    pub keys: Vec<str>
+}
+
+priv fn cmd(action: Action, name: str, label: str, group: Group, move keys: Vec<str>) -> Command {
+    Command { action, name: name.clone(), label: label.clone(), group, keys }
+}
+
+/// The whole catalog, in the order help and an unfiltered palette list it.
+pub fn commands() -> Vec<Command> {
+    [
+        cmd(.Down, "move-down", "Move down", .Move, ["j", "down"]),
+        cmd(.Up, "move-up", "Move up", .Move, ["k", "up"]),
+        cmd(.PageDown, "page-down", "Page down", .Move, ["space", "pagedown", "ctrl+d", "ctrl+f"]),
+        cmd(.PageUp, "page-up", "Page up", .Move, ["pageup", "ctrl+u", "ctrl+b"]),
+        cmd(.First, "first", "Go to the top", .Move, ["g", "home"]),
+        cmd(.Last, "last", "Go to the bottom", .Move, ["G", "end"]),
+        cmd(.NextCommit, "next-commit", "Next item, keeping the view open", .Move, ["J"]),
+        cmd(.PreviousCommit, "previous-commit", "Previous item, keeping the view open", .Move, ["K"]),
+        cmd(.Open, "open", "Open", .Open, ["enter", "right", "l"]),
+        cmd(.Back, "back", "Go back", .Open, ["esc", "left", "h", "backspace"]),
+        cmd(.Peek, "toggle-preview", "Peek without leaving the list", .Open, ["p"]),
+        cmd(.SwitchPane, "toggle-focus", "Switch pane", .Open, ["tab", "shift+tab"]),
+        cmd(.Fullscreen, "toggle-diff-fullscreen", "Full width on or off", .Open, ["F"]),
+        cmd(.OpenFile, "open-file", "Open the whole file at this line", .Open, ["o"]),
+        cmd(.Blame, "view-blame", "Blame this file", .Open, ["b"]),
+        cmd(.FileHistory, "file-history", "History of this file", .Open, ["H"]),
+        cmd(.ViewHistory, "view-log", "History", .Views, ["1", "m"]),
+        cmd(.ViewRefs, "view-refs", "Branches and tags", .Views, ["2", "r"]),
+        cmd(.ViewChanges, "view-status", "Working changes", .Views, ["3", "s"]),
+        cmd(.ViewFiles, "view-tree", "Files", .Views, ["4", "t"]),
+        cmd(.ViewStashes, "view-stash", "Stashes", .Views, ["5", "z"]),
+        cmd(.NextFile, "next-file", "Next file", .Diff, ["}", ")"]),
+        cmd(.PreviousFile, "previous-file", "Previous file", .Diff, ["{", "("]),
+        cmd(.NextHunk, "next-hunk", "Next change", .Diff, ["]"]),
+        cmd(.PreviousHunk, "previous-hunk", "Previous change", .Diff, ["["]),
+        cmd(.FilePicker, "file-picker", "Jump to a changed file", .Diff, ["f"]),
+        cmd(.FileTree, "toggle-diff-tree", "Changed files as a tree", .Diff, ["T"]),
+        cmd(.Fold, "fold", "Fold or unfold this file", .Diff, ["a"]),
+        cmd(.FoldAll, "diff-tree-collapse-all", "Fold everything", .Diff, ["-"]),
+        cmd(.UnfoldAll, "diff-tree-expand-all", "Unfold everything", .Diff, ["+", "="]),
+        cmd(.SplitDiff, "toggle-diff-style", "Side by side on or off", .Diff, ["S", "|"]),
+        cmd(.ChangesOnly, "toggle-diff-context", "Hide unchanged lines", .Diff, ["w"]),
+        cmd(.Wrap, "toggle-wrap", "Wrap long lines", .Diff, ["W"]),
+        cmd(.OtherSide, "toggle-status-diff", "Staged, unstaged or both", .Diff, ["d"]),
+        cmd(.NextParent, "next-parent", "Diff against the next merge parent", .Diff, ["P"]),
+        cmd(.Search, "search", "Search here", .Find, ["/"]),
+        cmd(.NextMatch, "next-match", "Next match", .Find, ["n"]),
+        cmd(.PreviousMatch, "previous-match", "Previous match", .Find, ["N"]),
+        cmd(.Palette, "palette", "Find any command", .Find, [":", "ctrl+p"]),
+        cmd(.Compare, "compare", "Compare with…", .Compare, ["c"]),
+        cmd(.Mark, "mark", "Mark as comparison base", .Compare, ["v"]),
+        cmd(.SwapCompare, "swap-compare", "Swap the two sides", .Compare, ["x"]),
+        cmd(.CompareMode, "toggle-compare-mode", "Merge base or exact", .Compare, ["M"]),
+        cmd(.Copy, "copy-selection", "Copy commit ID or path", .Other, ["y"]),
+        cmd(.Refresh, "refresh", "Reload from Git", .Other, ["R", "f5"]),
+        cmd(.Redraw, "redraw", "Redraw the screen", .Other, ["ctrl+l"]),
+        cmd(.Help, "help", "Keys and help", .Other, ["?"]),
+        cmd(.Quit, "quit", "Quit", .Other, ["q"]),
+    ]
+}

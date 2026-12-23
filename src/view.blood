@@ -1,0 +1,30 @@
+/// One frame of the whole screen.
+namespace phig.view
+
+pub fn frame(mut g: terminal.Grid, a: phig.app.App, s: phig.view.paint.Scene) {
+    terminal.clear(mut g)
+    let l = a.layout()
+    phig.view.chrome.header(mut g, a, s, l.header)
+    if l.list.w > 0 { list(mut g, a, s, l.list) }
+    if l.divider.w > 0 { terminal.vline(mut g, l.divider.x, l.divider.y, l.divider.h, .Single, s.theme.faint) }
+    if l.doc.w > 0 && a.docs.get_view(a.docs.len() - 1) is .Some(d) {
+        phig.view.document.draw(mut g, d, a, s, l.doc, a.focus is .Doc)
+    }
+    phig.view.chrome.footer(mut g, a, s, l.footer)
+    phig.view.overlay.draw(mut g, a, s)
+}
+
+priv fn list(mut g: terminal.Grid, a: phig.app.App, s: phig.view.paint.Scene, r: phig.layout.Rect) {
+    let focused = a.focus is .List
+    if a.tree is .Some(t) && !a.docs.is_empty() {
+        phig.view.lists.tree(mut g, t, a.docs[a.docs.len() - 1], s, r, focused)
+        return
+    }
+    match a.tab {
+        .History => phig.view.history.draw(mut g, a, s, r, focused)
+        .Refs => phig.view.lists.refs(mut g, a, s, r, focused)
+        .Changes => phig.view.lists.changes(mut g, a, s, r, focused)
+        .Files => phig.view.lists.files(mut g, a, s, r, focused)
+        .Stashes => phig.view.lists.stashes(mut g, a, s, r, focused)
+    }
+}

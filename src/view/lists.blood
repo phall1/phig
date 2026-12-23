@@ -1,0 +1,9 @@
+/// Refs, working changes, files, stashes and the changed-file tree.
+namespace phig.view.lists
+
+pub fn refs(mut g: terminal.Grid, a: phig.app.App, s: phig.view.paint.Scene, r: phig.layout.Rect, focused: bool) {}
+pub fn changes(mut g: terminal.Grid, a: phig.app.App, s: phig.view.paint.Scene, r: phig.layout.Rect, focused: bool) {}
+pub fn files(mut g: terminal.Grid, a: phig.app.App, s: phig.view.paint.Scene, r: phig.layout.Rect, focused: bool) {}
+pub fn stashes(mut g: terminal.Grid, a: phig.app.App, s: phig.view.paint.Scene, r: phig.layout.Rect, focused: bool) {}
+/// `d` is the document whose files `t` shows.
+pub fn tree(mut g: terminal.Grid, t: phig.filetree.FileTree, d: phig.doc.Doc, s: phig.view.paint.Scene, r: phig.layout.Rect, focused: bool) {}

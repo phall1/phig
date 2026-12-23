@@ -1,0 +1,7 @@
+/// Git's unified patch text as an indexed `Diff`.
+namespace phig.git.patch
+
+/// Never fails: text that is not a patch becomes `Metadata` lines. Reads binary, rename, copy,
+/// mode-only, new, deleted, quoted-path and no-newline forms; a patch cut at the byte limit keeps
+/// its whole lines.
+pub fn parse(move text: Vec<u8>, truncated: bool) -> phig.domain.Diff { phig.domain.Diff.empty() }

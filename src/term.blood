@@ -1,0 +1,23 @@
+/// The terminal loop: reads keys, feeds the app, hands its jobs to the workers and paints.
+namespace phig.term
+
+pub struct Settings {
+    pub alt_screen: bool = true
+    pub mouse: bool = true
+    pub color: phig.config.ColorMode = .Auto
+    pub glyphs: phig.config.GlyphMode = .Auto
+    pub dates: phig.config.DateMode = .Relative
+    pub syntax: bool = true
+    pub theme: phig.config.ThemeConfig = phig.config.ThemeConfig {}
+    /// Paint on and read from `/dev/tty`, leaving stdin and stdout alone (`phig select`).
+    pub tty: bool = false
+}
+
+pub enum End {
+    Quit
+    /// The selection was accepted; read it from the app.
+    Accepted
+    Signal { number: i32 }
+    NoTerminal
+    Broken { what: str }
+}

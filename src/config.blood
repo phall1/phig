@@ -1,0 +1,58 @@
+/// The configuration file: where it is, what it may say, and what it means.
+namespace phig.config
+
+@derive(Copy, Eq, Show)
+pub enum DateMode { Relative, Local, Iso, Unix }
+@derive(Copy, Eq, Show)
+pub enum ColorMode { Auto, Always, Never }
+@derive(Copy, Eq, Show)
+pub enum GlyphMode { Auto, Unicode, Ascii }
+
+/// Colour names or `#rrggbb`; `""` leaves the built-in choice for the terminal's background.
+pub struct ThemeConfig {
+    pub accent: str = ""
+    pub muted: str = ""
+    pub added: str = ""
+    pub removed: str = ""
+    pub warning: str = ""
+    pub error: str = ""
+    pub selection_fg: str = ""
+    pub selection_bg: str = ""
+    pub graph_lanes: Vec<str> = []
+}
+
+pub struct Config {
+    pub alternate_screen: bool = true
+    pub mouse: bool = true
+    pub date: DateMode = .Relative
+    pub color: ColorMode = .Auto
+    pub glyphs: GlyphMode = .Auto
+    pub clipboard: bool = true
+    pub split: bool = false
+    pub wrap: bool = true
+    pub syntax: bool = true
+    pub context: u64 = 3
+    pub algorithm: str = "histogram"
+    pub whitespace: str = "show"
+    pub compare_mode: phig.domain.CompareMode = .MergeBase
+    pub preferred_base: Option<str> = .None
+    pub history_page: u64 = 256
+    pub patch_bytes: u64 = 16_777_216
+    pub blob_bytes: u64 = 8_388_608
+    pub snapshot_items: u64 = 256
+    pub theme: ThemeConfig = ThemeConfig {}
+    pub keys: Vec<(str, str)> = []
+}
+
+/// Always names the file and what is wrong with it.
+@derive(Eq, Show)
+pub struct Error { pub message: str }
+
+/// A checked configuration, and the file it came from; `None` for built-in defaults.
+pub struct Loaded { pub config: Config, pub path: Option<str> }
+
+pub fn default_path() -> str needs { std.sys.Env } fails { Error } { fail Error { message: "not implemented" } }
+pub fn load(explicit: Option<str>, disabled: bool) -> Loaded needs { std.sys.Env, std.sys.Fs } fails { Error } { Loaded { config: Config {}, path: .None } }
+/// Parses and validates; `path` is only for messages.
+pub fn parse(text: str, path: str) -> Config fails { Error } { Config {} }
+pub fn init(path: str, force: bool) needs { std.sys.Fs } fails { Error } {}

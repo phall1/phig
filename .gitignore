@@ -24,3 +24,4 @@ __pycache__/
 # Local phig configuration and recordings
 /config.local.toml
 /demo.cast
+.blood/

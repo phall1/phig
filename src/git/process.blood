@@ -1,0 +1,18 @@
+/// Runs the installed Git with an explicit argument vector, bounded output, a deadline and
+/// cooperative cancellation. Nothing in phig goes through a shell.
+namespace phig.git.process
+
+pub struct Output {
+    pub stdout: Vec<u8>
+    /// Printable; the last part when Git said a lot.
+    pub stderr: str
+    pub code: i32
+    /// `stdout` stopped at the limit.
+    pub truncated: bool
+}
+
+/// `what` finishes "could not …". Fails for spawn errors, deadline and cancellation; a non-zero
+/// exit is the caller's to judge from `code`.
+pub fn run(c: phig.git.Client, cwd: str, args: [std.bytes.Bytes], limit: u64, what: str, stop: () -> bool) -> Output needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { phig.git.Failure } {
+    fail phig.git.Failure { kind: .Io, what: what.clone(), detail: "not implemented" }
+}

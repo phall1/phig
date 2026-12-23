@@ -1,0 +1,62 @@
+/// The few drawing primitives every view shares. Text given here must already be printable
+/// (`phig.text.visible`, or a domain `display`).
+namespace phig.view.paint
+
+/// What a frame needs besides the app.
+pub struct Scene {
+    pub theme: phig.theme.Theme
+    pub dates: phig.config.DateMode
+    /// Seconds since 1970, and the local offset from UTC in seconds.
+    pub now: i64
+    pub utc_offset: i64
+    pub syntax: bool
+}
+
+/// `s` over background `bg`.
+pub fn on(s: terminal.Style, bg: terminal.Color) -> terminal.Style { terminal.Style { bg, ..s } }
+
+pub fn width(s: str) -> u64 { std.text.str_width(s) }
+
+/// Paints at most `max` columns of `s`, ending in the theme's ellipsis when cut; the columns used.
+pub fn put(mut g: terminal.Grid, t: phig.theme.Theme, x: u64, y: u64, max: u64, s: str, style: terminal.Style) -> u64 {
+    if max == 0 { return 0 }
+    let w = width(s)
+    if w <= max {
+        terminal.put_str_clipped(mut g, x, y, max, s, style)
+        return w
+    }
+    terminal.put_str_clipped(mut g, x, y, max - 1, s, style)
+    glyph(mut g, x + max - 1, y, t.glyphs.ellipsis, style)
+    max
+}
+
+/// Paints `s` so it ends just before `right`; the columns used, 0 when it does not fit in `max`.
+pub fn put_right(mut g: terminal.Grid, right: u64, y: u64, max: u64, s: str, style: terminal.Style) -> u64 {
+    let w = width(s)
+    if w > max || w > right { return 0 }
+    terminal.put_str_clipped(mut g, right - w, y, w, s, style)
+    w
+}
+
+/// `put`, with the byte ranges `spans` (sorted) in `mark`.
+pub fn put_marked(mut g: terminal.Grid, t: phig.theme.Theme, x: u64, y: u64, max: u64, s: str, spans: [(u64, u64)], style: terminal.Style, mark: terminal.Style) -> u64 {
+    let used = put(mut g, t, x, y, max, s, style)
+    for span in spans {
+        if span.1 > s.len() || span.0 >= span.1 { continue }
+        let before: view str = s[..span.0]
+        let hit: view str = s[span.0..span.1]
+        let col = width(before)
+        if col >= used { break }
+        terminal.put_str_clipped(mut g, x + col, y, used - col, hit, terminal.Style { bg: if mark.bg == .Default { style.bg } else { mark.bg }, ..mark })
+    }
+    used
+}
+
+pub fn glyph(mut g: terminal.Grid, x: u64, y: u64, c: u32, style: terminal.Style) {
+    terminal.put_char(mut g, x, y, std.text.Char.check(c) ?? std.text.Char(63), style)
+}
+
+/// Fills a rectangle with spaces.
+pub fn fill(mut g: terminal.Grid, r: phig.layout.Rect, style: terminal.Style) {
+    terminal.clear_rect(mut g, terminal.rect(r.x, r.y, r.w, r.h), style)
+}

@@ -1,0 +1,97 @@
+/// Turning untrusted repository bytes into text that is safe and pleasant to paint.
+namespace phig.text
+
+priv const HEX: [u8; 16] = b"0123456789ABCDEF"
+
+/// Whether a scalar could move the cursor, start an escape or reorder the line.
+priv fn is_unsafe(c: u32) -> bool {
+    c < 0x20 || (c >= 0x7f && c <= 0x9f) || c == 0x061c || c == 0x200e || c == 0x200f
+        || (c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069)
+}
+
+priv fn push_escaped(mut out: std.bytes.Bytes, c: u32) {
+    if c == '\n' { out.push_str("\\n"); return }
+    if c == '\r' { out.push_str("\\r"); return }
+    if c == '\t' { out.push_str("\\t"); return }
+    if c == 0x1b { out.push_str("\\e"); return }
+    out.push_str("\\u{")
+    for shift in [12u32, 8, 4, 0] { out.push_byte(HEX[((c >> shift) & 15).to_u64()]) }
+    out.push_str("}")
+}
+
+/// Appends `bytes` with controls, bidi overrides and invalid UTF-8 spelled out.
+pub fn push_visible(mut out: std.bytes.Bytes, bytes: [u8]) {
+    let n = bytes.len()
+    let i: u64 = 0
+    while i < n {
+        // Printable ASCII is nearly everything; copy whole runs of it.
+        let run = i
+        while i < n && bytes[i] >= 0x20 && bytes[i] < 0x7f { i += 1 }
+        if i > run { out.push_bytes(bytes[run..i]) }
+        if i >= n { break }
+        let size = scalar_len(bytes, i)
+        if size == 0 {
+            out.push_str("\\x")
+            out.push_byte(HEX[(bytes[i] >> 4).to_u64()])
+            out.push_byte(HEX[(bytes[i] & 15).to_u64()])
+            i += 1
+            continue
+        }
+        let c = scalar_at(bytes, i, size)
+        if is_unsafe(c) { push_escaped(mut out, c) } else { out.push_bytes(bytes[i..i + size]) }
+        i += size
+    }
+}
+
+/// The byte length of the valid UTF-8 scalar at `i`, or 0 when it is malformed.
+priv fn scalar_len(b: [u8], i: u64) -> u64 {
+    let c = b[i]
+    let size: u64 = if c < 0x80 { 1 } else if c >= 0xc2 && c < 0xe0 { 2 } else if c >= 0xe0 && c < 0xf0 { 3 } else if c >= 0xf0 && c < 0xf5 { 4 } else { 0 }
+    if size == 0 || i + size > b.len() { return 0 }
+    if b[i..i + size].is_valid_utf8() { size } else { 0 }
+}
+
+priv fn scalar_at(b: [u8], i: u64, size: u64) -> u32 {
+    let c: u32 = b[i].to_u32()
+    let v: u32 = if size == 1 { c } else if size == 2 { c & 31 } else if size == 3 { c & 15 } else { c & 7 }
+    for k in 1..size { v = (v << 6) | (b[i + k].to_u32() & 63) }
+    v
+}
+
+pub fn visible(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    push_visible(mut out, bytes)
+    out.to_str() ?? ""
+}
+
+/// `bytes` with tabs expanded to the next multiple of `tab`, for source lines.
+pub fn visible_tabs(bytes: [u8], tab: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(bytes.len() + 8)
+    let from: u64 = 0
+    let col: u64 = 0
+    for i in 0..bytes.len() {
+        if bytes[i] != '\t' { continue }
+        let part = visible(bytes[from..i])
+        col += std.text.str_width(part)
+        out.push_str(part)
+        let pad = tab - col % tab
+        for _ in 0..pad { out.push_byte(' ') }
+        col += pad
+        from = i + 1
+    }
+    push_visible(mut out, bytes[from..])
+    out.to_str() ?? ""
+}
+
+/// `now`, `5m`, `3h`, `2d`, `6w`, `4mo`, `3y`: how long ago `then` was.
+pub fn age(now: i64, then: i64) -> str {
+    let s = if now > then { now - then } else { 0 }
+    if s < 60 { return "now" }
+    if s < 3600 { return "${s / 60}m" }
+    if s < 86400 { return "${s / 3600}h" }
+    let days = s / 86400
+    if days < 14 { return "${days}d" }
+    if days < 60 { return "${days / 7}w" }
+    if days < 365 { return "${days / 30}mo" }
+    "${days / 365}y"
+}

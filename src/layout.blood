@@ -1,0 +1,48 @@
+/// Where things go for a given size. The reducer and the painter both ask here, so paging, mouse
+/// hits and drawing always agree.
+namespace phig.layout
+
+@derive(Copy, Eq, Show)
+pub struct Rect { pub x: u64 = 0, pub y: u64 = 0, pub w: u64 = 0, pub h: u64 = 0 }
+
+/// Panes with zero width or height are not shown.
+@derive(Copy, Eq, Show)
+pub struct Layout {
+    pub header: Rect
+    pub list: Rect
+    /// The one-column divider between the panes.
+    pub divider: Rect
+    pub doc: Rect
+    pub footer: Rect
+}
+
+/// Below this many columns an open document replaces the list instead of sitting beside it.
+pub const SIDE_BY_SIDE_COLS: u64 = 120
+
+/// `doc` is whether a document (or its file tree) is open; `full` whether it covers the list.
+/// `list_wins` is which pane a narrow screen shows: the list has the focus.
+pub fn plan(cols: u64, rows: u64, doc: bool, full: bool, list_wins: bool) -> Layout {
+    let body = if rows > 2 { rows - 2 } else { 0 }
+    let header = Rect { x: 0, y: 0, w: cols, h: std.num.min(rows, 1u64) }
+    let footer = Rect { x: 0, y: if rows > 1 { rows - 1 } else { 0 }, w: cols, h: if rows > 1 { 1 } else { 0 } }
+    let whole = Rect { x: 0, y: 1, w: cols, h: body }
+    let none = Rect {}
+    if !doc { return Layout { header, list: whole, divider: none, doc: none, footer } }
+    if full || cols < SIDE_BY_SIDE_COLS {
+        if list_wins && !full { return Layout { header, list: whole, divider: none, doc: none, footer } }
+        return Layout { header, list: none, divider: none, doc: whole, footer }
+    }
+    // The list keeps enough for the graph, a subject and an age; the document gets the rest.
+    let list_w = std.num.clamp(cols * 36 / 100, 44u64, 72u64)
+    Layout {
+        header
+        list: Rect { x: 0, y: 1, w: list_w, h: body }
+        divider: Rect { x: list_w, y: 1, w: 1, h: body }
+        doc: Rect { x: list_w + 1, y: 1, w: cols - list_w - 1, h: body }
+        footer
+    }
+}
+
+pub fn Rect.contains(r: Rect, x: u64, y: u64) -> bool {
+    x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h
+}

@@ -1,0 +1,3 @@
+/// The `phig/1` machine JSON: snapshots, selections and version. Coordinates and styling never
+/// appear here, and every document is one compact line.
+namespace phig.protocol

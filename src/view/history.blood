@@ -1,0 +1,4 @@
+/// The commit list and its graph.
+namespace phig.view.history
+
+pub fn draw(mut g: terminal.Grid, a: phig.app.App, s: phig.view.paint.Scene, r: phig.layout.Rect, focused: bool) {}

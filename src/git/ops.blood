@@ -1,0 +1,16 @@
+/// Each query as Git arguments, and Git's answer as records.
+namespace phig.git.ops
+
+pub fn discover(c: phig.git.Client, path: str) -> phig.domain.Repository needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { phig.git.Failure } {
+    fail phig.git.Failure { kind: .Io, what: "open the repository", detail: "not implemented" }
+}
+
+pub fn load(c: phig.git.Client, repo: phig.domain.Repository, query: phig.git.Query, stop: () -> bool) -> phig.git.Loaded needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { phig.git.Failure } {
+    fail phig.git.Failure { kind: .Io, what: "ask Git", detail: "not implemented" }
+}
+
+pub fn infer_base(c: phig.git.Client, repo: phig.domain.Repository) -> (str, phig.domain.Oid) needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { phig.git.Failure } {
+    fail phig.git.Failure { kind: .Io, what: "find a base branch", detail: "not implemented" }
+}
+
+pub fn resolve(c: phig.git.Client, repo: phig.domain.Repository, rev: str) -> Option<phig.domain.Oid> needs { std.sys.Process, std.sys.Fs, std.sys.Env } { .None }

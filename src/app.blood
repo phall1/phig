@@ -1,0 +1,182 @@
+/// Everything phig knows while it runs. One thread owns an `App`; keys and Git results go in
+/// through `press`, `act`, `mouse` and `receive`, and the work it wants done comes out as `jobs`.
+/// Nothing here reads a clock, a file or a terminal.
+namespace phig.app
+
+/// Independent request lanes. A new job in a slot makes the previous one stale.
+@derive(Copy, Eq, Show)
+pub enum Slot { History, Refs, Status, Tree, Stashes, Doc }
+
+pub const SLOTS: u64 = 6
+
+pub fn Slot.index(s: Slot) -> u64 {
+    match s { .History => 0, .Refs => 1, .Status => 2, .Tree => 3, .Stashes => 4, .Doc => 5 }
+}
+
+pub struct Job { pub slot: Slot, pub ticket: u64, pub query: phig.git.Query }
+pub struct Done { pub slot: Slot, pub ticket: u64, pub result: Result<phig.git.Loaded, phig.git.Failure> }
+
+@derive(Copy, Eq, Show)
+pub enum Tab { History, Refs, Changes, Files, Stashes }
+
+@derive(Copy, Eq, Show)
+pub enum Pane { List, Doc }
+
+/// A scrolling cursor over some number of rows.
+@derive(Copy, Eq, Show)
+pub struct Cursor { pub at: u64 = 0, pub top: u64 = 0 }
+
+/// Loading state every list shares. `loaded` stays true while a reload runs, so old rows remain.
+pub struct Feed {
+    pub loading: bool = false
+    pub loaded: bool = false
+    pub failure: Option<phig.git.Failure> = .None
+}
+
+/// The commit walk. When the working tree has changes, row 0 is the "uncommitted changes" row and
+/// commit `i` is row `i + 1`.
+pub struct History {
+    pub range: phig.domain.Range
+    /// What the header calls the range when it is not simply HEAD: `origin/main`, `all refs`.
+    pub label: str = ""
+    pub commits: Vec<phig.domain.Commit> = []
+    pub graph: phig.graph.Graph
+    pub more: bool = true
+    pub cursor: Cursor = Cursor {}
+    pub feed: Feed = Feed {}
+}
+
+pub struct Refs { pub refs: Vec<phig.domain.Ref> = [], pub cursor: Cursor = Cursor {}, pub feed: Feed = Feed {} }
+
+/// Entries are sorted by `StatusGroup`, then path. Row `i` is entry `i`; the view draws a group's
+/// name on its first entry.
+pub struct Changes { pub status: Option<phig.domain.Status> = .None, pub cursor: Cursor = Cursor {}, pub feed: Feed = Feed {} }
+
+pub struct Files {
+    pub rev: str = "HEAD"
+    /// The listed directory; `None` at the root.
+    pub dir: Option<phig.domain.Path> = .None
+    pub entries: Vec<phig.domain.TreeEntry> = []
+    pub cursor: Cursor = Cursor {}
+    pub feed: Feed = Feed {}
+}
+
+pub struct Stashes { pub stashes: Vec<phig.domain.Stash> = [], pub cursor: Cursor = Cursor {}, pub feed: Feed = Feed {} }
+
+/// Where Back returns once no document is open.
+pub enum Step {
+    /// The tab another view was opened from.
+    Tab { tab: Tab }
+    /// The history walk a ref or a file's history replaced.
+    Range { tab: Tab, range: phig.domain.Range, label: str }
+}
+
+pub enum PickerKind { Commands, Files, CompareWith }
+
+/// One pickable row; `spans` are the matched byte ranges of `label`.
+pub struct Choice { pub index: u64, pub label: str, pub detail: str, pub spans: Vec<(u64, u64)> }
+
+pub struct Picker {
+    pub kind: PickerKind
+    pub query: str = ""
+    pub choices: Vec<Choice> = []
+    pub cursor: Cursor = Cursor {}
+    pub total: u64 = 0
+}
+
+pub enum Overlay {
+    None
+    Help { top: u64 }
+    Picker { picker: Picker }
+    /// Typing a search; `before` restores the list or document cursor on cancel.
+    Search { draft: str, before: Cursor }
+}
+
+pub struct Search {
+    pub query: str = ""
+    /// The last step found nothing.
+    pub missed: bool = false
+    /// Direction of a history search waiting for another page: 1, -1 or 0.
+    pub waiting: i64 = 0
+}
+
+pub struct Mark { pub rev: str, pub label: str }
+
+@derive(Copy, Eq, Show)
+pub enum SelectKind { Commit, Ref, File, Hunk, Line, Compare }
+
+/// How a run ends: `None` while it goes on.
+@derive(Copy, Eq, Show)
+pub enum Exit { None, Quit, Accepted }
+
+/// The parts of the configuration behaviour depends on.
+pub struct Options {
+    pub page: u64 = 256
+    pub compare_mode: phig.domain.CompareMode = .MergeBase
+    pub preferred_base: Option<str> = .None
+    pub clipboard: bool = true
+}
+
+pub struct App {
+    pub repo: phig.domain.Repository
+    pub options: Options
+    pub bindings: phig.keys.Bindings
+    pub commands: Vec<phig.actions.Command>
+    /// Literal path filter from the command line; applies to history, commits and comparisons.
+    pub paths: Vec<phig.domain.Path> = []
+    pub cols: u64 = 80
+    pub rows: u64 = 24
+    pub tab: Tab = .History
+    pub focus: Pane = .List
+    /// The open document covers the list even where both would fit.
+    pub full: bool = false
+    /// The list pane shows the open diff's file tree instead of the list.
+    pub tree: Option<phig.filetree.FileTree> = .None
+    pub history: History
+    pub refs: Refs = Refs {}
+    pub changes: Changes = Changes {}
+    pub files: Files = Files {}
+    pub stashes: Stashes = Stashes {}
+    /// Open documents, the visible one last. Empty at the start: nothing opens until asked for.
+    pub docs: Vec<phig.doc.Doc> = []
+    pub trail: Vec<Step> = []
+    pub look: phig.doc.Look = phig.doc.Look {}
+    pub overlay: Overlay = .None
+    pub search: Search = Search {}
+    pub marked: Option<Mark> = .None
+    pub select: Option<SelectKind> = .None
+    pub jobs: Vec<Job> = []
+    pub tickets: [u64; 6] = [0; 6]
+    pub notice: str = ""
+    /// Text the driver should put on the clipboard, taken once.
+    pub copy: Option<str> = .None
+    pub redraw: bool = false
+    pub exit: Exit = .None
+}
+
+pub fn App.layout(a: App) -> phig.layout.Layout {
+    phig.layout.plan(a.cols, a.rows, !a.docs.is_empty(), a.full, a.focus is .List)
+}
+
+/// How many files the working tree has changed; the history's first row shows it when not 0.
+pub fn App.work(a: App) -> u64 {
+    if a.repo.bare || a.select is .Some(_) || !a.paths.is_empty() { return 0 }
+    match a.changes.status { .Some(s) => s.entries.fold(0u64) { n, e => if e.index == '!' { n } else { n + 1 } }, .None => 0 }
+}
+
+/// Rows in the history list, the uncommitted-changes row included.
+pub fn App.history_rows(a: App) -> u64 { a.history.commits.len() + (if a.work() > 0 { 1u64 } else { 0u64 }) }
+
+/// The commit index row `row` shows; `None` for the uncommitted-changes row.
+pub fn App.commit_at(a: App, row: u64) -> Option<u64> {
+    let first: u64 = if a.work() > 0 { 1 } else { 0 }
+    if row < first || row - first >= a.history.commits.len() { .None } else { .Some(row - first) }
+}
+
+/// The document on screen.
+pub fn App.doc(a: App) -> Option<view phig.doc.Doc> {
+    if a.docs.is_empty() { .None } else { .Some(a.docs[a.docs.len() - 1]) }
+}
+
+/// The few actions worth advertising right now, most useful first, with short footer words.
+pub fn App.hints(a: App) -> Vec<(phig.actions.Action, str)> { [] }

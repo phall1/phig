@@ -1,0 +1,350 @@
+/// Normalized repository records. Nothing here knows about terminals, Git's output formats or
+/// JSON; bytes are authoritative and every `display` string is already safe to paint.
+namespace phig.domain
+
+@derive(Copy, Eq, Show)
+pub enum ObjectFormat { Sha1, Sha256, Unknown }
+
+/// The name Git and the machine protocol use.
+pub fn ObjectFormat.name(f: ObjectFormat) -> str {
+    match f { .Sha1 => "sha1", .Sha256 => "sha256", .Unknown => "unknown" }
+}
+
+pub fn ObjectFormat.from_git(name: str) -> ObjectFormat {
+    if name == "sha1" { .Sha1 } else if name == "sha256" { .Sha256 } else { .Unknown }
+}
+
+/// A full object ID held inline, so commits and their parents copy without touching the heap.
+@derive(Copy, Eq, Hash)
+pub struct Oid {
+    /// Bytes used in `raw`: 20 for SHA-1, 32 for SHA-256.
+    pub len: u8
+    pub raw: [u8; 32]
+}
+
+priv fn hex_value(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { return .Some(c - '0') }
+    if c >= 'a' && c <= 'f' { return .Some(c - 'a' + 10) }
+    if c >= 'A' && c <= 'F' { return .Some(c - 'A' + 10) }
+    .None
+}
+
+/// Reads exactly 40 or 64 hexadecimal digits.
+pub fn Oid.parse(hex: [u8]) -> Option<Oid> {
+    if hex.len() != 40 && hex.len() != 64 { return .None }
+    let id = Oid { len: (hex.len() / 2).to_u8(), raw: [0u8; 32] }
+    for i in 0..hex.len() / 2 {
+        let .Some(hi) = hex_value(hex[i * 2]) else { return .None }
+        let .Some(lo) = hex_value(hex[i * 2 + 1]) else { return .None }
+        id.raw[i] = hi * 16 + lo
+    }
+    .Some(id)
+}
+
+/// The first `digits` hexadecimal digits (all of them when `digits` is larger).
+pub fn Oid.short(id: Oid, digits: u64) -> str {
+    let all: u64 = id.len.to_u64() * 2
+    let n = std.num.min(digits, all)
+    let out = std.bytes.Bytes.with_capacity(n)
+    let digit: [u8; 16] = b"0123456789abcdef"
+    for i in 0..n {
+        let b: u8 = id.raw[i / 2]
+        let nibble: u8 = if i % 2 == 0 { b >> 4 } else { b & 15 }
+        out.push_byte(digit[nibble.to_u64()])
+    }
+    out.to_str() ?? ""
+}
+
+pub fn Oid.hex(id: Oid) -> str { id.short(64) }
+
+pub fn Oid.format(id: Oid) -> ObjectFormat {
+    if id.len == 20 { .Sha1 } else if id.len == 32 { .Sha256 } else { .Unknown }
+}
+
+/// A repository path or ref name. `bytes` is the identity; `display` is what a person sees.
+@derive(Eq)
+pub struct Path {
+    pub bytes: Vec<u8>
+    pub display: str
+}
+
+pub fn Path.of(bytes: [u8]) -> Path {
+    Path { bytes: bytes.to_vec(), display: phig.text.visible(bytes) }
+}
+
+pub struct Repository {
+    /// The worktree's top level, or the Git directory of a bare repository.
+    pub root: Path
+    pub git_dir: Path
+    pub bare: bool
+    pub format: ObjectFormat
+    pub git_version: str
+    pub head: Option<Oid>
+    pub branch: Option<str>
+}
+
+pub struct Signature {
+    pub name: str
+    pub email: str
+    pub time: i64
+    /// As Git wrote it: `+0200`.
+    pub zone: str
+}
+
+pub struct Commit {
+    pub id: Oid
+    pub parents: Vec<Oid>
+    pub author: Signature
+    pub committer: Signature
+    /// Full names, as Git decorates them: `HEAD -> refs/heads/x`, `tag: refs/tags/v1`.
+    pub decorations: Vec<str>
+    pub subject: str
+    /// Empty in history pages; `Loaded.Commit` fills it.
+    pub body: str
+}
+
+/// Which ref families a history walk adds to its revision.
+@derive(Copy, Eq)
+pub struct RefScope {
+    pub all: bool = false
+    pub branches: bool = false
+    pub remotes: bool = false
+    pub tags: bool = false
+}
+
+pub fn RefScope.is_empty(s: RefScope) -> bool { !(s.all || s.branches || s.remotes || s.tags) }
+
+/// The literal `git log` flags, in a stable order.
+pub fn RefScope.flags(s: RefScope) -> Vec<str> {
+    let out: Vec<str> = []
+    if s.all { out.push("--all") }
+    if s.branches { out.push("--branches") }
+    if s.remotes { out.push("--remotes") }
+    if s.tags { out.push("--tags") }
+    out
+}
+
+/// What the header calls this scope: `all refs`, `remotes+tags`; empty for no scope.
+pub fn RefScope.label(s: RefScope) -> str {
+    if s.all { return "all refs" }
+    let out = ""
+    for flag in s.flags() {
+        if !out.is_empty() { out.push("+") }
+        out.push(flag[2..])
+    }
+    out
+}
+
+/// One history walk. No revision means the scope alone decides what is walked.
+pub struct Range {
+    pub rev: Option<str>
+    pub scope: RefScope = RefScope {}
+    pub paths: Vec<Path> = []
+}
+
+@derive(Copy, Eq, Show)
+pub enum RefKind { Local, Remote, Tag, Stash, Other }
+
+pub struct Ref {
+    pub full: Path
+    pub short: Path
+    pub kind: RefKind
+    pub target: Oid
+    /// The commit an annotated tag points at.
+    pub peeled: Option<Oid>
+    pub upstream: Option<Path>
+    pub subject: str
+    pub time: Option<i64>
+    pub is_head: bool
+}
+
+/// The commit a ref leads to.
+pub fn Ref.commit(r: Ref) -> Oid { r.peeled ?? r.target }
+
+/// One side of a conflicted entry.
+pub struct Stage { pub mode: str, pub oid: Option<Oid> }
+
+pub struct Conflict {
+    pub base: Stage
+    pub ours: Stage
+    pub theirs: Stage
+    pub worktree_mode: str
+}
+
+/// `index` and `worktree` are porcelain letters: `.` unmodified, `M A D R C U`, `?`, `!`.
+pub struct StatusEntry {
+    pub index: u8
+    pub worktree: u8
+    pub path: Path
+    pub original: Option<Path>
+    pub submodule: str
+    pub head_mode: Option<str>
+    pub index_mode: Option<str>
+    pub worktree_mode: Option<str>
+    pub head_oid: Option<Oid>
+    pub index_oid: Option<Oid>
+    pub conflict: Option<Conflict>
+}
+
+@derive(Copy, Eq, Ord, Show)
+pub enum StatusGroup { Conflicted, Staged, Mixed, Unstaged, Untracked, Ignored }
+
+pub fn StatusEntry.group(e: StatusEntry) -> StatusGroup {
+    if e.index == '?' { return .Untracked }
+    if e.index == '!' { return .Ignored }
+    if e.conflict is .Some(_) { return .Conflicted }
+    if e.index != '.' && e.worktree != '.' { return .Mixed }
+    if e.index != '.' { .Staged } else { .Unstaged }
+}
+
+pub struct Status {
+    pub branch: Option<str>
+    pub oid: Option<Oid>
+    pub upstream: Option<str>
+    pub ahead: u64
+    pub behind: u64
+    pub entries: Vec<StatusEntry>
+}
+
+@derive(Copy, Eq, Show)
+pub enum EntryKind { Blob, Tree, Commit, Unknown }
+
+pub struct TreeEntry {
+    pub mode: str
+    pub kind: EntryKind
+    pub id: Oid
+    pub size: Option<u64>
+    /// Relative to the listed directory, as `git ls-tree` prints it.
+    pub path: Path
+}
+
+pub struct Blob {
+    pub id: Oid
+    pub path: Option<Path>
+    pub bytes: Vec<u8>
+    pub size: u64
+    /// `None` when too little was kept to tell.
+    pub binary: Option<bool>
+    pub truncated: bool
+}
+
+pub struct BlameLine {
+    pub final_line: u64
+    pub original_line: u64
+    pub id: Oid
+    pub author: str
+    pub author_mail: str
+    pub author_time: Option<i64>
+    pub summary: str
+    pub filename: Path
+    /// The source line without its newline, in Git's bytes.
+    pub content: Vec<u8>
+    pub boundary: bool
+    pub previous: Option<(Oid, Path)>
+}
+
+pub struct Stash {
+    pub selector: str
+    pub id: Oid
+    pub parents: Vec<Oid>
+    pub time: Option<i64>
+    pub subject: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum LineKind { FileHeader, HunkHeader, Added, Removed, Context, Metadata }
+
+/// One patch line: a span of `Diff.text` without its newline, sign included. Line numbers are
+/// 1-based and 0 where the line does not exist on that side.
+@derive(Copy)
+pub struct DiffLine {
+    pub kind: LineKind
+    pub start: u32
+    pub end: u32
+    pub old_no: u32 = 0
+    pub new_no: u32 = 0
+}
+
+@derive(Copy)
+pub struct Hunk {
+    /// Index into `Diff.lines` of the `@@` row.
+    pub header: u32
+    pub file: u32
+    pub old_start: u32
+    pub old_lines: u32
+    pub new_start: u32
+    pub new_lines: u32
+}
+
+@derive(Copy, Eq, Show)
+pub enum Change { Added, Deleted, Modified, Renamed, Copied, TypeChanged }
+
+pub fn Change.letter(c: Change) -> str {
+    match c { .Added => "A", .Deleted => "D", .Modified => "M", .Renamed => "R", .Copied => "C", .TypeChanged => "T" }
+}
+
+pub struct DiffFile {
+    /// Index into `Diff.lines` of the `diff --git` row.
+    pub header: u32
+    /// One past this file's last row.
+    pub end: u32
+    pub old_path: Option<Path>
+    pub new_path: Option<Path>
+    pub change: Change
+    pub binary: bool
+    pub added: u32
+    pub removed: u32
+    /// This file's hunks are `Diff.hunks[first_hunk..end_hunk]`.
+    pub first_hunk: u32
+    pub end_hunk: u32
+}
+
+/// The path a reader knows the file by: the new one unless it was deleted.
+pub fn DiffFile.path(f: DiffFile) -> Option<view Path> {
+    match f.new_path { .Some(p) => .Some(p), .None => match f.old_path { .Some(p) => .Some(p), .None => .None } }
+}
+
+/// A patch as one owned buffer plus indexes into it, so a 100k-line patch is a few allocations.
+pub struct Diff {
+    pub text: Vec<u8>
+    pub lines: Vec<DiffLine>
+    pub files: Vec<DiffFile>
+    pub hunks: Vec<Hunk>
+    pub truncated: bool
+}
+
+pub fn Diff.empty() -> Diff { Diff { text: [], lines: [], files: [], hunks: [], truncated: false } }
+
+pub fn Diff.line_text(d: Diff, i: u64) -> [u8] {
+    let l = d.lines[i]
+    d.text[l.start.to_u64()..l.end.to_u64()]
+}
+
+pub fn Diff.added(d: Diff) -> u64 { d.files.fold(0u64) { n, f => n + f.added.to_u64() } }
+pub fn Diff.removed(d: Diff) -> u64 { d.files.fold(0u64) { n, f => n + f.removed.to_u64() } }
+
+pub struct CommitDetail {
+    pub commit: Commit
+    pub diff: Diff
+    /// The parent `diff` is against; `None` for a root commit.
+    pub parent: Option<Oid>
+}
+
+@derive(Copy, Eq, Show)
+pub enum CompareMode { Exact, MergeBase }
+
+pub fn CompareMode.name(m: CompareMode) -> str {
+    match m { .Exact => "exact", .MergeBase => "merge-base" }
+}
+
+pub struct Comparison {
+    pub mode: CompareMode
+    pub requested_base: str
+    pub requested_head: str
+    pub base: Oid
+    pub head: Oid
+    pub merge_base: Option<Oid>
+    /// Commits only in `head`, and only in `base`.
+    pub ahead: u64
+    pub behind: u64
+}

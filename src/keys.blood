@@ -1,0 +1,39 @@
+/// Keys as people write them in the configuration and as terminals report them.
+namespace phig.keys
+
+pub const CTRL: u8 = 1
+pub const ALT: u8 = 2
+pub const SHIFT: u8 = 4
+
+/// `code` is the character typed (`J`, not shift+`j`) or a `terminal.KEY_*` code. `SHIFT` is kept
+/// only where the character does not already say it (`shift+tab`, `shift+left`).
+@derive(Copy, Eq, Hash)
+pub struct Key { pub code: u32, pub mods: u8 = 0 }
+
+/// Which action each key runs, after configuration overrides.
+pub struct Bindings {
+    pub by_key: Map<Key, phig.actions.Action>
+}
+
+/// Reads `j`, `G`, `ctrl+d`, `alt+x`, `shift+tab`, `enter`, `f5`… Unknown names, unknown or
+/// repeated modifiers and empty parts are `None`.
+pub fn parse(text: str) -> Option<Key> { .None }
+
+/// How people read a key: `j`, `G`, `Ctrl+D`, `Enter`, `Esc`, `↑`.
+pub fn Key.label(k: Key) -> str { "" }
+
+/// The key a terminal event presses; `None` for releases and other events.
+pub fn from_event(ev: terminal.Event) -> Option<Key> { .None }
+
+/// Why a `[keys]` table was refused.
+@derive(Eq, Show)
+pub struct BadBinding { pub message: str }
+
+/// `overrides` are (action name, key text) pairs. An override replaces all of its action's default
+/// keys and takes its key from whichever action had it by default.
+pub fn Bindings.build(commands: [phig.actions.Command], overrides: [(str, str)]) -> Bindings fails { BadBinding } { Bindings { by_key: Map.new() } }
+
+pub fn Bindings.action(b: Bindings, key: Key) -> Option<phig.actions.Action> { b.by_key.get_cloned(key) }
+
+/// The key to advertise for `action`; empty when it has none.
+pub fn Bindings.label(b: Bindings, action: phig.actions.Action) -> str { "" }

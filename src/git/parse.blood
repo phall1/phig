@@ -1,0 +1,22 @@
+/// Git's machine formats as records. Input is untrusted: every malformed record is a `Bad`, never
+/// a trap.
+namespace phig.git.parse
+
+/// `what` says which format broke and how.
+@derive(Eq, Show)
+pub struct Bad { pub what: str }
+
+/// Fields of one `git log -z` record, in this order and NUL separated. The history and commit
+/// queries both use it; `%b` is empty in history pages.
+pub const LOG_FORMAT: str = "%H%x00%P%x00%an%x00%ae%x00%at%x00%ai%x00%cn%x00%ce%x00%ct%x00%ci%x00%D%x00%s%x00"
+pub const COMMIT_FORMAT: str = "%H%x00%P%x00%an%x00%ae%x00%at%x00%ai%x00%cn%x00%ce%x00%ct%x00%ci%x00%D%x00%s%x00%b%x00"
+pub const REF_FORMAT: str = "%(refname)%00%(refname:short)%00%(objecttype)%00%(objectname)%00%(*objectname)%00%(upstream:short)%00%(contents:subject)%00%(creatordate:unix)%00%(HEAD)%00"
+pub const STASH_FORMAT: str = "%gd%x00%H%x00%P%x00%ct%x00%gs%x00"
+
+pub fn history(bytes: [u8]) -> Vec<phig.domain.Commit> fails { Bad } { [] }
+pub fn commit(bytes: [u8]) -> phig.domain.Commit fails { Bad } { fail Bad { what: "not implemented" } }
+pub fn refs(bytes: [u8]) -> Vec<phig.domain.Ref> fails { Bad } { [] }
+pub fn status(bytes: [u8]) -> phig.domain.Status fails { Bad } { fail Bad { what: "not implemented" } }
+pub fn tree(bytes: [u8]) -> Vec<phig.domain.TreeEntry> fails { Bad } { [] }
+pub fn blame(bytes: [u8]) -> Vec<phig.domain.BlameLine> fails { Bad } { [] }
+pub fn stashes(bytes: [u8]) -> Vec<phig.domain.Stash> fails { Bad } { [] }

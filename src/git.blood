@@ -1,0 +1,84 @@
+/// What phig can ask Git, what comes back, and the client that carries the limits.
+namespace phig.git
+
+@derive(Copy, Eq, Show)
+pub enum FailKind { NotRepository, UnsupportedGit, UnsupportedPlatform, Io, Git, Parse, TimedOut, Cancelled, TooLarge }
+
+/// One failed operation. `what` finishes "could not …" (`read history`); `detail` is one or more
+/// printable lines saying why, already safe to paint.
+@derive(Eq, Show)
+pub struct Failure {
+    pub kind: FailKind
+    pub what: str
+    pub detail: str
+}
+
+/// Bounds and diff options for every Git call, from the configuration.
+pub struct Client {
+    pub program: str = "git"
+    /// Limit for structured output (history, refs, trees).
+    pub output_bytes: u64 = 33_554_432
+    pub patch_bytes: u64 = 16_777_216
+    pub blob_bytes: u64 = 8_388_608
+    pub timeout_ns: u64 = 30_000_000_000
+    pub context: u64 = 3
+    /// `myers`, `minimal`, `patience` or `histogram`.
+    pub algorithm: str = "histogram"
+    /// `show`, `ignore-all`, `ignore-space-change` or `ignore-eol`.
+    pub whitespace: str = "show"
+}
+
+/// Which side of a working-tree change to show. `All` is HEAD against the working tree.
+@derive(Copy, Eq, Show)
+pub enum Side { Unstaged, Staged, All }
+
+pub enum Query {
+    History { range: phig.domain.Range, skip: u64, limit: u64 }
+    /// `parent` is the 0-based parent to diff against.
+    Commit { rev: str, parent: u64, paths: Vec<phig.domain.Path> }
+    Compare { base: str, head: str, mode: phig.domain.CompareMode, paths: Vec<phig.domain.Path> }
+    /// Every change when `path` is `None`; untracked files show as additions.
+    Working { path: Option<phig.domain.Path>, side: Side }
+    Refs
+    Status { ignored: bool }
+    Tree { rev: str, path: Option<phig.domain.Path> }
+    /// The file at `path` in `rev`; the working tree's file when `rev` is empty.
+    File { rev: str, path: phig.domain.Path }
+    Blame { rev: str, path: phig.domain.Path }
+    Stashes
+}
+
+pub enum Loaded {
+    History { commits: Vec<phig.domain.Commit>, more: bool }
+    Commit { detail: phig.domain.CommitDetail }
+    Compare { comparison: phig.domain.Comparison, diff: phig.domain.Diff }
+    Working { diff: phig.domain.Diff }
+    Refs { refs: Vec<phig.domain.Ref> }
+    Status { status: phig.domain.Status }
+    Tree { entries: Vec<phig.domain.TreeEntry> }
+    File { blob: phig.domain.Blob }
+    Blame { lines: Vec<phig.domain.BlameLine> }
+    Stashes { stashes: Vec<phig.domain.Stash> }
+}
+
+/// Resolves the repository around `path` and checks the installed Git. `stop` is polled while Git
+/// runs; answering true abandons the call with `.Cancelled`.
+pub fn Client.discover(c: Client, path: str) -> phig.domain.Repository needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { Failure } {
+    phig.git.ops.discover(c, path)?
+}
+
+/// Runs one query to completion on the calling thread.
+pub fn Client.load(c: Client, repo: phig.domain.Repository, query: Query, stop: () -> bool) -> Loaded needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { Failure } {
+    phig.git.ops.load(c, repo, query, stop)?
+}
+
+/// The branch a comparison starts from when nobody named one: upstream, then the remote's HEAD,
+/// then main or master. Answers its display name and commit.
+pub fn Client.infer_base(c: Client, repo: phig.domain.Repository) -> (str, phig.domain.Oid) needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { Failure } {
+    phig.git.ops.infer_base(c, repo)?
+}
+
+/// The commit `rev` names, or `None` when it names none.
+pub fn Client.resolve(c: Client, repo: phig.domain.Repository, rev: str) -> Option<phig.domain.Oid> needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    phig.git.ops.resolve(c, repo, rev)
+}

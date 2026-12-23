@@ -1,0 +1,152 @@
+/// An open document: a commit, a comparison, working changes, a file or a blame, laid out as rows.
+/// One row model means one cursor, one search, one scroll and one renderer for all of them.
+namespace phig.doc
+
+pub enum Subject {
+    /// `title` names a stash or ref the commit was opened as; empty otherwise.
+    Commit { rev: str, parent: u64, title: str }
+    Compare { base: str, head: str, mode: phig.domain.CompareMode }
+    Working { path: Option<phig.domain.Path>, side: phig.git.Side }
+    File { rev: str, path: phig.domain.Path }
+    Blame { rev: str, path: phig.domain.Path }
+}
+
+@derive(Copy, Eq, Show)
+pub enum RowKind {
+    Blank
+    /// The commit subject, the comparison, or the path.
+    Title
+    /// The `a`-th metadata line; the view decides its words (see `Doc.meta_rows`).
+    Meta
+    /// Bytes `a..b` of the commit body.
+    Body
+    /// `3 files changed +10 −2`.
+    Stat
+    /// Entry `a` of the changed-file index.
+    FileStat
+    /// The banner of file `a`.
+    File
+    /// Hunk `a`.
+    Hunk
+    /// Patch line `a`, unified.
+    Line
+    /// Side by side: old line `a`, new line `b`; `NONE` for an empty side.
+    Pair
+    /// Patch line `a`, metadata worth keeping (mode change, similarity, binary, no newline).
+    Note
+    /// `a` unchanged lines are hidden here.
+    Hidden
+    /// Line `a` of the open file.
+    Source
+    /// Blame line `a`.
+    Blame
+}
+
+pub const NONE: u32 = 0xffff_ffff
+
+/// `seg` counts the wrapped continuation of the same line, from 0.
+@derive(Copy, Eq, Show)
+pub struct Row { pub kind: RowKind, pub a: u32 = 0, pub b: u32 = 0, pub seg: u32 = 0 }
+
+/// How the reader wants patches shown. `split` applies only where `SPLIT_MIN_COLS` fit.
+@derive(Copy, Eq, Show)
+pub struct Look { pub split: bool = false, pub changes_only: bool = false, pub wrap: bool = true }
+
+pub const SPLIT_MIN_COLS: u64 = 100
+
+@derive(Copy)
+pub struct TextSpan { pub start: u32, pub end: u32 }
+
+pub struct Doc {
+    pub subject: Subject
+    pub loading: bool = true
+    pub failure: Option<phig.git.Failure> = .None
+    pub commit: Option<phig.domain.Commit> = .None
+    /// The parent the patch is against; `None` for a root commit.
+    pub parent: Option<phig.domain.Oid> = .None
+    pub comparison: Option<phig.domain.Comparison> = .None
+    pub diff: phig.domain.Diff
+    pub blob: Option<phig.domain.Blob> = .None
+    /// Line spans of `blob.bytes`, without newlines.
+    pub source: Vec<TextSpan> = []
+    pub blame: Vec<phig.domain.BlameLine> = []
+    /// Folded files, by index; as long as `diff.files`.
+    pub folded: Vec<bool> = []
+    pub rows: Vec<Row> = []
+    pub cursor: u64 = 0
+    pub top: u64 = 0
+    /// What `rows` was laid out for.
+    pub width: u64 = 0
+    pub look: Look = Look {}
+    /// 1-based line to put the cursor on when the content arrives; 0 for none.
+    pub goto_line: u64 = 0
+    /// Path to put the cursor on when the content arrives.
+    pub goto_path: Option<phig.domain.Path> = .None
+}
+
+/// What a `Meta` row's `a` means.
+pub const META_ID: u32 = 0
+pub const META_AUTHOR: u32 = 1
+pub const META_COMMITTER: u32 = 2
+pub const META_PARENTS: u32 = 3
+pub const META_SIDES: u32 = 4
+pub const META_AHEAD: u32 = 5
+pub const META_PATH: u32 = 6
+
+/// A place in some file that the cursor stands for, for blame, open-file and copy.
+pub struct Place { pub path: phig.domain.Path, pub line: u64, pub old: bool }
+
+/// An empty document waiting for its content.
+pub fn Doc.open(move subject: Subject) -> Doc { Doc { subject, diff: phig.domain.Diff.empty() } }
+
+/// The query that fills this document.
+pub fn Doc.query(d: Doc, paths: [phig.domain.Path]) -> phig.git.Query { .Stashes }
+
+/// Takes the content. A reload of the same subject keeps the cursor, folds and scroll.
+pub fn Doc.fill(mut d: Doc, move loaded: phig.git.Loaded) {}
+
+/// Rebuilds `rows` when the width, look or content changed, keeping the cursor on the same thing.
+pub fn Doc.layout(mut d: Doc, width: u64, look: Look) {}
+
+/// Marks the rows as needing a rebuild.
+pub fn Doc.touch(mut d: Doc) { d.width = 0 }
+
+/// Moves the cursor by rows, skipping rows it cannot rest on, and keeps it on screen.
+pub fn Doc.move_by(mut d: Doc, delta: i64, height: u64) {}
+
+/// Moves the cursor and the view together by whole or half pages.
+pub fn Doc.page(mut d: Doc, delta: i64, height: u64) {}
+
+/// Scrolls the view without the cursor leaving it, as a wheel does.
+pub fn Doc.scroll(mut d: Doc, delta: i64, height: u64) {}
+
+pub fn Doc.to_start(mut d: Doc) {}
+pub fn Doc.to_end(mut d: Doc, height: u64) {}
+
+/// Puts the cursor on `row` and scrolls it into view.
+pub fn Doc.go(mut d: Doc, row: u64, height: u64) {}
+
+/// The next (`dir` 1) or previous (-1) file banner, or hunk. False when there is none.
+pub fn Doc.seek_file(mut d: Doc, dir: i64, height: u64) -> bool { false }
+pub fn Doc.seek_hunk(mut d: Doc, dir: i64, height: u64) -> bool { false }
+
+/// Puts file `index`'s banner at the top of the view.
+pub fn Doc.go_file(mut d: Doc, index: u32, height: u64) {}
+
+pub fn Doc.fold(mut d: Doc, file: u32, folded: bool) {}
+pub fn Doc.fold_all(mut d: Doc, folded: bool) {}
+
+/// The file and hunk the cursor is in.
+pub fn Doc.file_at(d: Doc, row: u64) -> Option<u32> { .None }
+pub fn Doc.hunk_at(d: Doc, row: u64) -> Option<u32> { .None }
+
+/// The file position under the cursor.
+pub fn Doc.place(d: Doc) -> Option<Place> { .None }
+
+/// The row's searchable text, as displayed.
+pub fn Doc.row_text(d: Doc, row: u64) -> str { "" }
+
+/// Finds `needle` (ASCII case-insensitive) from `from` in `dir`, wrapping; the row it is on.
+pub fn Doc.find(d: Doc, needle: str, from: u64, dir: i64) -> Option<u64> { .None }
+
+pub fn Doc.has_diff(d: Doc) -> bool { !d.diff.files.is_empty() }
