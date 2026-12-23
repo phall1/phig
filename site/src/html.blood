@@ -1,0 +1,80 @@
+/// Terminal cells as HTML, and the escaping every other page part uses.
+namespace phig_site.html
+
+/// Rows separated by newlines. Text is escaped; the only tags are `span`, and `i` around each
+/// character a web font might not draw exactly one cell wide.
+pub fn grid(g: terminal.Grid) -> str {
+    let out = std.bytes.Bytes.with_capacity(g.cols * g.rows * 4)
+    for y in 0..g.rows {
+        if y > 0 { out.push_byte('\n') }
+        row(mut out, g, y)
+    }
+    out.to_str() ?? ""
+}
+
+priv fn row(mut out: std.bytes.Bytes, g: terminal.Grid, y: u64) {
+    let x: u64 = 0
+    while x < g.cols {
+        let style = terminal.cell_style(g, x, y)
+        let end = x + 1
+        while end < g.cols && terminal.cell_style(g, end, y) == style { end += 1 }
+        let css = css_of(style)
+        if !css.is_empty() {
+            out.push_str("<span style=\"")
+            out.push_str(css)
+            out.push_str("\">")
+        }
+        for at in x..end { cell(mut out, g, at, y) }
+        if !css.is_empty() { out.push_str("</span>") }
+        x = end
+    }
+}
+
+priv fn cell(mut out: std.bytes.Bytes, g: terminal.Grid, x: u64, y: u64) {
+    let wide = terminal.cell_width(g, x, y)
+    if wide == 0 { return }
+    let text = terminal.cell_text(g, x, y)
+    if text.is_empty() {
+        out.push_byte(' ')
+        return
+    }
+    if text.len() == 1 {
+        escape(mut out, text)
+        return
+    }
+    out.push_str(if wide == 2 { "<i class=\"w\">" } else { "<i>" })
+    escape(mut out, text)
+    out.push_str("</i>")
+}
+
+priv fn css_of(style: terminal.Style) -> str {
+    let out = ""
+    let reverse = terminal.attr_has(style.attr, terminal.ATTR_REVERSE)
+    let fg = color(if reverse { style.bg } else { style.fg })
+    let bg = color(if reverse { style.fg } else { style.bg })
+    if !fg.is_empty() { out.push("color:$fg;") } else if reverse { out.push("color:var(--term-bg);") }
+    if !bg.is_empty() { out.push("background:$bg;") } else if reverse { out.push("background:var(--term-fg);") }
+    if terminal.attr_has(style.attr, terminal.ATTR_BOLD) { out.push("font-weight:700;") }
+    if terminal.attr_has(style.attr, terminal.ATTR_DIM) { out.push("opacity:.65;") }
+    if terminal.attr_has(style.attr, terminal.ATTR_ITALIC) { out.push("font-style:italic;") }
+    if terminal.attr_has(style.attr, terminal.ATTR_UNDERLINE) { out.push("text-decoration:underline;") }
+    out
+}
+
+/// The demo always runs in truecolor, where the theme uses no palette colours.
+priv fn color(c: terminal.Color) -> str {
+    match c {
+        .Rgb { r, g, b } => "#${phig_site.record.hex([r, g, b])}"
+        _ => ""
+    }
+}
+
+pub fn escape(mut out: std.bytes.Bytes, text: str) {
+    for b in std.bytes.of_str(text) {
+        if b == '&' { out.push_str("&amp;") }
+        else if b == '<' { out.push_str("&lt;") }
+        else if b == '>' { out.push_str("&gt;") }
+        else if b == '"' { out.push_str("&quot;") }
+        else { out.push_byte(b) }
+    }
+}

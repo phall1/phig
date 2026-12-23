@@ -1,0 +1,53 @@
+/// Where the recorded answer to each Git question lives. The capture program writes these names and
+/// the demo asks for them, so both sides go through here.
+namespace phig_site.record
+
+/// The record for `q`, or why there is none. `head` is the recorded repository's HEAD.
+pub fn name(q: phig.git.Query, head: str) -> Result<str, str> {
+    match q {
+        .History { range, .. } => history(range)
+        .Commit { rev, parent, paths } => {
+            if parent > 0 || !paths.is_empty() { return missing("only each commit's first parent") }
+            .Ok("commit/${if rev == "HEAD" { head.clone() } else { rev.clone() }}")
+        }
+        .Compare { base, head: to, mode, paths } => {
+            if to != "HEAD" || mode is .Exact || !paths.is_empty() { return missing("comparisons of HEAD with a branch or tag") }
+            .Ok("compare/${hex(std.bytes.of_str(base))}")
+        }
+        .Working { path, side } => .Ok("working/${side_name(side)}/${path_name(path)}")
+        .Refs => .Ok("refs")
+        .Status { .. } => .Ok("status")
+        .Stashes => .Ok("stashes")
+        .Tree { rev, path } => at_head("tree", rev, head, path_name(path))
+        .File { rev, path } => if rev.is_empty() { .Ok("work-file/${hex(path.bytes)}") } else { at_head("file", rev, head, hex(path.bytes)) }
+        .Blame { rev, path } => at_head("blame", rev, head, hex(path.bytes))
+    }
+}
+
+priv fn history(range: phig.domain.Range) -> Result<str, str> {
+    if !range.paths.is_empty() { return missing("whole branches, not one file's history") }
+    let rev: str = if range.rev is .Some(r) { r.clone() } else { "HEAD" }
+    .Ok("history/${hex(std.bytes.of_str(rev))}")
+}
+
+priv fn at_head(kind: str, rev: str, head: str, name: str) -> Result<str, str> {
+    if rev != "HEAD" && rev != head { return missing("the files at HEAD") }
+    .Ok("$kind/$name")
+}
+
+priv fn missing(has: str) -> Result<str, str> { .Err("this recording has $has; install phig to see everything") }
+
+pub fn side_name(side: phig.git.Side) -> str { match side { .All => "all", .Staged => "staged", .Unstaged => "unstaged" } }
+
+pub fn path_name(path: Option<phig.domain.Path>) -> str { match path { .Some(p) => hex(p.bytes), .None => "root" } }
+
+/// Any bytes as a safe URL segment and file name.
+pub fn hex(bytes: [u8]) -> str {
+    let digits: [u8; 16] = b"0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(bytes.len() * 2)
+    for b in bytes {
+        out.push_byte(digits[(b >> 4).to_u64()])
+        out.push_byte(digits[(b & 15).to_u64()])
+    }
+    out.to_str() ?? ""
+}

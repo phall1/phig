@@ -1,0 +1,151 @@
+/// Writes the page: `page RECORDING OUTPUT-DIRECTORY`. The terminal in it already holds phig's first
+/// frame, drawn here by the same code the browser runs.
+namespace phig_site.page
+
+priv const COLS: u64 = 132
+priv const ROWS: u64 = 30
+
+priv const INSTALL: str = "curl --proto '=https' -LsSf https://phig.phall.io/install.sh | sh"
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Live } {
+        let args = std.os.args()
+        if args.len() != 2 {
+            std.sys.Stdio.eprintln("usage: page RECORDING OUTPUT-DIRECTORY")
+            return 2
+        }
+        try {
+            let first = first_frame(args[0], std.sys.Clock.wall().ns / 1_000_000_000)?
+            std.sys.write_text(std.path.join(args[1], "index.html"), document(first))?
+            std.sys.write_text(std.path.join(args[1], "style.css"), phig_site.style.CSS)?
+            0
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("page: could not read ${args[0]} or write to ${args[1]}")
+                1
+            }
+        }
+    }
+}
+
+/// Runs phig on the recording until it wants nothing more, then draws it.
+priv fn first_frame(recording: str, now: i64) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let facts = std.text.from_utf8_slice(std.sys.Fs.read("$recording/repo")?) ?? ""
+    let screen = phig_site.screen.Screen.open(facts, now, COLS, ROWS, false)
+    loop {
+        let wanted = screen.wants()
+        if wanted.is_empty() { break }
+        let words = wanted.split(" ")
+        let bytes = std.sys.Fs.read("$recording/${words[2]}")?
+        screen.answer(std.num.parse_u64(words[0]) ?? 0, std.num.parse_u64(words[1]) ?? 0, true, bytes)
+    }
+    screen.html()
+}
+
+/// The page with `frame` in its terminal.
+pub fn document(frame: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(64_000)
+    out.push_str("""
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>phig: read Git history in your terminal</title>
+<meta name="description" content="A fast, read-only terminal browser for Git history, branches, changes and files. Try it in the page.">
+<meta name="theme-color" content="#0c0e12">
+<meta property="og:title" content="phig: read Git history in your terminal">
+<meta property="og:description" content="A fast, read-only terminal browser for Git history, branches, changes and files. Try it in the page.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://phig.phall.io/">
+<link rel="canonical" href="https://phig.phall.io/">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="preload" href="/fonts/jetbrains-mono-400.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/style.css">
+<script type="module" src="/host.js"></script>
+<a class="skip" href="#install">Skip the demo</a>
+<header>
+<a class="name" href="#top">phig</a>
+<a href="#try">1 Try it</a>
+<a href="#install">2 Install</a>
+<a href="#keys">3 Keys</a>
+<a href="#scripts">4 Scripts</a>
+<a class="away" href="https://github.com/phall1/phig">Source</a>
+</header>
+<main>
+<section id="top">
+<h1>Read Git history in your terminal.</h1>
+<p>phig shows a repository's history, branches, changes and files. It starts with the list of commits and nothing else: a diff opens when you press Enter on one. It only ever reads, so it is safe to point at any repository.</p>
+""")
+    out.push_str("<div class=\"install\"><code id=\"cmd\">")
+    phig_site.html.escape(mut out, INSTALL)
+    out.push_str("""
+</code><button type="button" id="copy">Copy</button></div>
+</section>
+<section id="try">
+<h2>This is phig, not a video of it</h2>
+<p>The code that runs in your terminal is running here as WebAssembly, on a recording of phig's own repository with a few uncommitted changes. Click it, move with the arrow keys and press Enter.</p>
+""")
+    out.push_str("<div class=\"term\"><pre id=\"screen\" tabindex=\"0\" role=\"application\" aria-label=\"phig demo. Arrow keys move, Enter opens, Escape goes back, question mark lists every key.\">")
+    for line in frame.split("\n") {
+        out.push_str("<div>")
+        out.push_str(line)
+        out.push_str("</div>")
+    }
+    out.push_str("</pre></div>")
+    out.push_str("""
+
+<div class="pads" id="pads" aria-label="Keys for touch screens">
+<button type="button" data-key="ArrowUp" aria-label="Up">↑</button><button type="button" data-key="ArrowDown" aria-label="Down">↓</button><button type="button" data-key="Enter">Enter <span>open</span></button><button type="button" data-key="Escape">Esc <span>back</span></button><button type="button" data-key="]">] <span>next change</span></button><button type="button" data-key="}">} <span>next file</span></button><button type="button" data-key="J">J <span>next commit</span></button><button type="button" data-key="S">S <span>side by side</span></button><button type="button" data-key="3">3 <span>changes</span></button><button type="button" data-key="?">? <span>all keys</span></button>
+</div>
+</section>
+<section id="install">
+<h2>Install</h2>
+<p>Run the command above, or use Homebrew. Linux and macOS, one binary, and it needs Git 2.45.1 or newer.</p>
+<pre class="code">brew install phall1/tap/phig
+phig                    <span class="c"># this repository's history</span>
+phig main..feature      <span class="c"># a range</span>
+phig src/               <span class="c"># commits that touched a path</span>
+phig compare main       <span class="c"># your branch since it left main</span></pre>
+<p>The installer checks each download against its published SHA-256. <a href="https://github.com/phall1/phig/blob/main/docs/installation.md">Building from source</a> takes one command too.</p>
+</section>
+<section id="keys">
+<h2>Keys</h2>
+<p>You need three: <b>Enter</b> opens, <b>Esc</b> goes back, <b>?</b> lists the rest. The mouse works too. This table is generated from the same catalog phig uses, and every key can be changed.</p>
+<div class="keys">
+""")
+    keys(mut out)
+    out.push_str("""
+</div>
+</section>
+<section id="scripts">
+<h2>Scripts</h2>
+<p><b>snapshot</b> prints what phig knows as stable JSON. <b>select</b> lets a person choose something and prints the answer, so it fits inside another command.</p>
+<pre class="code">git show "$(phig select commit --format oid)"
+phig snapshot status | jq '.payload.data.entries[].path.display'</pre>
+<p>Both speak a <a href="https://github.com/phall1/phig/blob/main/docs/COMPOSABILITY.md">documented, versioned format</a>.</p>
+</section>
+</main>
+<footer><p>phig and this page are written in <a href="https://blood-lang.org">Blood</a>. <a href="https://github.com/phall1/phig/tree/main/site">Page source</a>. MIT or Apache 2.0.</p></footer>
+""")
+    out.to_str() ?? ""
+}
+
+/// The key table, from phig's own catalog.
+priv fn keys(mut out: std.bytes.Bytes) {
+    let groups: [(phig.actions.Group, str)] = [(.Open, "Open"), (.Move, "Move"), (.Views, "Views"), (.Diff, "In a diff"), (.Find, "Find"), (.Compare, "Compare"), (.Other, "Other")]
+    let commands = phig.actions.commands()
+    for (group, title) in groups {
+        out.push_str("<div><h3>$title</h3><dl>")
+        for c in commands {
+            if c.group != group { continue }
+            out.push_str("<dt>")
+            phig_site.html.escape(mut out, key_label(c.keys[0]))
+            out.push_str("</dt><dd>")
+            phig_site.html.escape(mut out, c.label)
+            out.push_str("</dd>")
+        }
+        out.push_str("</dl></div>\n")
+    }
+}
+
+priv fn key_label(text: str) -> str { match phig.keys.parse(text) { .Some(k) => k.label(), .None => text.clone() } }

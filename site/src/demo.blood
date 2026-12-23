@@ -1,0 +1,62 @@
+/// The functions the browser calls. Each takes the handle `phig_site_open` returned; text comes
+/// back through the caller's buffer, as its length, or 0 when it does not fit.
+namespace phig_site.demo
+
+@export("phig_site_open")
+pub fn open(facts: [u8], now: u32, cols: u32, rows: u32) -> u64 {
+    std.hot.box_new(phig_site.screen.Screen.open(std.text.from_utf8_slice(facts) ?? "", now.to_i64(), cols.to_u64(), rows.to_u64(), false))
+}
+
+@export("phig_site_resize")
+pub fn resize(screen: u64, cols: u32, rows: u32) {
+    std.hot.with_box_mut<phig_site.screen.Screen, ()>(screen) { mut s => s.app.resize(cols.to_u64(), rows.to_u64()) }
+}
+
+/// `code` is a character or a `terminal.KEY_*` code; `mods` are `phig.keys` flags.
+@export("phig_site_key")
+pub fn key(screen: u64, code: u32, mods: u32) {
+    std.hot.with_box_mut<phig_site.screen.Screen, ()>(screen) { mut s =>
+        s.app.press(phig.keys.Key { code, mods: (mods & 7).to_u8() })
+        s.stay()
+    }
+}
+
+/// `kind` is 0 for a click, 1 for a scroll up and 2 for a scroll down.
+@export("phig_site_mouse")
+pub fn mouse(screen: u64, kind: u32, x: u32, y: u32) {
+    std.hot.with_box_mut<phig_site.screen.Screen, ()>(screen) { mut s =>
+        let what: phig.app.MouseKind = if kind == 1 { .ScrollUp } else if kind == 2 { .ScrollDown } else { .Click }
+        s.app.mouse(what, x.to_u64(), y.to_u64())
+        s.stay()
+    }
+}
+
+@export("phig_site_wants")
+pub fn wants(screen: u64, mut out: [u8]) -> u32 {
+    give(std.hot.with_box_mut<phig_site.screen.Screen, str>(screen) { mut s => s.wants() }, mut out)
+}
+
+@export("phig_site_answer")
+pub fn answer(screen: u64, slot: u32, ticket: u32, found: u32, bytes: [u8]) {
+    std.hot.with_box_mut<phig_site.screen.Screen, ()>(screen) { mut s =>
+        s.answer(slot.to_u64(), ticket.to_u64(), found != 0, bytes)
+    }
+}
+
+@export("phig_site_frame")
+pub fn frame(screen: u64, mut out: [u8]) -> u32 {
+    give(std.hot.with_box<phig_site.screen.Screen, str>(screen) { s => s.html() }, mut out)
+}
+
+/// What the last key asked to copy, once.
+@export("phig_site_copied")
+pub fn copied(screen: u64, mut out: [u8]) -> u32 {
+    give(std.hot.with_box_mut<phig_site.screen.Screen, str>(screen) { mut s => std.mem.replace(mut s.app.copy, .None) ?? "" }, mut out)
+}
+
+priv fn give(text: str, mut out: [u8]) -> u32 {
+    let bytes = std.bytes.of_str(text)
+    if bytes.len() > out.len() { return 0 }
+    for i in 0..bytes.len() { out[i] = bytes[i] }
+    bytes.len().to_u32()
+}

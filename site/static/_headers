@@ -1,0 +1,10 @@
+/*
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: strict-origin-when-cross-origin
+  Content-Security-Policy: default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'
+/install.sh
+  Content-Type: text/plain; charset=utf-8
+/data/*
+  Content-Type: text/plain; charset=utf-8
+/fonts/*
+  Cache-Control: public, max-age=31536000, immutable

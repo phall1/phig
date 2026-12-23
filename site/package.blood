@@ -1,0 +1,11 @@
+/// phig.phall.io: a page written by a Blood program, with phig itself running inside it.
+Package {
+    name: "phig_site"
+    version: "2.0.0"
+    src: "src"
+    deps: [
+        Dep { name: "phig", source: .Path { path: ".." }, caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio, .Tty], allow_ffi: true }
+        Dep { name: "terminal", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "e5e99c765d1155bba0c70ffe6b7ab56bcdf22c55", path: "pkg/terminal" }, caps: [.Env], allow_ffi: true }
+    ]
+    ffi: Ffi { symbols: ["phig_site_*"] }
+}

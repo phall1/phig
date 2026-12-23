@@ -1,0 +1,70 @@
+/// Turns recorded Git output back into what phig's workers would have answered.
+namespace phig_site.decode
+
+/// `bytes` is the record `phig_site.record.name(q, ..)` names. phig's own parsers read it.
+pub fn answer(q: phig.git.Query, bytes: [u8]) -> phig.git.Loaded fails { phig.git.parse.Bad } {
+    match q {
+        .History { skip, limit, .. } => page(phig.git.parse.history(bytes)?, skip, limit)
+        .Commit { .. } => {
+            let (record, patch) = halves(bytes)
+            let commit = phig.git.parse.commit(record)?
+            let parent: Option<phig.domain.Oid> = if commit.parents.is_empty() { .None } else { .Some(commit.parents[0]) }
+            .Commit { detail: phig.domain.CommitDetail { commit, diff: diff(patch), parent } }
+        }
+        .Compare { base, head, mode, .. } => {
+            let (facts, patch) = halves(bytes)
+            .Compare { comparison: comparison(base, head, mode, facts)?, diff: diff(patch) }
+        }
+        .Working { .. } => .Working { diff: diff(bytes) }
+        .Refs => .Refs { refs: phig.git.parse.refs(bytes)? }
+        .Status { .. } => .Status { status: phig.git.parse.status(bytes)? }
+        .Tree { .. } => .Tree { entries: phig.git.parse.tree(bytes)? }
+        .Stashes => .Stashes { stashes: phig.git.parse.stashes(bytes)? }
+        .Blame { .. } => .Blame { lines: phig.git.parse.blame(bytes)? }
+        .File { path, .. } => .File { blob: blob(path, bytes) }
+    }
+}
+
+priv fn diff(patch: [u8]) -> phig.domain.Diff { phig.git.patch.parse(patch.to_vec(), patch.len() >= PATCH_LIMIT) }
+
+/// The most of one patch a recording keeps.
+pub const PATCH_LIMIT: u64 = 400_000
+
+/// A record in two parts starts with the first part's length and a newline.
+priv fn halves(bytes: [u8]) -> ([u8], [u8]) {
+    let at: u64 = 0
+    let n: u64 = 0
+    while at < bytes.len() && bytes[at] >= '0' && bytes[at] <= '9' {
+        n = n * 10 + (bytes[at] - '0').to_u64()
+        at += 1
+    }
+    let start = std.num.min(at + 1, bytes.len())
+    let cut = std.num.min(start + n, bytes.len())
+    (bytes[start..cut], bytes[cut..])
+}
+
+priv fn page(move all: Vec<phig.domain.Commit>, skip: u64, limit: u64) -> phig.git.Loaded {
+    let end = std.num.min(skip + limit, all.len())
+    let commits: Vec<phig.domain.Commit> = []
+    for i in std.num.min(skip, end)..end { commits.push(all[i].clone()) }
+    .History { commits, more: end < all.len() }
+}
+
+/// `facts` is `base head merge-base ahead behind`.
+priv fn comparison(base: str, head: str, mode: phig.domain.CompareMode, facts: [u8]) -> phig.domain.Comparison fails { phig.git.parse.Bad } {
+    let words = (std.text.from_utf8_slice(facts) ?? "").split(" ")
+    if words.len() != 5 { fail phig.git.parse.Bad { what: "comparison record" } }
+    let ids: Vec<phig.domain.Oid> = []
+    for i in 0..3 {
+        let .Some(id) = phig.domain.Oid.parse(std.bytes.of_str(words[i])) else { fail phig.git.parse.Bad { what: "comparison record" } }
+        ids.push(id)
+    }
+    phig.domain.Comparison {
+        mode, requested_base: base.clone(), requested_head: head.clone(), base: ids[0], head: ids[1], merge_base: .Some(ids[2])
+        ahead: std.num.parse_u64(words[3]) ?? 0, behind: std.num.parse_u64(words[4]) ?? 0
+    }
+}
+
+priv fn blob(path: phig.domain.Path, bytes: [u8]) -> phig.domain.Blob {
+    phig.domain.Blob { id: phig.domain.Oid { len: 20, raw: [0; 32] }, path: .Some(path.clone()), bytes: bytes.to_vec(), size: bytes.len(), binary: .Some(std.bytes.find_byte(bytes, 0, bytes.len(), 0) < bytes.len()), truncated: false }
+}

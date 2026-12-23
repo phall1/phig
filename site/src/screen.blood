@@ -1,0 +1,74 @@
+/// phig running against a recording: the app, its view and nothing else. The browser and the page
+/// generator both drive this.
+namespace phig_site.screen
+
+pub struct Screen {
+    pub app: phig.app.App
+    scene: phig.view.paint.Scene
+    /// Jobs handed out and not answered yet.
+    waiting: Vec<phig.app.Job> = []
+    head: str
+}
+
+/// `facts` is the recording's `repo` record: HEAD's id and its branch. `now` is in Unix seconds.
+pub fn Screen.open(facts: str, now: i64, cols: u64, rows: u64, ascii: bool) -> Screen {
+    let words = facts.trim().split(" ")
+    let head: str = if words.len() > 0 { words[0].clone() } else { "" }
+    let branch: Option<str> = if words.len() > 1 { .Some(words[1].clone()) } else { .None }
+    let repo = phig.domain.Repository {
+        root: phig.domain.Path.of(b"/home/you/phig"), git_dir: phig.domain.Path.of(b"/home/you/phig/.git"), bare: false, format: .Sha1
+        git_version: "", head: phig.domain.Oid.parse(std.bytes.of_str(head)), branch
+    }
+    let bindings = phig.keys.Bindings.build(phig.actions.commands(), []) catch { phig.keys.BadBinding { .. } => phig.keys.Bindings { by_key: Map.new() } }
+    let app = phig.app.App.new(move repo, phig.app.Options {}, move bindings)
+    app.resize(cols, rows)
+    app.start(.History { range: phig.app.head_range("HEAD"), label: "" })
+    let theme = phig.theme.Theme.build(phig.config.ThemeConfig {}, .Truecolor, true, ascii)
+    Screen { app, scene: phig.view.paint.Scene { theme, dates: .Relative, now, utc_offset: 0, syntax: true }, head }
+}
+
+/// The next record to fetch as `slot ticket name`; empty when phig is waiting for nothing new.
+/// Questions the recording cannot answer are answered here, in phig's own words for a failure.
+pub fn Screen.wants(mut s: Screen) -> str {
+    for job in s.app.take_jobs() {
+        match phig_site.record.name(job.query, s.head) {
+            .Ok(_) => s.waiting.push(job.clone())
+            .Err(why) => s.app.receive(phig.app.Done { slot: job.slot, ticket: job.ticket, result: .Err(phig.git.Failure { kind: .Io, what: "open this in the demo", detail: why }) })
+        }
+    }
+    for job in s.waiting {
+        if job.ticket != s.app.tickets[job.slot.index()] { continue }
+        if phig_site.record.name(job.query, s.head) is .Ok(name) { return "${job.slot.index()} ${job.ticket} $name" }
+    }
+    s.waiting.clear()
+    ""
+}
+
+/// Answers the job `wants` named. `found` is false when the record does not exist.
+pub fn Screen.answer(mut s: Screen, slot: u64, ticket: u64, found: bool, bytes: [u8]) {
+    let .Some(i) = s.waiting.find_index({ j => j.slot.index() == slot && j.ticket == ticket }) else { return }
+    let job = s.waiting.remove(i) catch { NotFound => return }
+    let result: Result<phig.git.Loaded, phig.git.Failure> = if found {
+        match (try phig_site.decode.answer(job.query, bytes)) {
+            .Ok(loaded) => .Ok(loaded)
+            .Err(bad) => .Err(phig.git.Failure { kind: .Parse, what: "read the recording", detail: bad.what })
+        }
+    } else {
+        .Err(phig.git.Failure { kind: .Io, what: "open this in the demo", detail: "it is not part of this recording; install phig to see everything" })
+    }
+    s.app.receive(phig.app.Done { slot: job.slot, ticket: job.ticket, result })
+}
+
+/// A web page has nothing to quit to.
+pub fn Screen.stay(mut s: Screen) {
+    if s.app.exit is .None { return }
+    s.app.exit = .None
+    s.app.notice = "In a terminal, that quits phig"
+}
+
+/// The screen as HTML, one line per row.
+pub fn Screen.html(s: Screen) -> str {
+    let g = terminal.new_grid(s.app.cols, s.app.rows)
+    phig.view.frame(mut g, s.app, s.scene)
+    phig_site.html.grid(g)
+}
