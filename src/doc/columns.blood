@@ -1,12 +1,11 @@
 /// Column geometry and row predicates shared by layout and painting.
 namespace phig.doc
 
+priv const PRINTABLE: std.bytes.ByteSet = std.bytes.ByteSet.range(' ', '~')
+
 /// Whether every byte is printable ASCII (the common case, width == byte length).
 priv fn printable_ascii(bytes: [u8]) -> bool {
-    for b in bytes {
-        if b < 32u8 || b >= 127u8 { return false }
-    }
-    true
+    std.bytes.ByteSet.find_first_not(PRINTABLE, bytes, 0) is .None
 }
 
 /// Display columns of `bytes` as `phig.text.visible_tabs` shows them, without allocating on ASCII.

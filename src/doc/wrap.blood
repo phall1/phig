@@ -1,50 +1,147 @@
 /// Wrapping display text into row segments.
 namespace phig.doc
 
-priv fn wrap_count(width: u64, cols: u64, wrap: bool) -> u64 {
-    if !wrap || cols == 0 || width <= cols { return 1 }
-    (width - 1) / cols + 1
+/// Whether a break leaves at least 60% of `cols` filled.
+priv fn fills_enough(filled: u64, cols: u64) -> bool {
+    if cols <= 0x3333_3333_3333_3333u64 { return filled * 5 >= cols * 3 }
+    filled >= cols / 5 * 3 + ((cols % 5) * 3 + 4) / 5
 }
 
-/// Wraps `bytes` without allocating and appends the continuation count.
-priv fn display_wrap_count(bytes: [u8], cols: u64, wrap: bool) -> u64 {
-    wrap_count(display_width(bytes), cols, wrap)
-}
-
-/// Byte range of displayed-text segment `seg` when `text` is hard-wrapped at `cols` display
-/// columns. Segment 0 is the text shown on the base row; 1, 2, ... are its continuation rows.
-/// Segments split between grapheme clusters, never inside one. With `cols == 0` the whole text is
-/// segment 0; a segment past the end is empty at `text.len()`.
-pub fn wrap_span(text: str, cols: u64, seg: u64) -> (u64, u64) {
-    let n = text.len()
-    if seg > 0 && n == 0 { return (0, 0) }
-    if cols == 0 { return if seg == 0 { (0, n) } else { (n, n) } }
-    if printable_ascii(text) {
-        let start = seg.saturating_mul(cols)
-        if start >= n { return (n, n) }
-        return (start, std.num.min(start.saturating_add(cols), n))
+/// End of the next ASCII row from `start`, breaking after the last space in the row when it
+/// fills enough, otherwise filling the whole row.
+priv fn next_wrap_ascii(bytes: [u8], start: u64, cols: u64) -> u64 {
+    let n = bytes.len()
+    if start >= n { return n }
+    if n - start <= cols { return n }
+    let fit_end = start + cols
+    let i = fit_end
+    while i > start {
+        i -= 1
+        if bytes[i] == ' ' {
+            let end = i + 1
+            if fills_enough(end - start, cols) { return end }
+            break
+        }
     }
-    wrap_span_unicode(text, cols, seg)
+    fit_end
 }
 
-priv fn wrap_span_unicode(text: str, cols: u64, seg: u64) -> (u64, u64) {
+/// End of the next row from `start` in grapheme clusters, using the row's last space or tab
+/// when it leaves at least 60% of `cols` filled.
+priv fn next_wrap(text: str, start: u64, cols: u64) -> u64 {
     let n = text.len()
-    let i: u64 = 0
-    let seg_index: u64 = 0
-    let seg_start: u64 = 0
+    let i = start
     let used: u64 = 0
+    let ws_end = start
+    let ws_width: u64 = 0
+    let has_ws = false
     while i < n {
         let next = std.text.next_grapheme(text, i)
         let g: view str = text[i..next]
         let w = std.text.grapheme_width(g)
-        if used > 0 && used + w > cols {
-            if seg_index == seg { return (seg_start, i) }
-            seg_index += 1
-            seg_start = i
-            used = 0
-        }
+        if used > 0 && used + w > cols { break }
         used += w
         i = next
+        if g.len() == 1 {
+            let b = g.byte(0)
+            if b == ' ' || b == '\t' {
+                ws_end = i
+                ws_width = used
+                has_ws = true
+            }
+        }
     }
-    if seg_index == seg { (seg_start, n) } else { (n, n) }
+    if i >= n { return n }
+    if has_ws && fills_enough(ws_width, cols) { ws_end } else { i }
+}
+
+/// Number of row segments for printable ASCII `bytes` wider than `cols`.
+priv fn count_ascii_long(bytes: [u8], cols: u64) -> u64 {
+    let n = bytes.len()
+    let count: u64 = 1
+    let start: u64 = 0
+    while n - start > cols {
+        let fit_end = start + cols
+        let end = fit_end
+        let i = fit_end
+        while i > start {
+            i -= 1
+            if bytes[i] == ' ' {
+                let cand = i + 1
+                if fills_enough(cand - start, cols) { end = cand }
+                break
+            }
+        }
+        start = end
+        count += 1
+    }
+    count
+}
+
+/// Number of row segments for `text`.
+priv fn count_text(text: str, cols: u64) -> u64 {
+    let n = text.len()
+    if n == 0 { return 1 }
+    if printable_ascii(text) {
+        if n <= cols { return 1 }
+        let bytes: [u8] = text
+        return count_ascii_long(bytes, cols)
+    }
+    let count: u64 = 1
+    let at: u64 = 0
+    while at < n {
+        let next = next_wrap(text, at, cols)
+        if next <= at { break }
+        at = next
+        if at < n { count += 1 }
+    }
+    count
+}
+
+priv fn display_wrap_wide_count(bytes: [u8], cols: u64) -> u64 {
+    let shown = phig.text.visible_tabs(bytes, TAB)
+    count_text(shown, cols)
+}
+
+/// Rows the displayed form of `bytes` needs at `cols` columns; 1 when wrapping is off.
+priv fn display_wrap_count(bytes: [u8], cols: u64, wrap: bool) -> u64 {
+    if !wrap || cols == 0 || bytes.len() == 0 { return 1 }
+    if !printable_ascii(bytes) { return display_wrap_wide_count(bytes, cols) }
+    if bytes.len() <= cols { return 1 }
+    count_ascii_long(bytes, cols)
+}
+
+/// Byte range of displayed-text segment `seg` wrapped at `cols` display columns, preferring a
+/// break after the row's last space or tab when that leaves 60% of the row filled and otherwise
+/// hard-breaking. Segment 0 is the text shown on the base row; 1, 2, ... are its continuation
+/// rows. Segments split between grapheme clusters, never inside one. With `cols == 0` the whole
+/// text is segment 0; a segment past the end is empty at `text.len()`.
+pub fn wrap_span(text: str, cols: u64, seg: u64) -> (u64, u64) {
+    let n = text.len()
+    if seg > 0 && n == 0 { return (0, 0) }
+    if cols == 0 { return if seg == 0 { (0, n) } else { (n, n) } }
+    if n == 0 { return (0, 0) }
+    if printable_ascii(text) {
+        if n <= cols { return if seg == 0 { (0, n) } else { (n, n) } }
+        let bytes: [u8] = text
+        let start: u64 = 0
+        let k: u64 = 0
+        while k < seg {
+            let next = next_wrap_ascii(bytes, start, cols)
+            if next >= n { return (n, n) }
+            start = next
+            k += 1
+        }
+        (start, next_wrap_ascii(bytes, start, cols))
+    } else {
+        let start: u64 = 0
+        let k: u64 = 0
+        while k < seg {
+            let next = next_wrap(text, start, cols)
+            if next >= n { return (n, n) }
+            start = next
+            k += 1
+        }
+        (start, next_wrap(text, start, cols))
+    }
 }

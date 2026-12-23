@@ -145,20 +145,19 @@ priv fn emit_line_row(d: Doc, raw: u32, cols: u64, mut rows: Vec<Row>) {
 }
 
 priv fn emit_pair_row(d: Doc, a: u32, b: u32, cols: u64, mut rows: Vec<Row>) {
-    let width: u64 = 0
+    let count: u64 = 1
     if a != NONE && a.to_u64() < d.diff.lines.len() {
         let line = d.diff.lines[a.to_u64()]
         let bytes = phig.domain.Diff.line_text(d.diff, a.to_u64())
         let skip = sign_len(line.kind, bytes)
-        width = std.num.max(width, display_width(bytes[skip..]))
+        count = std.num.max(count, display_wrap_count(bytes[skip..], cols, d.look.wrap))
     }
     if b != NONE && b.to_u64() < d.diff.lines.len() && b != a {
         let line = d.diff.lines[b.to_u64()]
         let bytes = phig.domain.Diff.line_text(d.diff, b.to_u64())
         let skip = sign_len(line.kind, bytes)
-        width = std.num.max(width, display_width(bytes[skip..]))
+        count = std.num.max(count, display_wrap_count(bytes[skip..], cols, d.look.wrap))
     }
-    let count = wrap_count(width, cols, d.look.wrap)
     emit_continuations(mut rows, .Pair, a, b, count)
 }
 

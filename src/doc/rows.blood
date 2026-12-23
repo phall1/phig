@@ -105,19 +105,17 @@ priv fn build_blame_doc_rows(d: Doc, mut rows: Vec<Row>) {
 
 priv fn emit_source_row(d: Doc, i: u64, cols: u64, mut rows: Vec<Row>) {
     let span = d.source[i]
-    let width: u64 = 0
+    let count: u64 = 1
     match d.blob {
         .Some(blob) => {
             let s = span.start.to_u64()
             let e = std.num.min(span.end.to_u64(), blob.bytes.len())
             if s <= e {
-                let bytes = blob.bytes[s..e]
-                width = display_width(bytes)
+                count = display_wrap_count(blob.bytes[s..e], cols, d.look.wrap)
             }
         }
         .None => {}
     }
-    let count = wrap_count(width, cols, d.look.wrap)
     emit_continuations(mut rows, .Source, i.to_u32(), 0, count)
 }
 
