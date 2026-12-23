@@ -1,0 +1,178 @@
+namespace phig.filetree
+
+priv fn ft_path(s: str) -> phig.domain.Path {
+    phig.domain.Path.of(std.bytes.of_str(s))
+}
+
+priv fn ft_added(name: str, added: u32, removed: u32) -> phig.domain.DiffFile {
+    phig.domain.DiffFile {
+        header: 0, end: 0, old_path: .None, new_path: .Some(ft_path(name))
+        change: .Added, binary: false, added, removed, first_hunk: 0, end_hunk: 0
+    }
+}
+
+priv fn ft_deleted(name: str, added: u32, removed: u32) -> phig.domain.DiffFile {
+    phig.domain.DiffFile {
+        header: 0, end: 0, old_path: .Some(ft_path(name)), new_path: .None
+        change: .Deleted, binary: false, added, removed, first_hunk: 0, end_hunk: 0
+    }
+}
+
+priv fn ft_raw_added(bytes: [u8], added: u32, removed: u32) -> phig.domain.DiffFile {
+    phig.domain.DiffFile {
+        header: 0, end: 0, old_path: .None, new_path: .Some(phig.domain.Path.of(bytes))
+        change: .Added, binary: false, added, removed, first_hunk: 0, end_hunk: 0
+    }
+}
+
+priv fn ft_diff(move files: Vec<phig.domain.DiffFile>) -> phig.domain.Diff {
+    phig.domain.Diff { text: [], lines: [], files, hunks: [], truncated: false }
+}
+
+priv fn ft_fixture() -> phig.domain.Diff {
+    ft_diff(move [
+        ft_added("src/app/main.rs", 3, 1),
+        ft_added("src/app/view.rs", 2, 0),
+        ft_added("src/lib.rs", 1, 4),
+        ft_added("README.md", 5, 0),
+        ft_added("deep/a/b/c/file.txt", 7, 2),
+    ])
+}
+
+priv fn ft_file_label(f: Option<u32>) -> str {
+    match f {
+        .Some(i) => "${i}"
+        .None => "-"
+    }
+}
+
+priv fn ft_describe(t: FileTree) -> str {
+    let out = ""
+    for i in 0..t.nodes.len() {
+        let n: view Node = t.nodes[i]
+        let open: u64 = if n.open { 1 } else { 0 }
+        let more: u64 = if n.more { 1 } else { 0 }
+        out.push("${i}:${n.depth}:${n.name}:${ft_file_label(n.file)}:${open}:${n.added}:${n.removed}:${n.end}:${more}")
+        if i + 1 < t.nodes.len() { out.push("\n") }
+    }
+    out
+}
+
+test "filetree builds preorder with joined chains, aggregate stats and guides" {
+    let t = FileTree.build(ft_fixture())
+    let expected = "0:0:deep/a/b/c:-:1:7:2:2:1\n1:1:file.txt:4:1:7:2:2:0\n2:0:src:-:1:6:5:7:1\n3:1:app:-:1:5:1:6:1\n4:2:main.rs:0:1:3:1:5:1\n5:2:view.rs:1:1:2:0:6:0\n6:1:lib.rs:2:1:1:4:7:0\n7:0:README.md:3:1:5:0:8:0"
+    assert ft_describe(t) == expected
+    assert t.visible.len() == 8 && t.visible[0] == 0 && t.visible[7] == 7
+    assert t.at == 0 && t.top == 0
+    assert FileTree.file(t) is .None
+}
+
+test "filetree uses old path for deletions and skips files with no path" {
+    let missing = phig.domain.DiffFile {
+        header: 0, end: 0, old_path: .None, new_path: .None
+        change: .Deleted, binary: false, added: 9, removed: 9, first_hunk: 0, end_hunk: 0
+    }
+    let t = FileTree.build(ft_diff(move [missing, ft_deleted("old/name.rs", 0, 3)]))
+    assert t.nodes.len() == 2
+    assert t.nodes[0].name == "old" && t.nodes[1].name == "name.rs"
+    assert t.nodes[1].file is .Some(1)
+    assert t.nodes[0].added == 0 && t.nodes[0].removed == 3
+}
+
+test "filetree groups on raw bytes but displays escaped names" {
+    let t = FileTree.build(ft_diff(move [ft_raw_added(b"dir\x1b/a", 1, 0), ft_raw_added(b"dir\x1b/b", 2, 1)]))
+    assert t.nodes.len() == 3
+    assert t.nodes[0].name == "dir\\e"
+    assert t.nodes[1].name == "a" && t.nodes[2].name == "b"
+    assert t.nodes[0].added == 3 && t.nodes[0].removed == 1
+}
+
+test "filetree sorts directories first case-insensitively and keeps ties in order" {
+    let t = FileTree.build(ft_diff(move [
+        ft_added("a", 1, 0),
+        ft_added("A", 1, 0),
+        ft_added("Bdir/x", 1, 0),
+        ft_added("adir/y", 1, 0),
+    ]))
+    let names = ""
+    for i in 0..t.nodes.len() {
+        if i > 0 { names.push(",") }
+        names.push(t.nodes[i].name)
+    }
+    assert names == "adir,y,Bdir,x,a,A"
+    assert t.nodes[0].depth == 0 && t.nodes[1].depth == 1
+    assert t.nodes[0].more && !t.nodes[1].more && t.nodes[2].more
+    assert !t.nodes[3].more && t.nodes[4].more && !t.nodes[5].more
+}
+
+test "filetree folds, expands and keeps the cursor on the same node" {
+    let t = FileTree.build(ft_fixture())
+    t.at = 1
+    assert !FileTree.toggle(mut t)
+    assert FileTree.collapse(mut t)
+    assert t.at == 0 && t.visible.len() == 8
+    assert FileTree.collapse(mut t)
+    assert t.visible.len() == 7 && t.nodes[0].open == false && t.at == 0
+    assert !FileTree.collapse(mut t)
+    assert FileTree.expand(mut t)
+    assert t.nodes[0].open && t.visible.len() == 8 && t.at == 0
+    assert FileTree.expand(mut t)
+    assert t.at == 1 && t.nodes[1].name == "file.txt"
+    assert !FileTree.expand(mut t)
+}
+
+test "filetree set_all and reveal restore hidden cursors to a folded ancestor" {
+    let t = FileTree.build(ft_fixture())
+    t.at = 5
+    FileTree.set_all(mut t, false)
+    assert t.visible.len() == 3
+    assert t.visible[0] == 0 && t.visible[1] == 2 && t.visible[2] == 7
+    assert t.at == 1 && t.visible[t.at] == 2
+    FileTree.reveal(mut t, 1)
+    assert t.at == 4 && FileTree.file(t) is .Some(1)
+    assert t.nodes[2].open && t.nodes[3].open && !t.nodes[0].open
+    assert t.visible.len() == 7
+    assert !FileTree.toggle(mut t)
+}
+
+test "filetree move_by clamps at both ends including min i64" {
+    let t = FileTree.build(ft_fixture())
+    FileTree.move_by(mut t, 1000)
+    assert t.at == 7
+    FileTree.move_by(mut t, -1000)
+    assert t.at == 0
+    FileTree.move_by(mut t, std.i64.MIN)
+    assert t.at == 0
+    FileTree.move_by(mut t, std.i64.MAX)
+    assert t.at == 7
+}
+
+test "filetree empty input and out-of-range cursors never trap" {
+    let t = FileTree.build(phig.domain.Diff.empty())
+    assert t.nodes.len() == 0 && t.visible.len() == 0
+    FileTree.move_by(mut t, 50)
+    FileTree.move_by(mut t, -50)
+    assert t.at == 0 && FileTree.file(t) is .None
+    assert !FileTree.toggle(mut t)
+    assert !FileTree.collapse(mut t)
+    assert !FileTree.expand(mut t)
+    FileTree.reveal(mut t, 3)
+    FileTree.set_all(mut t, false)
+    t.at = 999
+    assert FileTree.file(t) is .None
+    FileTree.move_by(mut t, 0)
+    assert t.at == 0
+}
+
+test "filetree builds twenty thousand files without quadratic work" {
+    let files: Vec<phig.domain.DiffFile> = []
+    for i in 0..20_000u64 {
+        let name = "src/f${i}"
+        files.push(ft_added(name, 1, 0))
+    }
+    let t = FileTree.build(ft_diff(move files))
+    assert t.nodes.len() == 20_001
+    assert t.visible.len() == 20_001
+    assert t.nodes[0].name == "src" && t.nodes[0].added == 20_000
+    assert t.nodes[1].name == "f0" && t.nodes[20_000].name == "f9999"
+}

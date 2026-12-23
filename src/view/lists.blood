@@ -1,9 +1,816 @@
 /// Refs, working changes, files, stashes and the changed-file tree.
 namespace phig.view.lists
 
-pub fn refs(mut g: terminal.Grid, a: phig.app.App, s: phig.view.paint.Scene, r: phig.layout.Rect, focused: bool) {}
-pub fn changes(mut g: terminal.Grid, a: phig.app.App, s: phig.view.paint.Scene, r: phig.layout.Rect, focused: bool) {}
-pub fn files(mut g: terminal.Grid, a: phig.app.App, s: phig.view.paint.Scene, r: phig.layout.Rect, focused: bool) {}
-pub fn stashes(mut g: terminal.Grid, a: phig.app.App, s: phig.view.paint.Scene, r: phig.layout.Rect, focused: bool) {}
-/// `d` is the document whose files `t` shows.
-pub fn tree(mut g: terminal.Grid, t: phig.filetree.FileTree, d: phig.doc.Doc, s: phig.view.paint.Scene, r: phig.layout.Rect, focused: bool) {}
+priv const GAP: u64 = 1
+priv const MARKER_COLS: u64 = 2
+priv const MIN_SUBJECT: u64 = 12
+priv const NAME_CAP: u64 = 36
+priv const ID_DIGITS: u64 = 8
+
+// ---- shared row and text scaffolding -------------------------------------------------------
+
+priv fn room_to(right: u64, x: u64) -> u64 {
+    if right > x { right - x } else { 0 }
+}
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+/// Byte ranges of ASCII-case-insensitive, non-overlapping `query` hits in `text`.
+priv fn search_spans(text: str, query: view str) -> Vec<(u64, u64)> {
+    let hits: Vec<(u64, u64)> = []
+    let qn = query.len()
+    let tn = text.len()
+    if qn == 0 || qn > tn { return hits }
+    let i: u64 = 0
+    while i + qn <= tn {
+        let ok = for j in 0..qn {
+            if ascii_lower(text.byte(i + j)) != ascii_lower(query.byte(j)) { break false }
+        } else { true }
+        if ok {
+            hits.push((i, i + qn))
+            i += qn
+        } else {
+            i += 1
+        }
+    }
+    hits
+}
+
+priv fn put_text(mut g: terminal.Grid, t: phig.theme.Theme, x: u64, y: u64, max: u64, text: str, style: terminal.Style, mark: terminal.Style, query: view str) -> u64 {
+    if max == 0 || text.is_empty() { return 0 }
+    if query.is_empty() { return phig.view.paint.put(mut g, t, x, y, max, text, style) }
+    let hits = search_spans(text, query)
+    if hits.is_empty() { return phig.view.paint.put(mut g, t, x, y, max, text, style) }
+    phig.view.paint.put_marked(mut g, t, x, y, max, text, hits.view_of(), style, mark)
+}
+
+/// Draws `text` ending at `right`, never starting before `min_x`; returns the columns used.
+priv fn put_right_text(mut g: terminal.Grid, t: phig.theme.Theme, right: u64, min_x: u64, y: u64, max: u64, text: str, style: terminal.Style, mark: terminal.Style, query: view str) -> u64 {
+    let w = phig.view.paint.width(text)
+    if w == 0 || max == 0 || w > max || w > right { return 0 }
+    let x = right - w
+    if x < min_x { return 0 }
+    put_text(mut g, t, x, y, w, text, style, mark, query)
+    w
+}
+
+priv fn row_bg(t: phig.theme.Theme, selected: bool, focused: bool) -> terminal.Color {
+    if !selected { return .Default }
+    if focused { t.cursor_bg } else { t.idle_bg }
+}
+
+/// Clears the row across the pane and paints the cursor marker; returns the row background.
+priv fn begin_row(mut g: terminal.Grid, s: phig.view.paint.Scene, r: phig.layout.Rect, y: u64, selected: bool, focused: bool) -> terminal.Color {
+    let bg = row_bg(s.theme, selected, focused)
+    let clear_style = terminal.Style { fg: .Default, bg, attr: terminal.ATTR_NONE }
+    phig.view.paint.fill(mut g, phig.layout.Rect { x: r.x, y, w: r.w, h: 1 }, clear_style)
+    if selected {
+        let marker_style = phig.view.paint.on(s.theme.strong, bg)
+        phig.view.paint.glyph(mut g, r.x, y, s.theme.glyphs.cursor, marker_style)
+    }
+    bg
+}
+
+priv fn main_style(t: phig.theme.Theme, selected: bool, bg: terminal.Color) -> terminal.Style {
+    let base = if selected { t.strong } else { t.text }
+    phig.view.paint.on(base, bg)
+}
+
+priv fn blank_state(feed: phig.app.Feed, loading: str, empty_title: str, empty_detail: str) -> (str, str) {
+    if feed.failure is .Some(f) {
+        return ("Could not ${f.what}", f.detail.clone())
+    }
+    if feed.loading || !feed.loaded {
+        return (loading.clone(), "")
+    }
+    (empty_title.clone(), empty_detail.clone())
+}
+
+priv fn draw_blank(mut g: terminal.Grid, s: phig.view.paint.Scene, r: phig.layout.Rect, feed: phig.app.Feed, loading: str, empty_title: str, empty_detail: str) {
+    let (title, detail) = blank_state(feed, loading, empty_title, empty_detail)
+    phig.view.chrome.blank(mut g, s, r, title, detail)
+}
+
+// ---- refs ----------------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct RefLayout {
+    pub name_w: u64
+    pub up_w: u64
+    pub age_w: u64
+    pub id_w: u64
+    pub show_up: bool
+    pub show_subject: bool
+    pub show_age: bool
+    pub show_id: bool
+}
+
+priv fn refs_need(name_w: u64, up_w: u64, age_w: u64, id_w: u64, show_up: bool, show_subject: bool, show_age: bool, show_id: bool) -> u64 {
+    let count: u64 = 1
+    let sum: u64 = name_w
+    if show_up && up_w > 0 {
+        count += 1
+        sum += up_w
+    }
+    if show_subject {
+        count += 1
+        sum += MIN_SUBJECT
+    }
+    if show_age && age_w > 0 {
+        count += 1
+        sum += age_w
+    }
+    if show_id && id_w > 0 {
+        count += 1
+        sum += id_w
+    }
+    if count > 1 { sum + (count - 1) * GAP } else { sum }
+}
+
+priv fn plan_refs(avail: u64, name_full: u64, up_w: u64, age_w: u64, id_w: u64) -> RefLayout {
+    let cap = std.num.min(NAME_CAP, std.num.max(12, avail * 2 / 5))
+    let name_w = std.num.min(name_full, cap)
+    let show_up0 = up_w > 0
+    let show_age0 = age_w > 0
+    let show_id0 = id_w > 0
+    let show_id = show_id0 && refs_need(name_w, up_w, age_w, id_w, show_up0, true, show_age0, true) <= avail
+    let show_subject = refs_need(name_w, up_w, age_w, id_w, show_up0, true, show_age0, show_id) <= avail
+    let show_up = show_up0 && refs_need(name_w, up_w, age_w, id_w, show_up0, show_subject, show_age0, show_id) <= avail
+    let show_age: bool = show_age0
+    let name_final: u64 = name_w
+    if refs_need(name_final, up_w, age_w, id_w, show_up, show_subject, show_age, show_id) > avail {
+        let need_tail = GAP + age_w + 1
+        if show_age && avail >= need_tail {
+            name_final = avail - GAP - age_w
+        } else {
+            show_age = false
+            if name_final > avail { name_final = avail }
+        }
+    }
+    RefLayout {
+        name_w: name_final, up_w, age_w, id_w
+        show_up, show_subject, show_age, show_id
+    }
+}
+
+priv fn ref_kind_style(t: phig.theme.Theme, kind: phig.domain.RefKind) -> terminal.Style {
+    match kind {
+        .Local => t.ref_local
+        .Remote => t.ref_remote
+        .Tag => t.ref_tag
+        .Stash => t.accent
+        .Other => t.text
+    }
+}
+
+priv fn glyph_text(c: u32) -> str {
+    std.text.from_scalar(std.text.Char.check(c) ?? std.text.Char(63))
+}
+
+priv fn arrow_text(s: phig.view.paint.Scene) -> str {
+    glyph_text(s.theme.glyphs.arrow)
+}
+
+priv fn age_of(s: phig.view.paint.Scene, time: Option<i64>) -> str {
+    match time {
+        .Some(t) => phig.text.age(s.now, t)
+        .None => ""
+    }
+}
+
+priv fn upstream_text(s: phig.view.paint.Scene, rf: view phig.domain.Ref) -> str {
+    if rf.upstream is .Some(up) {
+        return "${arrow_text(s)} ${up.display}"
+    }
+    ""
+}
+
+priv fn ref_name_width(rf: view phig.domain.Ref) -> u64 {
+    let w = phig.view.paint.width(rf.short.display)
+    if rf.is_head { w + 2 } else { w }
+}
+
+priv fn ref_upstream_width(s: phig.view.paint.Scene, rf: view phig.domain.Ref) -> u64 {
+    if rf.upstream is .Some(up) {
+        return phig.view.paint.width(arrow_text(s)) + 1 + phig.view.paint.width(up.display)
+    }
+    0
+}
+
+priv fn plan_refs_for(a: phig.app.App, s: phig.view.paint.Scene, avail: u64) -> RefLayout {
+    let refs = a.refs.refs
+    let name_full: u64 = 0
+    let up_w: u64 = 0
+    let age_w: u64 = 0
+    let id_w: u64 = 0
+    for i in 0..refs.len() {
+        let rf: view phig.domain.Ref = refs[i]
+        let nw = ref_name_width(rf)
+        if nw > name_full { name_full = nw }
+        let uw = ref_upstream_width(s, rf)
+        if uw > up_w { up_w = uw }
+        let aw = phig.view.paint.width(age_of(s, rf.time))
+        if aw > age_w { age_w = aw }
+        let iw = phig.view.paint.width(rf.target.short(ID_DIGITS))
+        if iw > id_w { id_w = iw }
+    }
+    plan_refs(avail, name_full, up_w, age_w, id_w)
+}
+
+priv fn paint_ref_row(mut g: terminal.Grid, a: phig.app.App, s: phig.view.paint.Scene, r: phig.layout.Rect, plan: RefLayout, i: u64, y: u64, selected: bool, focused: bool) {
+    let bg = begin_row(mut g, s, r, y, selected, focused)
+    let rf: view phig.domain.Ref = a.refs.refs[i]
+    let content_x = r.x + MARKER_COLS
+    let right = r.x + r.w
+    let muted = phig.view.paint.on(s.theme.muted, bg)
+    let mark = phig.view.paint.on(s.theme.found, bg)
+    let query = a.search.query
+    let name_base = rf.short.display
+    let name = if rf.is_head { "* ${name_base}" } else { "${name_base}" }
+    let name_base_style = if selected { s.theme.strong } else if rf.is_head { s.theme.ref_head } else { ref_kind_style(s.theme, rf.kind) }
+    let name_style = phig.view.paint.on(name_base_style, bg)
+    if plan.name_w > 0 {
+        put_text(mut g, s.theme, content_x, y, plan.name_w, name, name_style, mark, query)
+    }
+    let x = content_x + plan.name_w
+    if plan.show_up && plan.up_w > 0 {
+        let up_x = x + GAP
+        put_text(mut g, s.theme, up_x, y, plan.up_w, upstream_text(s, rf), muted, mark, query)
+    }
+    let left_end = if plan.show_up && plan.up_w > 0 { x + GAP + plan.up_w } else { x }
+    let trailing = paint_ref_trailing(mut g, s, rf, plan, y, bg, right, muted, mark, query)
+    if plan.show_subject {
+        let subj_x = left_end + GAP
+        let has_trailing = plan.show_age || plan.show_id
+        let subj_end = if has_trailing && trailing > GAP { trailing - GAP } else { right }
+        if subj_end > subj_x {
+            let _ = put_text(mut g, s.theme, subj_x, y, subj_end - subj_x, rf.subject, muted, mark, query)
+        }
+    }
+    return
+}
+
+priv fn paint_ref_trailing(mut g: terminal.Grid, s: phig.view.paint.Scene, rf: view phig.domain.Ref, plan: RefLayout, y: u64, bg: terminal.Color, right: u64, muted: terminal.Style, mark: terminal.Style, query: view str) -> u64 {
+    let trailing = right
+    if plan.show_id && plan.id_w > 0 {
+        let id_x = right - plan.id_w
+        let id_text = rf.target.short(ID_DIGITS)
+        put_right_text(mut g, s.theme, right, id_x, y, plan.id_w, id_text, phig.view.paint.on(s.theme.id, bg), mark, query)
+        trailing = id_x
+    }
+    let age_right = if plan.show_id && trailing > GAP { trailing - GAP } else { right }
+    let age_x = if plan.show_age && plan.age_w > 0 && age_right >= plan.age_w { age_right - plan.age_w } else { right }
+    if plan.show_age && plan.age_w > 0 && age_right >= plan.age_w {
+        put_right_text(mut g, s.theme, age_right, age_x, y, plan.age_w, age_of(s, rf.time), muted, mark, query)
+        return age_x
+    }
+    trailing
+}
+
+pub fn refs(mut g: terminal.Grid, a: phig.app.App, s: phig.view.paint.Scene, r: phig.layout.Rect, focused: bool) {
+    if r.w == 0 || r.h == 0 { return }
+    let refs = a.refs.refs
+    if refs.len() == 0 {
+        draw_blank(mut g, s, r, a.refs.feed, "Reading branches…", "No refs", "")
+        return
+    }
+    let content_x = r.x + MARKER_COLS
+    let right = r.x + r.w
+    let avail = room_to(right, content_x)
+    let plan = plan_refs_for(a, s, avail)
+    let top = a.refs.cursor.top
+    let at = a.refs.cursor.at
+    if top >= refs.len() { return }
+    let rows = std.num.min(r.h, refs.len() - top)
+    for k in 0..rows {
+        let i = top + k
+        paint_ref_row(mut g, a, s, r, plan, i, r.y + k, i == at, focused)
+    }
+}
+
+// ---- changes -------------------------------------------------------------------------------
+
+priv fn entry_group(e: view phig.domain.StatusEntry) -> phig.domain.StatusGroup {
+    if e.index == '?' { return .Untracked }
+    if e.index == '!' { return .Ignored }
+    if e.conflict.is_some() { return .Conflicted }
+    if e.index != '.' && e.worktree != '.' { return .Mixed }
+    if e.index != '.' { .Staged } else { .Unstaged }
+}
+
+priv fn group_name(g: phig.domain.StatusGroup) -> str {
+    match g {
+        .Conflicted => "Conflicts"
+        .Staged => "Staged"
+        .Mixed => "Partly staged"
+        .Unstaged => "Unstaged"
+        .Untracked => "Untracked"
+        .Ignored => "Ignored"
+    }
+}
+
+priv fn change_code(e: view phig.domain.StatusEntry) -> u8 {
+    if e.conflict.is_some() { return 'U' }
+    if e.index == '?' { return '?' }
+    if e.index == '!' { return '!' }
+    if e.worktree != '.' && e.worktree != '!' { return e.worktree }
+    if e.index != '.' { return e.index }
+    e.worktree
+}
+
+priv fn change_style(t: phig.theme.Theme, code: u8) -> terminal.Style {
+    if code == 'A' { t.added }
+    else if code == 'D' { t.removed }
+    else if code == 'R' || code == 'C' { t.accent }
+    else if code == '?' { t.warning }
+    else if code == 'U' { t.error }
+    else if code == 'M' || code == 'T' { t.warning }
+    else if code == '!' { t.muted }
+    else { t.text }
+}
+
+priv fn last_slash(s: view str) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..s.len() {
+        if s.byte(i) == '/' { found = .Some(i) }
+    }
+    found
+}
+
+/// Paints a path with its directory quiet and its final name in `main_s`.
+priv fn paint_path(mut g: terminal.Grid, t: phig.theme.Theme, x: u64, y: u64, room: u64, display: view str, main_s: terminal.Style, muted_s: terminal.Style, mark: terminal.Style, query: view str) -> u64 {
+    if room == 0 || display.is_empty() { return 0 }
+    let split = last_slash(display)
+    match split {
+        .None => put_text(mut g, t, x, y, room, display, main_s, mark, query)
+        .Some(pos) => {
+            let dir: view str = display[..pos + 1]
+            let name: view str = display[pos + 1..]
+            let used_dir = put_text(mut g, t, x, y, room, dir, muted_s, mark, query)
+            if used_dir >= room { return used_dir }
+            let used_name = put_text(mut g, t, x + used_dir, y, room - used_dir, name, main_s, mark, query)
+            used_dir + used_name
+        }
+    }
+}
+
+priv fn submodule_note(sub: view str) -> str {
+    if sub.is_empty() { return "" }
+    if sub.byte(0) == 'N' { return "" }
+    " ${sub}"
+}
+
+priv fn changes_group_width(a: phig.app.App) -> u64 {
+    let .Some(st) = a.changes.status else { return 0 }
+    let entries = st.entries
+    let group_w: u64 = 0
+    for i in 0..entries.len() {
+        let e: view phig.domain.StatusEntry = entries[i]
+        let w = phig.view.paint.width(group_name(entry_group(e)))
+        if w > group_w { group_w = w }
+    }
+    group_w
+}
+
+priv fn paint_status_path(mut g: terminal.Grid, s: phig.view.paint.Scene, e: view phig.domain.StatusEntry, x: u64, y: u64, room: u64, main_s: terminal.Style, muted_s: terminal.Style, mark: terminal.Style, query: view str, arrow: str) -> u64 {
+    let used_total: u64 = 0
+    let room_left = room
+    let pos = x
+    if e.original is .Some(old) {
+        let used = put_text(mut g, s.theme, pos, y, room_left, old.display, muted_s, mark, query)
+        pos += used
+        room_left -= used
+        used_total += used
+        if room_left > 0 {
+            let arrow_s = " ${arrow} "
+            let used_a = put_text(mut g, s.theme, pos, y, room_left, arrow_s, muted_s, mark, query)
+            pos += used_a
+            room_left -= used_a
+            used_total += used_a
+        }
+    }
+    if room_left > 0 {
+        let used_p = paint_path(mut g, s.theme, pos, y, room_left, e.path.display, main_s, muted_s, mark, query)
+        pos += used_p
+        room_left -= used_p
+        used_total += used_p
+    }
+    if room_left > 0 {
+        let note = submodule_note(e.submodule)
+        if !note.is_empty() {
+            let used_n = put_text(mut g, s.theme, pos, y, room_left, note, muted_s, mark, query)
+            used_total += used_n
+        }
+    }
+    used_total
+}
+
+priv fn paint_change_row(mut g: terminal.Grid, a: phig.app.App, s: phig.view.paint.Scene, r: phig.layout.Rect, y: u64, i: u64, selected: bool, focused: bool, group_col: u64, letter_x: u64, path_x: u64, arrow: str) {
+    let bg = begin_row(mut g, s, r, y, selected, focused)
+    let entries = match a.changes.status {
+        .Some(st) => st.entries
+        .None => return
+    }
+    let e: view phig.domain.StatusEntry = entries[i]
+    let g_cur = entry_group(e)
+    let first = i == 0 || entry_group(entries[i - 1]) != g_cur
+    let right = r.x + r.w
+    let content_x = r.x + MARKER_COLS
+    let main_s = main_style(s.theme, selected, bg)
+    let muted_s = phig.view.paint.on(s.theme.muted, bg)
+    let mark = phig.view.paint.on(s.theme.found, bg)
+    let query = a.search.query
+    if first && group_col > 0 {
+        let room_g = room_to(right, content_x)
+        if room_g > 0 {
+            let take = std.num.min(group_col, room_g)
+            let _ = put_text(mut g, s.theme, content_x, y, take, group_name(g_cur), phig.view.paint.on(s.theme.accent, bg), mark, query)
+        }
+    }
+    if letter_x < right {
+        let code = change_code(e)
+        let letter = std.text.from_scalar(code.to_u32())
+        let letter_style = phig.view.paint.on(change_style(s.theme, code), bg)
+        let _ = put_text(mut g, s.theme, letter_x, y, 1, letter, letter_style, mark, query)
+    }
+    if path_x >= right { return }
+    let _ = paint_status_path(mut g, s, e, path_x, y, right - path_x, main_s, muted_s, mark, query, arrow)
+}
+
+pub fn changes(mut g: terminal.Grid, a: phig.app.App, s: phig.view.paint.Scene, r: phig.layout.Rect, focused: bool) {
+    if r.w == 0 || r.h == 0 { return }
+    let empty = match a.changes.status {
+        .Some(st) => st.entries.len() == 0
+        .None => true
+    }
+    if empty {
+        draw_blank(mut g, s, r, a.changes.feed, "Reading changes…", "Nothing to commit", "The working tree is clean")
+        return
+    }
+    let .Some(st) = a.changes.status else { return }
+    let entries = st.entries
+    let content_x = r.x + MARKER_COLS
+    let right = r.x + r.w
+    let avail = room_to(right, content_x)
+    let group_col = std.num.min(changes_group_width(a), avail)
+    let letter_x = content_x + group_col + GAP
+    let path_x = letter_x + 2
+    let top = a.changes.cursor.top
+    let at = a.changes.cursor.at
+    if top >= entries.len() { return }
+    let rows = std.num.min(r.h, entries.len() - top)
+    let arrow = arrow_text(s)
+    for k in 0..rows {
+        let i = top + k
+        paint_change_row(mut g, a, s, r, r.y + k, i, i == at, focused, group_col, letter_x, path_x, arrow)
+    }
+}
+
+// ---- files ---------------------------------------------------------------------------------
+
+priv fn size_unit(unit: u64) -> str {
+    match unit {
+        1 => "KiB"
+        2 => "MiB"
+        3 => "GiB"
+        4 => "TiB"
+        _ => "B"
+    }
+}
+
+/// Binary-prefixed size with one decimal below ten units: `912 B`, `4.2 KiB`.
+priv fn human_size(bytes: u64) -> str {
+    if bytes < 1024 { return "${bytes} B" }
+    let unit: u64 = 0
+    let div: u64 = 1
+    while unit < 4 && bytes / div >= 1024 {
+        div *= 1024
+        unit += 1
+    }
+    let whole = bytes / div
+    let rem = bytes % div
+    let name = size_unit(unit)
+    if whole < 10 {
+        let tenths = (rem * 10 + div / 2) / div
+        if tenths >= 10 {
+            return "${whole + 1}.0 ${name}"
+        }
+        return "${whole}.${tenths} ${name}"
+    }
+    let rounded = whole + (if rem >= div / 2 { 1 } else { 0 })
+    "${rounded} ${name}"
+}
+
+priv fn entry_word(kind: phig.domain.EntryKind, mode: str) -> str {
+    if kind is .Tree { return "" }
+    if kind is .Commit { return "submodule" }
+    if kind is .Blob {
+        if mode == "120000" { return "link" }
+        if mode == "100755" { return "exec" }
+    }
+    ""
+}
+
+priv fn files_size_width(a: phig.app.App) -> u64 {
+    let entries = a.files.entries
+    let size_w: u64 = 0
+    for i in 0..entries.len() {
+        let e: view phig.domain.TreeEntry = entries[i]
+        if e.size is .Some(sz) {
+            let w = phig.view.paint.width(human_size(sz))
+            if w > size_w { size_w = w }
+        }
+    }
+    size_w
+}
+
+priv fn paint_file_row(mut g: terminal.Grid, a: phig.app.App, s: phig.view.paint.Scene, r: phig.layout.Rect, y: u64, i: u64, selected: bool, focused: bool, size_w: u64) {
+    let bg = begin_row(mut g, s, r, y, selected, focused)
+    let e: view phig.domain.TreeEntry = a.files.entries[i]
+    let right = r.x + r.w
+    let content_x = r.x + MARKER_COLS
+    let main_s = main_style(s.theme, selected, bg)
+    let muted_s = phig.view.paint.on(s.theme.muted, bg)
+    let accent_s = phig.view.paint.on(s.theme.accent, bg)
+    let mark = phig.view.paint.on(s.theme.found, bg)
+    let query = a.search.query
+    let size_str = match e.size {
+        .Some(sz) => human_size(sz)
+        .None => ""
+    }
+    if size_w > 0 && !size_str.is_empty() {
+        let sw = phig.view.paint.width(size_str)
+        let _ = put_right_text(mut g, s.theme, right, content_x, y, sw, size_str, muted_s, mark, query)
+    }
+    let line_right = if size_w > 0 {
+        if right > size_w + GAP { right - size_w - GAP } else { content_x }
+    } else {
+        right
+    }
+    let line_room = room_to(line_right, content_x)
+    if line_room == 0 { return }
+    let word = entry_word(e.kind, e.mode)
+    let word_w = phig.view.paint.width(word)
+    let show_word = !word.is_empty() && line_room > word_w + GAP
+    let reserve = if show_word { word_w + GAP } else { 0 }
+    let text_budget = line_room - reserve
+    let is_dir = e.kind is .Tree
+    let slash_w = if is_dir && text_budget > 1 { 1 } else { 0 }
+    let name_budget = text_budget - slash_w
+    let used = if name_budget > 0 {
+        put_text(mut g, s.theme, content_x, y, name_budget, e.path.display, main_s, mark, query)
+    } else {
+        0
+    }
+    let x = content_x + used
+    if slash_w == 1 && x < content_x + text_budget {
+        let _ = put_text(mut g, s.theme, x, y, 1, "/", accent_s, mark, query)
+    }
+    if show_word && x + GAP + slash_w + word_w <= content_x + line_room {
+        let word_x = x + slash_w + GAP
+        let _ = put_text(mut g, s.theme, word_x, y, word_w, word, muted_s, mark, query)
+    }
+    return
+}
+
+pub fn files(mut g: terminal.Grid, a: phig.app.App, s: phig.view.paint.Scene, r: phig.layout.Rect, focused: bool) {
+    if r.w == 0 || r.h == 0 { return }
+    let entries = a.files.entries
+    if entries.len() == 0 {
+        draw_blank(mut g, s, r, a.files.feed, "Reading files…", "No files", "This tree is empty")
+        return
+    }
+    let size_w = files_size_width(a)
+    let top = a.files.cursor.top
+    let at = a.files.cursor.at
+    if top >= entries.len() { return }
+    let rows = std.num.min(r.h, entries.len() - top)
+    for k in 0..rows {
+        let i = top + k
+        paint_file_row(mut g, a, s, r, r.y + k, i, i == at, focused, size_w)
+    }
+}
+
+// ---- stashes -------------------------------------------------------------------------------
+
+priv fn stashes_widths(a: phig.app.App, s: phig.view.paint.Scene, avail: u64) -> (u64, u64) {
+    let stashes = a.stashes.stashes
+    let selector_w: u64 = 0
+    let age_w: u64 = 0
+    for i in 0..stashes.len() {
+        let st: view phig.domain.Stash = stashes[i]
+        let sw = phig.view.paint.width(st.selector)
+        if sw > selector_w { selector_w = sw }
+        let aw = phig.view.paint.width(age_of(s, st.time))
+        if aw > age_w { age_w = aw }
+    }
+    (std.num.min(selector_w, avail), age_w)
+}
+
+priv fn paint_stash_row(mut g: terminal.Grid, a: phig.app.App, s: phig.view.paint.Scene, r: phig.layout.Rect, y: u64, i: u64, selected: bool, focused: bool, selector_w: u64, age_w: u64) {
+    let bg = begin_row(mut g, s, r, y, selected, focused)
+    let st: view phig.domain.Stash = a.stashes.stashes[i]
+    let content_x = r.x + MARKER_COLS
+    let right = r.x + r.w
+    let avail = room_to(right, content_x)
+    let main_s = main_style(s.theme, selected, bg)
+    let muted_s = phig.view.paint.on(s.theme.muted, bg)
+    let mark = phig.view.paint.on(s.theme.found, bg)
+    let query = a.search.query
+    if selector_w > 0 {
+        let _ = put_text(mut g, s.theme, content_x, y, selector_w, st.selector, muted_s, mark, query)
+    }
+    let subject_x = std.num.min(content_x + selector_w + GAP, right)
+    let subject_right = right
+    if age_w > 0 && avail >= age_w {
+        let age_x = right - age_w
+        let _ = put_right_text(mut g, s.theme, right, age_x, y, age_w, age_of(s, st.time), muted_s, mark, query)
+        subject_right = if age_x > subject_x + GAP { age_x - GAP } else { subject_x }
+    }
+    if subject_right > subject_x {
+        let _ = put_text(mut g, s.theme, subject_x, y, subject_right - subject_x, st.subject, main_s, mark, query)
+    }
+    return
+}
+
+pub fn stashes(mut g: terminal.Grid, a: phig.app.App, s: phig.view.paint.Scene, r: phig.layout.Rect, focused: bool) {
+    if r.w == 0 || r.h == 0 { return }
+    let stashes = a.stashes.stashes
+    if stashes.len() == 0 {
+        draw_blank(mut g, s, r, a.stashes.feed, "Reading stashes…", "No stashes", "")
+        return
+    }
+    let content_x = r.x + MARKER_COLS
+    let right = r.x + r.w
+    let (selector_w, age_w) = stashes_widths(a, s, room_to(right, content_x))
+    let top = a.stashes.cursor.top
+    let at = a.stashes.cursor.at
+    if top >= stashes.len() { return }
+    let rows = std.num.min(r.h, stashes.len() - top)
+    for k in 0..rows {
+        let i = top + k
+        paint_stash_row(mut g, a, s, r, r.y + k, i, i == at, focused, selector_w, age_w)
+    }
+}
+
+// ---- changed-file tree ---------------------------------------------------------------------
+
+@derive(Copy)
+priv struct TreeCols {
+    pub content_x: u64
+    pub name_right: u64
+    pub letter_x: u64
+    pub add_x: u64
+    pub rem_x: u64
+    pub show_letter: bool
+    pub show_counts: bool
+}
+
+priv fn plan_tree_cols(r: phig.layout.Rect, add_w: u64, rem_w: u64) -> TreeCols {
+    let content_x = r.x + MARKER_COLS
+    let right = r.x + r.w
+    let avail = room_to(right, content_x)
+    let counts_w = if add_w > 0 && rem_w > 0 { add_w + GAP + rem_w } else { 0 }
+    if counts_w > 0 && avail >= counts_w + 4 {
+        let rem_x = right - rem_w
+        let add_x = rem_x - GAP - add_w
+        let letter_x = add_x - 2
+        let name_right = if letter_x >= content_x + 2 { letter_x - GAP } else { content_x }
+        return TreeCols { content_x, name_right, letter_x, add_x, rem_x, show_letter: true, show_counts: true }
+    }
+    if avail >= 2 {
+        let letter_x = right - 1
+        let name_right = if letter_x >= content_x + 2 { letter_x - GAP } else { content_x }
+        return TreeCols { content_x, name_right, letter_x, add_x: 0, rem_x: 0, show_letter: true, show_counts: false }
+    }
+    TreeCols { content_x, name_right: right, letter_x: right, add_x: 0, rem_x: 0, show_letter: false, show_counts: false }
+}
+
+priv fn change_color_style(t: phig.theme.Theme, change: phig.domain.Change) -> terminal.Style {
+    match change {
+        .Added => t.added
+        .Deleted => t.removed
+        .Renamed => t.accent
+        .Copied => t.accent
+        .Modified => t.warning
+        .TypeChanged => t.warning
+    }
+}
+
+priv fn tree_blank_state(d: phig.doc.Doc) -> (str, str) {
+    if d.failure is .Some(f) { return ("Could not ${f.what}", f.detail.clone()) }
+    if d.loading { return ("Reading changes…", "") }
+    ("No changed files", "This diff has no files")
+}
+
+priv fn paint_tree_guide(mut g: terminal.Grid, s: phig.view.paint.Scene, y: u64, content_x: u64, name_right: u64, node: view phig.filetree.Node, depth: u64, ancestors: [bool], bg: terminal.Color) -> u64 {
+    let total_levels = depth + 1
+    let fold_cols: u64 = 2
+    let name_reserve: u64 = 4
+    let budget_total = room_to(name_right, content_x)
+    let budget = if budget_total > fold_cols + name_reserve { budget_total - fold_cols - name_reserve } else { 0 }
+    let max_levels = budget / 2
+    let levels = std.num.min(total_levels, max_levels)
+    let first_level = total_levels - levels
+    let guide_style = phig.view.paint.on(s.theme.faint, bg)
+    let x = content_x
+    for l in first_level..total_levels {
+        let glyph: u32 = if l == depth {
+            if node.more { s.theme.glyphs.tree_branch } else { s.theme.glyphs.tree_last }
+        } else if ancestors[l] {
+            s.theme.glyphs.vline
+        } else {
+            32u32
+        }
+        if glyph != 32u32 && x < name_right {
+            phig.view.paint.glyph(mut g, x, y, glyph, guide_style)
+        }
+        x += 2
+        if x > name_right { x = name_right }
+    }
+    if x < name_right && node.file is .None {
+        let fold = if node.open { s.theme.glyphs.unfolded } else { s.theme.glyphs.folded }
+        phig.view.paint.glyph(mut g, x, y, fold, phig.view.paint.on(s.theme.accent, bg))
+    }
+    let fold_end = if x + fold_cols < name_right { x + fold_cols } else { name_right }
+    fold_end
+}
+
+priv fn paint_tree_row(mut g: terminal.Grid, s: phig.view.paint.Scene, d: phig.doc.Doc, node: view phig.filetree.Node, depth: u64, ancestors: [bool], y: u64, bg: terminal.Color, cols: TreeCols, add_w: u64, rem_w: u64, minus: str, selected: bool) {
+    let main_s = main_style(s.theme, selected, bg)
+    let mark = phig.view.paint.on(s.theme.found, bg)
+    let name_x = paint_tree_guide(mut g, s, y, cols.content_x, cols.name_right, node, depth, ancestors, bg)
+    let name_max = room_to(cols.name_right, name_x)
+    if name_max > 0 {
+        put_text(mut g, s.theme, name_x, y, name_max, node.name, main_s, mark, "")
+    }
+    if cols.show_letter && node.file is .Some(fi) {
+        let idx = fi.to_u64()
+        if idx < d.diff.files.len() {
+            let change = d.diff.files[idx].change
+            let letter = change.letter()
+            let style = phig.view.paint.on(change_color_style(s.theme, change), bg)
+            put_text(mut g, s.theme, cols.letter_x, y, 1, letter, style, mark, "")
+        }
+    }
+    if cols.show_counts {
+        let add_s = "+${node.added}"
+        let rem_s = "${minus}${node.removed}"
+        let _ = put_right_text(mut g, s.theme, cols.add_x + add_w, cols.add_x, y, add_w, add_s, phig.view.paint.on(s.theme.added, bg), mark, "")
+        let _ = put_right_text(mut g, s.theme, cols.rem_x + rem_w, cols.rem_x, y, rem_w, rem_s, phig.view.paint.on(s.theme.removed, bg), mark, "")
+    }
+}
+
+priv fn tree_widths(t: phig.filetree.FileTree, minus: str) -> (u64, u64) {
+    let add_w: u64 = 0
+    let rem_w: u64 = 0
+    for i in 0..t.nodes.len() {
+        let aw = phig.view.paint.width("+${t.nodes[i].added}")
+        if aw > add_w { add_w = aw }
+        let rw = phig.view.paint.width("${minus}${t.nodes[i].removed}")
+        if rw > rem_w { rem_w = rw }
+    }
+    (add_w, rem_w)
+}
+
+priv fn paint_tree_window(mut g: terminal.Grid, t: phig.filetree.FileTree, d: phig.doc.Doc, s: phig.view.paint.Scene, r: phig.layout.Rect, focused: bool, cols: TreeCols, add_w: u64, rem_w: u64, minus: str) {
+    let vis_n = t.visible.len()
+    if t.top >= vis_n { return }
+    let rows = std.num.min(r.h, vis_n - t.top)
+    let end = t.top + rows
+    let ancestors: Vec<bool> = []
+    for pos in 0..end {
+        let node_idx = t.visible[pos].to_u64()
+        let node: view phig.filetree.Node = t.nodes[node_idx]
+        let depth = node.depth.to_u64()
+        if ancestors.len() > depth { ancestors.truncate(depth) }
+        if ancestors.len() < depth {
+            ancestors.reserve(depth - ancestors.len())
+            while ancestors.len() < depth { ancestors.push(false) }
+        }
+        if pos >= t.top {
+            let y = r.y + (pos - t.top)
+            let selected = pos == t.at
+            let bg = begin_row(mut g, s, r, y, selected, focused)
+            paint_tree_row(mut g, s, d, node, depth, ancestors.view_of(), y, bg, cols, add_w, rem_w, minus, selected)
+        }
+        if ancestors.len() > depth { ancestors.truncate(depth) }
+        ancestors.push(node.more)
+    }
+    return
+}
+
+pub fn tree(mut g: terminal.Grid, t: phig.filetree.FileTree, d: phig.doc.Doc, s: phig.view.paint.Scene, r: phig.layout.Rect, focused: bool) {
+    if r.w == 0 || r.h == 0 { return }
+    if t.visible.is_empty() {
+        let (title, detail) = tree_blank_state(d)
+        phig.view.chrome.blank(mut g, s, r, title, detail)
+        return
+    }
+    let minus = glyph_text(s.theme.glyphs.minus)
+    let (add_w, rem_w) = tree_widths(t, minus)
+    let cols = plan_tree_cols(r, add_w, rem_w)
+    paint_tree_window(mut g, t, d, s, r, focused, cols, add_w, rem_w, minus)
+}

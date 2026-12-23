@@ -25,24 +25,387 @@ pub struct FileTree {
     pub top: u64 = 0
 }
 
-pub fn FileTree.build(diff: phig.domain.Diff) -> FileTree { FileTree { nodes: [], visible: [] } }
+priv struct Tmp {
+    pub name: str
+    pub dir: bool
+    pub file: Option<u32>
+    pub added: u64
+    pub removed: u64
+    pub children: Vec<u32>
+}
+
+@derive(Copy)
+priv struct Frame {
+    pub id: u32
+    pub depth: u32
+    pub more: bool
+}
+
+@derive(Copy)
+priv struct Open {
+    pub idx: u32
+    pub depth: u32
+}
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+/// ASCII-case-insensitive byte order; equal keys stay in insertion order.
+priv fn ascii_cmp(a: str, b: str) -> std.Ordering {
+    let n = std.num.min(a.len(), b.len())
+    for i in 0..n {
+        let ca = ascii_lower(a.byte(i))
+        let cb = ascii_lower(b.byte(i))
+        if ca < cb { return .Less }
+        if ca > cb { return .Greater }
+    }
+    if a.len() < b.len() { .Less } else if a.len() > b.len() { .Greater } else { .Equal }
+}
+
+priv fn compare_ids(nodes: [Tmp], a: u32, b: u32) -> std.Ordering {
+    let ad = nodes[a.to_u64()].dir
+    let bd = nodes[b.to_u64()].dir
+    if ad != bd { return if ad { .Less } else { .Greater } }
+    ascii_cmp(nodes[a.to_u64()].name, nodes[b.to_u64()].name)
+}
+
+priv fn sort_ids(mut ids: Vec<u32>, nodes: [Tmp]) {
+    if ids.len() < 2 { return }
+    ids.sort_by { a, b => compare_ids(nodes, a, b) }
+}
+
+priv fn attach(mut tmp: Vec<Tmp>, mut roots: Vec<u32>, parent: Option<u32>, child: u32) {
+    match parent {
+        .Some(p) => tmp[p.to_u64()].children.push(child)
+        .None => roots.push(child)
+    }
+}
+
+priv fn add_dir(mut tmp: Vec<Tmp>, mut roots: Vec<u32>, mut dirs: Map<Vec<u8>, u32>, mut prefix: Vec<u8>, bytes: [u8], parent: Option<u32>) -> u32 {
+    prefix.push_bytes(bytes)
+    prefix.push_byte('/')
+    if dirs.get_cloned(prefix) is .Some(existing) { return existing }
+    let id = tmp.len().to_u32()
+    let name = phig.text.visible(bytes)
+    tmp.push(Tmp { name, dir: true, file: .None, added: 0, removed: 0, children: [] })
+    attach(mut tmp, mut roots, parent, id)
+    dirs.insert(move prefix.clone(), id)
+    id
+}
+
+/// Adds one diff file's path to the temporary tree, splitting on raw `/` bytes.
+priv fn add_file(mut tmp: Vec<Tmp>, mut roots: Vec<u32>, mut dirs: Map<Vec<u8>, u32>, bytes: [u8], file: u32, added: u64, removed: u64) {
+    let n = bytes.len()
+    if n == 0 { return }
+    let prefix: Vec<u8> = []
+    let parent: Option<u32> = .None
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        if bytes[i] == '/' {
+            let id = add_dir(mut tmp, mut roots, mut dirs, mut prefix, bytes[start..i], parent)
+            parent = .Some(id)
+            start = i + 1
+        }
+        i += 1
+    }
+    if start >= n { return }
+    let id = tmp.len().to_u32()
+    let name = phig.text.visible(bytes[start..n])
+    tmp.push(Tmp { name, dir: false, file: .Some(file), added, removed, children: [] })
+    attach(mut tmp, mut roots, parent, id)
+}
+
+priv fn aggregate(mut tmp: Vec<Tmp>) {
+    let n = tmp.len()
+    for rev in 0..n {
+        let i = n - 1 - rev
+        if !tmp[i].dir { continue }
+        let added: u64 = 0
+        let removed: u64 = 0
+        let count = tmp[i].children.len()
+        for k in 0..count {
+            let child = tmp[i].children[k].to_u64()
+            added += tmp[child].added
+            removed += tmp[child].removed
+        }
+        tmp[i].added = added
+        tmp[i].removed = removed
+    }
+}
+
+priv fn sort_all(mut tmp: Vec<Tmp>, mut roots: Vec<u32>) {
+    for i in 0..tmp.len() {
+        if !tmp[i].dir { continue }
+        let kids: Vec<u32> = []
+        let count = tmp[i].children.len()
+        for k in 0..count { kids.push(tmp[i].children[k]) }
+        sort_ids(mut kids, tmp.view_of())
+        std.mem.replace(mut tmp[i].children, move kids)
+    }
+    sort_ids(mut roots, tmp.view_of())
+}
+
+priv fn close_open_dirs(mut nodes: Vec<Node>, mut open_dirs: Vec<Open>, depth: u32, at: u32) {
+    while open_dirs.len() > 0 {
+        let last = open_dirs[open_dirs.len() - 1]
+        if last.depth >= depth {
+            nodes[last.idx.to_u64()].end = at
+            open_dirs.truncate(open_dirs.len() - 1)
+        } else {
+            break
+        }
+    }
+}
+
+priv fn push_children(mut stack: Vec<Frame>, tmp: [Tmp], id: u64, depth: u32) {
+    let count = tmp[id].children.len()
+    for rev in 0..count {
+        let pos = count - 1 - rev
+        let child = tmp[id].children[pos]
+        stack.push(Frame { id: child, depth, more: pos + 1 < count })
+    }
+}
+
+/// The final node of a single-child directory chain and its joined name (`src/app`).
+priv fn chain_name(tmp: [Tmp], start: u64) -> (u64, str) {
+    let id = start
+    let name = tmp[start].name.clone()
+    if !tmp[start].dir { return (id, name) }
+    while tmp[id].children.len() == 1 {
+        let child = tmp[id].children[0]
+        if !tmp[child.to_u64()].dir { break }
+        name = "${name}/${tmp[child.to_u64()].name}"
+        id = child.to_u64()
+    }
+    (id, name)
+}
+
+priv fn flatten(tmp: Vec<Tmp>, roots: Vec<u32>) -> FileTree {
+    let nodes: Vec<Node> = []
+    let stack: Vec<Frame> = []
+    for rev in 0..roots.len() {
+        let pos = roots.len() - 1 - rev
+        stack.push(Frame { id: roots[pos], depth: 0, more: pos + 1 < roots.len() })
+    }
+    let open_dirs: Vec<Open> = []
+    while stack.len() > 0 {
+        let top = stack.len() - 1
+        let frame = stack[top]
+        stack.truncate(top)
+        let tmp_id = frame.id.to_u64()
+        let is_dir = tmp[tmp_id].dir
+        let (id, name) = chain_name(tmp.view_of(), tmp_id)
+        let out_idx = nodes.len().to_u32()
+        close_open_dirs(mut nodes, mut open_dirs, frame.depth, out_idx)
+        let file: Option<u32> = if is_dir { .None } else { tmp[tmp_id].file }
+        nodes.push(Node {
+            name, depth: frame.depth, file, open: true
+            added: tmp[tmp_id].added, removed: tmp[tmp_id].removed
+            end: out_idx + 1, more: frame.more
+        })
+        if is_dir {
+            open_dirs.push(Open { idx: out_idx, depth: frame.depth })
+            push_children(mut stack, tmp.view_of(), id, frame.depth + 1)
+        }
+    }
+    close_open_dirs(mut nodes, mut open_dirs, 0, nodes.len().to_u32())
+    let visible: Vec<u32> = []
+    for i in 0..nodes.len() { visible.push(i.to_u32()) }
+    FileTree { nodes, visible, at: 0, top: 0 }
+}
+
+pub fn FileTree.build(diff: phig.domain.Diff) -> FileTree {
+    let tmp: Vec<Tmp> = []
+    let roots: Vec<u32> = []
+    let dirs: Map<Vec<u8>, u32> = Map.new()
+    for fi in 0..diff.files.len() {
+        let f: view phig.domain.DiffFile = diff.files[fi]
+        let .Some(p) = phig.domain.DiffFile.path(f) else { continue }
+        let bytes: [u8] = p.bytes.view_of()
+        add_file(mut tmp, mut roots, mut dirs, bytes, fi.to_u32(), f.added.to_u64(), f.removed.to_u64())
+    }
+    aggregate(mut tmp)
+    sort_all(mut tmp, mut roots)
+    flatten(tmp, roots)
+}
+
+priv fn rebuild(mut t: FileTree) {
+    let old_node: Option<u32> = if t.at < t.visible.len() { .Some(t.visible[t.at]) } else { .None }
+    t.visible.clear()
+    let n = t.nodes.len()
+    let i: u64 = 0
+    while i < n {
+        t.visible.push(i.to_u32())
+        let closed = t.nodes[i].file is .None && !t.nodes[i].open
+        let end = t.nodes[i].end.to_u64()
+        if closed {
+            i = if end > i { end } else { i + 1 }
+        } else {
+            i += 1
+        }
+    }
+    restore_cursor(mut t, old_node)
+}
+
+priv fn restore_cursor(mut t: FileTree, old_node: Option<u32>) {
+    if t.visible.is_empty() {
+        t.at = 0
+        t.top = 0
+        return
+    }
+    let last = t.visible.len() - 1
+    if old_node is .Some(target) {
+        let tgt = target.to_u64()
+        let found: Option<u64> = .None
+        let ancestor: Option<u64> = .None
+        for pos in 0..t.visible.len() {
+            let idx = t.visible[pos].to_u64()
+            if idx == tgt { found = .Some(pos); break }
+            if idx < tgt && t.nodes[idx].end.to_u64() > tgt { ancestor = .Some(pos) }
+            if idx > tgt { break }
+        }
+        if found is .Some(p) {
+            t.at = p
+        } else if ancestor is .Some(p) {
+            t.at = p
+        } else {
+            t.at = std.num.min(t.at, last)
+        }
+    } else {
+        t.at = std.num.min(t.at, last)
+    }
+    t.top = std.num.min(t.top, last)
+}
 
 /// Puts the cursor on `file`, unfolding what hides it.
-pub fn FileTree.reveal(mut t: FileTree, file: u32) {}
+pub fn FileTree.reveal(mut t: FileTree, file: u32) {
+    let target: Option<u64> = find_file(t, file)
+    let .Some(tgt) = target else { return }
+    let depth = t.nodes[tgt].depth
+    let changed: bool = false
+    for i in 0..tgt {
+        let is_dir = t.nodes[i].file is .None
+        if is_dir && t.nodes[i].depth < depth && t.nodes[i].end.to_u64() > tgt && !t.nodes[i].open {
+            t.nodes[i].open = true
+            changed = true
+        }
+    }
+    if changed { rebuild(mut t) }
+    for pos in 0..t.visible.len() {
+        if t.visible[pos].to_u64() == tgt {
+            t.at = pos
+            return
+        }
+    }
+}
+
+priv fn find_file(t: FileTree, file: u32) -> Option<u64> {
+    for i in 0..t.nodes.len() {
+        if t.nodes[i].file is .Some(f) && f == file { return .Some(i) }
+    }
+    .None
+}
 
 /// Moves the cursor by `delta` rows, clamped.
-pub fn FileTree.move_by(mut t: FileTree, delta: i64) {}
+pub fn FileTree.move_by(mut t: FileTree, delta: i64) {
+    if t.visible.is_empty() { t.at = 0; return }
+    let last = t.visible.len() - 1
+    let cur = std.num.min(t.at, last)
+    if delta >= 0 {
+        let d = delta.to_u64()
+        let room = last - cur
+        t.at = if d >= room { last } else { cur + d }
+    } else {
+        let mag = (-(delta + 1)).to_u64() + 1
+        t.at = if mag >= cur { 0 } else { cur - mag }
+    }
+}
 
 /// The file under the cursor; `None` on a directory.
-pub fn FileTree.file(t: FileTree) -> Option<u32> { .None }
+pub fn FileTree.file(t: FileTree) -> Option<u32> {
+    if t.at >= t.visible.len() { return .None }
+    let idx = t.visible[t.at].to_u64()
+    match t.nodes[idx].file {
+        .Some(f) => .Some(f)
+        .None => .None
+    }
+}
+
+priv fn current_node(t: FileTree) -> Option<u32> {
+    if t.at >= t.visible.len() { return .None }
+    .Some(t.visible[t.at])
+}
 
 /// Opens or folds the directory under the cursor. False when it is on a file.
-pub fn FileTree.toggle(mut t: FileTree) -> bool { false }
+pub fn FileTree.toggle(mut t: FileTree) -> bool {
+    let .Some(idx) = current_node(t) else { return false }
+    let i = idx.to_u64()
+    if t.nodes[i].file is .Some(_) { return false }
+    let was = t.nodes[i].open
+    t.nodes[i].open = !was
+    rebuild(mut t)
+    true
+}
 
 /// Folds an open directory, or goes to the parent. False when there is nowhere to go.
-pub fn FileTree.collapse(mut t: FileTree) -> bool { false }
+pub fn FileTree.collapse(mut t: FileTree) -> bool {
+    let .Some(idx) = current_node(t) else { return false }
+    let i = idx.to_u64()
+    let is_dir = t.nodes[i].file is .None
+    if is_dir && t.nodes[i].open {
+        t.nodes[i].open = false
+        rebuild(mut t)
+        return true
+    }
+    let depth = t.nodes[i].depth
+    if depth == 0 { return false }
+    let parent: Option<u32> = .None
+    let k = i
+    while k > 0 {
+        k -= 1
+        if t.nodes[k].file is .None && t.nodes[k].depth < depth && t.nodes[k].end > idx {
+            parent = .Some(k.to_u32())
+            break
+        }
+    }
+    let .Some(p) = parent else { return false }
+    for pos in 0..t.visible.len() {
+        if t.visible[pos] == p {
+            t.at = pos
+            return true
+        }
+    }
+    false
+}
 
 /// Opens a folded directory, or steps into an open one. False on a file.
-pub fn FileTree.expand(mut t: FileTree) -> bool { false }
+pub fn FileTree.expand(mut t: FileTree) -> bool {
+    let .Some(idx) = current_node(t) else { return false }
+    let i = idx.to_u64()
+    if t.nodes[i].file is .Some(_) { return false }
+    if !t.nodes[i].open {
+        t.nodes[i].open = true
+        rebuild(mut t)
+        return true
+    }
+    if t.at + 1 >= t.visible.len() { return false }
+    let next = t.visible[t.at + 1].to_u64()
+    if t.nodes[next].depth > t.nodes[i].depth {
+        t.at += 1
+        return true
+    }
+    false
+}
 
-pub fn FileTree.set_all(mut t: FileTree, open: bool) {}
+pub fn FileTree.set_all(mut t: FileTree, open: bool) {
+    let changed: bool = false
+    for i in 0..t.nodes.len() {
+        if t.nodes[i].file is .None && t.nodes[i].open != open {
+            t.nodes[i].open = open
+            changed = true
+        }
+    }
+    if changed { rebuild(mut t) }
+}
