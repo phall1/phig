@@ -1,0 +1,154 @@
+namespace phig.term
+
+priv fn empty_raw() -> std.bytes.Bytes {
+    std.bytes.Bytes.with_capacity(0u64)
+}
+
+priv fn key_event(code: u32, mods: u8, kind: u8) -> terminal.Event {
+    terminal.Event.Key { code, mods, kind, key: 0u32, us_key: Option<u32>.None }
+}
+
+priv fn mouse_event(kind: u8, button: u8, col: u32, row: u32) -> terminal.Event {
+    terminal.Event.Mouse { kind, button, col, row, mods: 0u8, sub_x: 128u8, sub_y: 128u8 }
+}
+
+test "term translates keys, mouse, focus, resize, background reports and releases" {
+    let raw: std.bytes.Bytes = empty_raw()
+    assert translate_event(key_event('c', terminal.MOD_CTRL, terminal.KEY_PRESS), raw) is EventAction.Interrupt
+    assert translate_event(key_event(3u32, terminal.MOD_CTRL, terminal.KEY_PRESS), raw) is EventAction.Interrupt
+    assert translate_event(key_event('c', terminal.MOD_CTRL, terminal.KEY_RELEASE), raw) is EventAction.None
+    assert translate_event(key_event('q', 0u8, terminal.KEY_RELEASE), raw) is EventAction.None
+
+    match translate_event(mouse_event(terminal.MOUSE_SCROLL_UP, 0u8, 5u32, 7u32), raw) {
+        .Mouse(kind, x, y) => assert kind is phig.app.MouseKind.ScrollUp && x == 5u64 && y == 7u64,
+        _ => assert false,
+    }
+    match translate_event(mouse_event(terminal.MOUSE_SCROLL_DOWN, 0u8, 2u32, 9u32), raw) {
+        .Mouse(kind, x, y) => assert kind is phig.app.MouseKind.ScrollDown && x == 2u64 && y == 9u64,
+        _ => assert false,
+    }
+    match translate_event(mouse_event(terminal.MOUSE_PRESS, 0u8, 12u32, 3u32), raw) {
+        .Mouse(kind, x, y) => assert kind is phig.app.MouseKind.Click && x == 12u64 && y == 3u64,
+        _ => assert false,
+    }
+    assert translate_event(mouse_event(terminal.MOUSE_PRESS, 2u8, 12u32, 3u32), raw) is EventAction.None
+    assert translate_event(mouse_event(terminal.MOUSE_DRAG, 0u8, 12u32, 3u32), raw) is EventAction.None
+    assert translate_event(mouse_event(terminal.MOUSE_RELEASE, 0u8, 12u32, 3u32), raw) is EventAction.None
+
+    assert translate_event(terminal.Event.Focus { gained: true }, raw) is EventAction.FocusGained
+    assert translate_event(terminal.Event.Focus { gained: false }, raw) is EventAction.None
+    match translate_event(terminal.Event.Background { light: true, rgb: Option<u32>.None }, raw) {
+        .Background { light } => assert light,
+        _ => assert false,
+    }
+    match translate_event(terminal.Event.Background { light: false, rgb: Option<u32>.Some(0x101010u32) }, raw) {
+        .Background { light } => assert !light,
+        _ => assert false,
+    }
+    assert translate_event(terminal.Event.Resize { cols: 100u32, rows: 40u32, width: 0u32, height: 0u32, inband: false }, raw) is EventAction.Resize
+    assert translate_event(terminal.Event.Mode { mode: 2026u32, value: 1u8 }, raw) is EventAction.Capability
+    assert translate_event(terminal.Event.Truecolor, raw) is EventAction.Capability
+    assert translate_event(terminal.Event.DeviceAttrs, raw) is EventAction.None
+}
+
+test "term extracts bracketed paste text and replaces invalid UTF-8" {
+    let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    raw.push_str("\u{1b}[200~hello\u{1b}[201~")
+    let scr: terminal.Screen = terminal.Screen.new(
+        terminal.Look { theme: ui.tokens.Theme.Dark, depth: terminal.ColorDepth.C256 },
+        80u16, 24u16,
+    )
+    scr.keys_from_start()
+    let ev: terminal.Event = scr.read_event_at(raw.view_of(), 0u64)
+    match translate_event(ev, scr.rx) {
+        .Paste(text) => assert text == "hello",
+        _ => assert false,
+    }
+    let bad: [u8] = [104u8, 0xffu8, 105u8]
+    let fixed: str = paste_text(bad)
+    assert fixed.starts_with("h") && fixed.ends_with("i") && fixed.contains("\u{fffd}")
+}
+
+test "term colour policy honours Never, NO_COLOR in Auto and overrides in Always" {
+    assert color_depth_policy(.Never, .Truecolor, false, "xterm-256color", "truecolor") is .Mono
+    assert color_depth_policy(.Never, .C256, true, "xterm", "") is .Mono
+    assert color_depth_policy(.Auto, .Truecolor, true, "xterm", "truecolor") is .Mono
+    assert color_depth_policy(.Auto, .Truecolor, false, "xterm", "truecolor") is .Truecolor
+    assert color_depth_policy(.Auto, .C256, false, "xterm-256color", "") is .C256
+    assert color_depth_policy(.Auto, .C16, false, "xterm", "") is .C16
+    assert color_depth_policy(.Always, .Mono, true, "xterm-256color", "") is .C256
+    assert color_depth_policy(.Always, .Mono, true, "xterm", "truecolor") is .Truecolor
+    assert color_depth_policy(.Always, .Mono, true, "xterm", "24bit") is .Truecolor
+    assert color_depth_policy(.Always, .Mono, true, "xterm", "") is .C16
+    assert color_depth_policy(.Always, .Mono, true, "dumb", "truecolor") is .Mono
+    assert color_depth_policy(.Always, .Truecolor, false, "xterm", "truecolor") is .Truecolor
+}
+
+test "term glyph policy resolves ascii and applies overrides to caps" {
+    assert ascii_for(.Auto, .Ascii)
+    assert !ascii_for(.Auto, .Block)
+    assert !ascii_for(.Auto, .Octant)
+    assert ascii_for(.Ascii, .Block)
+    assert !ascii_for(.Unicode, .Ascii)
+
+    let caps_ascii: terminal.Caps = terminal.Caps { color: .C16, glyphs: .Block, glyph_override: false }
+    apply_glyph_policy(mut caps_ascii, .Ascii)
+    assert caps_ascii.glyphs is .Ascii && caps_ascii.glyph_override
+
+    let caps_uni: terminal.Caps = terminal.Caps { color: .C16, glyphs: .Ascii, glyph_override: false }
+    apply_glyph_policy(mut caps_uni, .Unicode)
+    assert caps_uni.glyphs is .Block && caps_uni.glyph_override
+
+    let caps_uni_block: terminal.Caps = terminal.Caps { color: .C16, glyphs: .Block, glyph_override: false }
+    apply_glyph_policy(mut caps_uni_block, .Unicode)
+    assert caps_uni_block.glyphs is .Block && !caps_uni_block.glyph_override
+
+    let caps_auto: terminal.Caps = terminal.Caps { color: .C16, glyphs: .Octant, glyph_override: false }
+    apply_glyph_policy(mut caps_auto, .Auto)
+    assert caps_auto.glyphs is .Octant && !caps_auto.glyph_override
+}
+
+test "term deadlines pick minute and busy ticks and clamp waits" {
+    assert nanos_to_next_minute(0i64) == 60_000_000_000u64
+    assert nanos_to_next_minute(-5i64) == 60_000_000_000u64
+    assert nanos_to_next_minute(1_000_000_000i64) == 59_000_000_000u64
+    assert nanos_to_next_minute(59_000_000_000i64) == 1_000_000_000u64
+    assert nanos_to_next_minute(60_000_000_000i64) == 60_000_000_000u64
+    assert nanos_to_next_minute(60_000_000_000i64 + 30_000_000_000i64) == 30_000_000_000u64
+    assert clock_deadline(1_000u64, 59_000_000_000i64) == 1_000_001_000u64
+
+    assert choose_deadline(1_000u64, 5_000u64, false) == 5_000u64
+    assert choose_deadline(1_000u64, 1_000_000_000u64, true) == 1_000u64 + BUSY_NS
+    assert choose_deadline(1_000u64, 50_000_000u64, true) == 50_000_000u64
+    assert choose_deadline(u64_max() - 5u64, u64_max(), true) == u64_max()
+    assert choose_deadline(10u64, 0u64, true) == 10u64 + BUSY_NS
+
+    assert wait_timeout_ns(0u64, 100u64) == -1i64
+    assert wait_timeout_ns(100u64, 100u64) == 0i64
+    assert wait_timeout_ns(50u64, 100u64) == 0i64
+    assert wait_timeout_ns(1_000u64, 100u64) == 900i64
+    assert wait_timeout_ns(10_000_000_000_000_000_000u64, 0u64) == 0x7fff_ffff_ffff_ffffi64
+}
+
+priv fn u64_max() -> u64 { 0xffff_ffff_ffff_ffffu64 }
+
+test "term coalescing budget keeps a burst only within event and time limits" {
+    let now: u64 = 10_000u64
+    let end: u64 = burst_end(now)
+    assert end == now + BURST_NS
+    assert burst_end(u64_max() - 2u64) == u64_max()
+    assert keep_collecting(0u64, now, end)
+    assert keep_collecting(MAX_BURST_EVENTS - 1u64, now, end)
+    assert !keep_collecting(MAX_BURST_EVENTS, now, end)
+    assert !keep_collecting(0u64, end, end)
+    assert !keep_collecting(0u64, end + 1u64, end)
+}
+
+test "term starts dark and background replies switch the theme direction" {
+    let dark: bool = true
+    assert dark
+    assert !background_dark(true)
+    assert background_dark(false)
+    let st: ThemeState = ThemeState { dark, depth: .C256, ascii: false }
+    assert st.dark
+}

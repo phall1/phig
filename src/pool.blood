@@ -1,2 +1,141 @@
 /// Git workers. The terminal thread hands jobs in and is woken when an answer is ready.
 namespace phig.pool
+
+/// Workers running jobs at once. More tickets wait in an unbounded queue and stale ones are
+/// skipped as soon as a worker pops them.
+pub const WORKERS: u64 = 3
+
+/// Newest ticket per slot, plus the pool's closed flag. Shared by the UI thread and every worker,
+/// so a worker can tell cheaply whether its job still matters.
+priv struct Board {
+    priv newest: [std.sync.Atomic<u64>; 6],
+    priv closed: std.sync.Atomic<bool>,
+}
+
+priv fn Board.new() -> Board {
+    Board {
+        newest: [
+            std.sync.Atomic.new<u64>(0u64),
+            std.sync.Atomic.new<u64>(0u64),
+            std.sync.Atomic.new<u64>(0u64),
+            std.sync.Atomic.new<u64>(0u64),
+            std.sync.Atomic.new<u64>(0u64),
+            std.sync.Atomic.new<u64>(0u64),
+        ],
+        closed: std.sync.Atomic.new<bool>(false),
+    }
+}
+
+priv fn Board.publish(b: Board, slot: u64, ticket: u64) {
+    b.newest[slot].store(ticket, .Release)
+}
+
+priv fn Board.is_current(b: Board, slot: phig.app.Slot, ticket: u64) -> bool {
+    if b.closed.load(.Acquire) { return false }
+    let index: u64 = phig.app.Slot.index(slot)
+    b.newest[index].load(.Acquire) == ticket
+}
+
+priv fn Board.is_closed(b: Board) -> bool { b.closed.load(.Acquire) }
+
+priv fn board_current(board: std.sync.Shared<Board>, slot: phig.app.Slot, ticket: u64) -> bool {
+    board.with { b => Board.is_current(b, slot, ticket) }
+}
+
+/// Queues jobs for a fixed set of workers, holds their newest-ticket board, and collects the
+/// answers that are still current. Create with `Pool.new`, fork `WORKERS` calls to `worker`
+/// inside a `scope`, use the pool from the UI thread, then `shutdown` and `close` after the scope
+/// joins its tasks.
+pub struct Pool {
+    priv jobs: std.sync.Channel<phig.app.Job>,
+    priv sender: std.sync.Sink<phig.app.Job>,
+    priv answers: std.sync.Channel<phig.app.Done>,
+    priv answers_rx: std.sync.Receiver<phig.app.Done>,
+    priv board: std.sync.Shared<Board>,
+}
+
+/// Creates an empty pool; fork `WORKERS` calls to `worker` and later finish with `shutdown` and
+/// `close`.
+pub fn Pool.new() -> Pool {
+    let jobs: std.sync.Channel<phig.app.Job> = std.sync.Channel.unbounded<phig.app.Job>()
+    let sender: std.sync.Sink<phig.app.Job> = jobs.sink()
+    let answers: std.sync.Channel<phig.app.Done> = std.sync.Channel.unbounded<phig.app.Done>()
+    let answers_rx: std.sync.Receiver<phig.app.Done> =
+        answers.with_receiver { r => std.sync.Receiver.share<phig.app.Done>(r) }
+    Pool { jobs, sender, answers, answers_rx, board: std.sync.Shared.new<Board>(Board.new()) }
+}
+
+/// Queues `job` as the newest work for its slot without blocking. A newer ticket makes any
+/// previous job for the slot stale: a running one stops through its `stop` closure, a queued one
+/// is skipped when popped.
+pub fn Pool.submit(p: Pool, move job: phig.app.Job) -> bool {
+    if board_is_closed(p.board) { return false }
+    board_publish(p.board, job.slot, job.ticket)
+    match p.sender.try_send(move job) {
+        .Ok(()) => true,
+        .Err(_) => false,
+    }
+}
+
+/// Takes the next answer that is still the newest for its slot; stale answers are dropped here
+/// too, in case a newer ticket arrived after a worker posted. Never blocks.
+pub fn Pool.next(p: Pool) -> Option<phig.app.Done> {
+    loop {
+        let done: phig.app.Done = match p.answers_rx.try_recv() {
+            .Ok(value) => value,
+            .Err(_) => return .None,
+        }
+        if board_current(p.board, done.slot, done.ticket) { return .Some(done) }
+    }
+}
+
+/// Cancels running jobs and closes the queue so queued jobs are skipped and idle workers wake.
+/// Safe to call more than once.
+pub fn Pool.shutdown(p: Pool) {
+    if board_is_closed(p.board) { return }
+    board_close(p.board)
+    std.sync.Sink.close(p.sender)
+}
+
+/// One worker loop: receives jobs from `p`, skips stale ones without running them, runs current
+/// ones with a `stop` predicate, drops answers that went stale while running, and wakes the UI
+/// after posting a current answer.
+pub fn worker(
+    p: Pool,
+    wake: terminal.Waker,
+    work: (phig.app.Job, () -> bool) -> Result<phig.git.Loaded, phig.git.Failure>,
+) needs { terminal.TermWakeSys } {
+    loop {
+        let job: phig.app.Job = try { p.jobs.recv()? } catch { std.sync.ChannelClosed { .. } => break }
+        if !board_current(p.board, job.slot, job.ticket) { continue }
+        let result: Result<phig.git.Loaded, phig.git.Failure> =
+            work(job, { => !board_current(p.board, job.slot, job.ticket) })
+        if !board_current(p.board, job.slot, job.ticket) { continue }
+        let done: phig.app.Done = phig.app.Done { slot: job.slot, ticket: job.ticket, result }
+        if p.answers.try_send(move done).is_ok() {
+            let _ = terminal.Waker.wake(wake)
+        }
+    }
+}
+
+/// Releases the pool's handles and buffered items after all workers joined.
+pub fn Pool.close(move p: Pool) {
+    let Pool { jobs, sender, answers, answers_rx, board } = move p
+    std.sync.Sink.release<phig.app.Job>(move sender)
+    std.sync.Receiver.release<phig.app.Done>(move answers_rx)
+    std.sync.Shared.release<Board>(move board)
+    let _ = std.sync.Channel.into_vec<phig.app.Job>(move jobs)
+    let _ = std.sync.Channel.into_vec<phig.app.Done>(move answers)
+}
+
+priv fn board_is_closed(board: std.sync.Shared<Board>) -> bool {
+    board.with { b => Board.is_closed(b) }
+}
+
+priv fn board_publish(board: std.sync.Shared<Board>, slot: phig.app.Slot, ticket: u64) {
+    board.with { b => Board.publish(b, phig.app.Slot.index(slot), ticket) }
+}
+
+priv fn board_close(board: std.sync.Shared<Board>) {
+    board.with { b => b.closed.store(true, .Release) }
+}
