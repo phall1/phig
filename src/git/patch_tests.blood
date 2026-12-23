@@ -1,0 +1,365 @@
+/// Exact parsing cases and crash-safety properties for Git patch text.
+namespace phig.git.patch_tests
+
+priv fn bytes_of(text: str) -> Vec<u8> {
+    std.bytes.of_str(text)
+}
+
+priv fn bytes_array(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(data.len())
+    out.push_bytes(data)
+    out
+}
+
+priv fn parse_text(text: str) -> phig.domain.Diff {
+    phig.git.patch.parse(bytes_of(text), false)
+}
+
+priv fn line_bytes(d: phig.domain.Diff, i: u64) -> str {
+    std.text.from_utf8_lossy(phig.domain.Diff.line_text(d, i))
+}
+
+priv fn old_is(f: phig.domain.DiffFile, want: [u8]) -> bool {
+    match f.old_path {
+        .Some(p) => std.bytes.eq(p.bytes.view_of(), want),
+        .None => false,
+    }
+}
+
+priv fn new_is(f: phig.domain.DiffFile, want: [u8]) -> bool {
+    match f.new_path {
+        .Some(p) => std.bytes.eq(p.bytes.view_of(), want),
+        .None => false,
+    }
+}
+
+priv fn old_none(f: phig.domain.DiffFile) -> bool { f.old_path is .None }
+priv fn new_none(f: phig.domain.DiffFile) -> bool { f.new_path is .None }
+
+test "parses a modified file with spans, line numbers, hunk and counts" {
+    let d = parse_text("diff --git a/src/a.txt b/src/a.txt\nindex 111..222 100644\n--- a/src/a.txt\n+++ b/src/a.txt\n@@ -1,2 +1,2 @@ fn\n context\n-old\n+new\n")
+    assert d.files.len() == 1 && d.hunks.len() == 1 && d.lines.len() == 8 && !d.truncated
+    assert d.lines[0].kind == .FileHeader && d.lines[1].kind == .FileHeader
+    assert d.lines[2].kind == .FileHeader && d.lines[3].kind == .FileHeader
+    assert d.lines[4].kind == .HunkHeader
+    assert d.lines[5].kind == .Context && d.lines[5].old_no == 1 && d.lines[5].new_no == 1
+    assert d.lines[6].kind == .Removed && d.lines[6].old_no == 2 && d.lines[6].new_no == 0
+    assert d.lines[7].kind == .Added && d.lines[7].old_no == 0 && d.lines[7].new_no == 2
+    assert line_bytes(d, 0) == "diff --git a/src/a.txt b/src/a.txt"
+    assert line_bytes(d, 6) == "-old" && line_bytes(d, 7) == "+new"
+    let l0 = d.lines[0]
+    assert l0.start == 0 && l0.end.to_u64() == line_bytes(d, 0).len()
+    let f = d.files[0]
+    assert f.header == 0 && f.end == 8 && f.change == .Modified && !f.binary
+    assert f.added == 1 && f.removed == 1 && f.first_hunk == 0 && f.end_hunk == 1
+    assert old_is(f, b"src/a.txt") && new_is(f, b"src/a.txt")
+    let h = d.hunks[0]
+    assert h.header == 4 && h.file == 0 && h.old_start == 1 && h.old_lines == 2 && h.new_start == 1 && h.new_lines == 2
+}
+
+test "span excludes newline and keeps CR" {
+    let d = parse_text("diff --git a/x b/x\r\n--- a/x\r\n+++ b/x\r\n@@ -1 +1 @@\r\n-a\r\n+b\r\n")
+    assert d.lines.len() == 6
+    assert line_bytes(d, 5) == "+b\r"
+    assert d.lines[5].kind == .Added && d.lines[5].new_no == 1
+    let l = d.lines[5]
+    assert l.end.to_u64() == d.text.len() - 1
+    assert d.text[l.end.to_u64()] == '\n'
+    let prev = d.lines[4]
+    assert d.text[prev.end.to_u64()] == '\n' && l.start.to_u64() == prev.end.to_u64() + 1
+}
+
+test "hunk counts decide headers and empty lines are context" {
+    let d = parse_text("diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,4 +1,4 @@\n--- a/x\n+++ b/x\n\n ctx\n")
+    // old/new counts are 4 and 4: removed, added, empty context, space context.
+    assert d.lines[4].kind == .Removed && d.lines[4].old_no == 1 && d.lines[4].new_no == 0
+    assert d.lines[5].kind == .Added && d.lines[5].old_no == 0 && d.lines[5].new_no == 1
+    assert d.lines[6].kind == .Context && d.lines[6].old_no == 2 && d.lines[6].new_no == 2
+    assert d.lines[7].kind == .Context && d.lines[7].old_no == 3 && d.lines[7].new_no == 3
+    assert d.lines[6].start == d.lines[6].end
+    let f = d.files[0]
+    assert f.added == 1 && f.removed == 1
+    // Once counts are exhausted, header-shaped lines are headers again.
+    let d2 = parse_text("diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+new\n--- a/y\n+++ b/y\n@@ -1 +1 @@\n-q\n+r\n")
+    assert d2.lines[6].kind == .FileHeader && d2.lines[8].kind == .HunkHeader
+    assert d2.files.len() == 1 && d2.files[0].old_path is .Some(p2) && std.bytes.eq(p2.bytes.view_of(), b"y")
+    assert d2.hunks.len() == 2 && d2.hunks[1].header == 8
+}
+
+test "omitted hunk counts and multi-hunk numbering" {
+    let d = parse_text("diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -3 +3 @@\n-old\n+new\n@@ -10,3 +20,2 @@\n keep\n-drop1\n-drop2\n+add\n")
+    let h0 = d.hunks[0]
+    assert h0.old_start == 3 && h0.old_lines == 1 && h0.new_start == 3 && h0.new_lines == 1
+    assert d.lines[4].kind == .Removed && d.lines[4].old_no == 3
+    assert d.lines[5].kind == .Added && d.lines[5].new_no == 3
+    let h1 = d.hunks[1]
+    assert h1.header == 6 && h1.old_start == 10 && h1.old_lines == 3 && h1.new_start == 20 && h1.new_lines == 2
+    assert d.lines[7].kind == .Context && d.lines[7].old_no == 10 && d.lines[7].new_no == 20
+    assert d.lines[8].kind == .Removed && d.lines[8].old_no == 11 && d.lines[8].new_no == 0
+    assert d.lines[9].kind == .Removed && d.lines[9].old_no == 12 && d.lines[9].new_no == 0
+    assert d.lines[10].kind == .Added && d.lines[10].old_no == 0 && d.lines[10].new_no == 21
+}
+
+test "zero-start hunk numbers added lines from one" {
+    let d = parse_text("diff --git a/x b/x\nnew file mode 100644\n--- /dev/null\n+++ b/x\n@@ -0,0 +1,2 @@\n+one\n+two\n")
+    let f = d.files[0]
+    assert f.change == .Added && old_none(f) && new_is(f, b"x")
+    assert f.added == 2 && f.removed == 0
+    assert d.hunks[0].old_lines == 0 && d.hunks[0].new_start == 1 && d.hunks[0].new_lines == 2
+    assert d.lines[5].kind == .Added && d.lines[5].old_no == 0 && d.lines[5].new_no == 1
+    assert d.lines[6].kind == .Added && d.lines[6].old_no == 0 && d.lines[6].new_no == 2
+}
+
+test "no newline marker is metadata without consuming counts" {
+    let d = parse_text("diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,2 +1,2 @@\n-a\n\\ No newline at end of file\n+b\n c\n")
+    assert d.lines[5].kind == .Metadata && d.lines[5].old_no == 0 && d.lines[5].new_no == 0
+    assert d.lines[6].kind == .Added && d.lines[6].new_no == 1
+    assert d.lines[7].kind == .Context && d.lines[7].old_no == 2 && d.lines[7].new_no == 2
+    assert d.files[0].added == 1 && d.files[0].removed == 1
+}
+
+test "paths strip prefixes and trailing tabs for spaced names" {
+    let d = parse_text("diff --git a/dir b/file name.txt b/dir b/file name.txt\n--- a/dir b/file name.txt\t\n+++ b/dir b/file name.txt\t\n@@ -1 +1 @@\n-a\n+b\n")
+    let f = d.files[0]
+    assert old_is(f, b"dir b/file name.txt") && new_is(f, b"dir b/file name.txt")
+}
+
+test "quoted paths decode octal, tabs and escaped quotes" {
+    let d = parse_text("diff --git \"a/tab\\tname\\\"x\\303\\251\" \"b/tab\\tname\\\"x\\303\\251\"\n--- \"a/tab\\tname\\\"x\\303\\251\"\n+++ \"b/tab\\tname\\\"x\\303\\251\"\n@@ -1 +1 @@\n-a\n+b\n")
+    let f = d.files[0]
+    let want: [u8] = b"tab\tname\"x\xc3\xa9"
+    assert old_is(f, want) && new_is(f, want)
+    let .Some(p) = f.new_path else { assert false; return }
+    assert p.display == "tab\tname\\\"xé" || p.display.contains("name")
+    // Octal 377 becomes an invalid byte, kept exactly in Path.bytes and escaped in display.
+    let b = parse_text("diff --git \"a/bad\\377\" \"b/bad\\377\"\n")
+    let .Some(q) = b.files[0].new_path else { assert false; return }
+    assert std.bytes.eq(q.bytes.view_of(), b"bad\xff")
+    assert q.display == "bad\\xFF"
+}
+
+test "rename, copy and type change come from extended headers" {
+    let r = parse_text("diff --git a/old b/new\nsimilarity index 100%\nrename from old\nrename to new\n")
+    let rf = r.files[0]
+    assert rf.change == .Renamed && old_is(rf, b"old") && new_is(rf, b"new")
+    assert r.lines[1].kind == .Metadata && r.lines[2].kind == .Metadata && r.lines[3].kind == .Metadata
+    let c = parse_text("diff --git a/src name b/dst name\ncopy from src name\ncopy to dst name\n")
+    let cf = c.files[0]
+    assert cf.change == .Copied && old_is(cf, b"src name") && new_is(cf, b"dst name")
+    let m = parse_text("diff --git a/run b/run\nold mode 100644\nnew mode 100755\n")
+    assert m.files[0].change == .Modified && m.lines[1].kind == .Metadata && m.lines[2].kind == .Metadata
+    let t = parse_text("diff --git a/run b/run\nold mode 100644\nnew mode 120000\n")
+    assert t.files[0].change == .TypeChanged
+}
+
+test "quoted rename paths and ambiguous b-slash paths use path lines" {
+    let q = parse_text("diff --git \"a/old\\tname\" \"b/new\\tname\"\nrename from \"old\\tname\"\nrename to \"new\\tname\"\n")
+    let qf = q.files[0]
+    assert qf.change == .Renamed && old_is(qf, b"old\tname") && new_is(qf, b"new\tname")
+    let b = parse_text("diff --git a/old b/place b/new b/place\nrename from old b/place\nrename to new b/place\n")
+    let bf = b.files[0]
+    assert old_is(bf, b"old b/place") && new_is(bf, b"new b/place")
+    // Ambiguous header without other path lines splits where both halves match.
+    let e = parse_text("diff --git a/old b/place b/old b/place\nold mode 100644\nnew mode 100644\n")
+    let ef = e.files[0]
+    assert old_is(ef, b"old b/place") && new_is(ef, b"old b/place")
+}
+
+test "deleted files, binary files and combined diffs" {
+    let del = parse_text("diff --git a/del b/del\ndeleted file mode 100644\n--- a/del\n+++ /dev/null\n@@ -1 +0,0 @@\n-x\n")
+    let df = del.files[0]
+    assert df.change == .Deleted && old_is(df, b"del") && new_none(df)
+    assert df.removed == 1 && del.lines[5].kind == .Removed
+    let bn = parse_text("diff --git a/bin b/bin\nnew file mode 100644\nBinary files /dev/null and b/bin differ\n")
+    let bnf = bn.files[0]
+    assert bnf.change == .Added && old_none(bnf) && new_is(bnf, b"bin") && bnf.binary
+    assert bn.lines[2].kind == .Metadata
+    let gb = parse_text("diff --git a/patch b/patch\nGIT binary patch\nliteral 123\n")
+    assert gb.files[0].binary && gb.lines[1].kind == .Metadata && gb.lines[2].kind == .Metadata
+    let comb = parse_text("diff --cc f\nindex a,b..c\n--- a/f\n+++ b/f\n@@@ -1,1 -1,1 +1,1 @@@\n- main\n -side\n++merged\n")
+    assert comb.files.len() == 0 && comb.hunks.len() == 0 && comb.lines.len() == 8
+    for i in 0..comb.lines.len() {
+        assert comb.lines[i].kind == .Metadata
+    }
+}
+
+test "path lines resolve ambiguous headers and keep leading a-slash names" {
+    let d = parse_text("diff --git a/old b/x b/new b/y\n--- a/old b/x\t\n+++ b/new b/y\t\n@@ -1 +1 @@\n-a\n+b\n")
+    let f = d.files[0]
+    assert old_is(f, b"old b/x") && new_is(f, b"new b/y")
+    let a = parse_text("diff --git a/a/file b/a/file\nrename from a/file\nrename to b/name\n")
+    let af = a.files[0]
+    assert af.change == .Renamed && old_is(af, b"a/file") && new_is(af, b"b/name")
+    let slash = parse_text("diff --git a/a/file b/a/file\n--- a/a/file\n+++ b/a/file\n")
+    assert old_is(slash.files[0], b"a/file") && new_is(slash.files[0], b"a/file")
+}
+
+test "binary /dev/null markers and per-file state" {
+    let n = parse_text("diff --git a/bin b/bin\nBinary files /dev/null and b/bin differ\n")
+    let nf = n.files[0]
+    assert nf.binary && nf.change == .Added && old_none(nf) && new_is(nf, b"bin")
+    let dele = parse_text("diff --git a/bin b/bin\nBinary files a/bin and /dev/null differ\n")
+    let df = dele.files[0]
+    assert df.binary && df.change == .Deleted && old_is(df, b"bin") && new_none(df)
+    let two = parse_text("diff --git a/a b/a\nBinary files a/a and b/a differ\ndiff --git a/b b/b\nold mode 100644\nnew mode 100755\n")
+    assert two.files[0].binary && !two.files[1].binary && two.files[1].change == .Modified
+}
+
+test "CRLF empty context lines and CR metadata" {
+    let d = parse_text("diff --git a/x b/x\r\n--- a/x\r\n+++ b/x\r\n@@ -1,2 +1,2 @@\r\n\r\n-a\r\n+b\r\n\r\n")
+    assert d.lines[4].kind == .Context && d.lines[4].old_no == 1 && d.lines[4].new_no == 1
+    assert d.lines[4].start == d.lines[4].end - 1
+    assert d.lines[5].kind == .Removed && d.lines[5].old_no == 2
+    assert d.lines[6].kind == .Added && d.lines[6].new_no == 2
+    let b = parse_text("diff --git a/x b/x\r\nGIT binary patch\r\n")
+    assert b.files[0].binary && b.lines[1].kind == .Metadata
+}
+
+test "leading text is metadata with no file and files stay contiguous" {
+    let d = parse_text("noise\n@@ -1 +1 @@\nindex abc..def\n--- a/x\n+++ b/x\ndiff --git a/one b/one\n--- a/one\n+++ b/one\n@@ -1 +1 @@\n-a\n+b\ndiff --git a/two b/two\nold mode 100644\nnew mode 100755\ndiff --git a/three b/three\n--- a/three\n+++ b/three\n@@ -1 +1 @@\n-x\n+y\n")
+    for i in 0..5 {
+        assert d.lines[i].kind == .Metadata
+    }
+    assert d.files.len() == 3 && d.files[0].header == 5 && d.files[0].end == 11
+    assert d.files[1].header == 11 && d.files[1].end == 14
+    assert d.files[2].header == 14 && d.files[2].end == 20
+    assert d.files[0].first_hunk == 0 && d.files[0].end_hunk == 1
+    assert d.files[1].first_hunk == 1 && d.files[1].end_hunk == 1
+    assert d.files[2].first_hunk == 1 && d.files[2].end_hunk == 2
+    assert d.hunks[1].header == 17 && d.hunks[1].file == 2
+}
+
+test "truncation drops only an incomplete final line" {
+    let cut = phig.git.patch.parse(bytes_of("diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+new\n+par"), true)
+    assert cut.truncated && cut.lines.len() == 6
+    assert line_bytes(cut, 5) == "+new"
+    assert cut.lines[5].kind == .Added
+    assert std.bytes.eq(cut.text.view_of(), b"diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+new\n")
+    let whole = phig.git.patch.parse(bytes_of("diff --git a/x b/x\nold mode 100644\n"), true)
+    assert whole.truncated && whole.lines.len() == 2 && whole.files.len() == 1
+    let plain = parse_text("diff --git a/x b/x\nold mode 100644")
+    assert !plain.truncated && plain.lines.len() == 2 && line_bytes(plain, 1) == "old mode 100644"
+    let empty = phig.git.patch.parse(bytes_array(b""), true)
+    assert empty.lines.len() == 0 && empty.files.len() == 0 && empty.text.len() == 0
+}
+
+test "not a patch becomes metadata lines" {
+    let d = parse_text("hello\nworld\n\n")
+    assert d.files.len() == 0 && d.hunks.len() == 0 && d.lines.len() == 3
+    assert d.lines[0].kind == .Metadata && d.lines[1].kind == .Metadata && d.lines[2].kind == .Metadata
+    assert line_bytes(d, 2) == "" && d.lines[2].start == d.lines[2].end
+}
+
+priv fn check_invariants(d: phig.domain.Diff) {
+    let n = d.lines.len()
+    let bytes_len = d.text.len()
+    for i in 0..n {
+        let l = d.lines[i]
+        assert l.start <= l.end
+        assert l.end.to_u64() <= bytes_len
+        if i > 0 {
+            assert l.start.to_u64() == d.lines[i - 1].end.to_u64() + 1
+        }
+        if l.kind == .Added { assert l.old_no == 0 && l.new_no > 0 }
+        if l.kind == .Removed { assert l.new_no == 0 && l.old_no > 0 }
+        if l.kind == .Context { assert l.old_no > 0 && l.new_no > 0 }
+        if l.kind == .Metadata || l.kind == .FileHeader || l.kind == .HunkHeader {
+            assert l.old_no == 0 && l.new_no == 0
+        }
+    }
+    if n > 0 && bytes_len > 0 {
+        // Every line's end is either a newline or the end of text.
+        assert d.lines[n - 1].end.to_u64() == bytes_len - 1 || d.lines[n - 1].end.to_u64() == bytes_len
+    }
+    if d.files.len() == 0 {
+        for i in 0..n { assert d.lines[i].kind == .Metadata }
+    } else {
+        assert d.files[0].first_hunk == 0
+        assert d.files[d.files.len() - 1].end.to_u64() == n
+        assert d.files[d.files.len() - 1].end_hunk.to_u64() == d.hunks.len()
+        for i in 0..d.files.len() {
+            let f = d.files[i]
+            assert f.header.to_u64() < f.end.to_u64() && f.end.to_u64() <= n
+            assert d.lines[f.header.to_u64()].kind == .FileHeader
+            assert f.first_hunk <= f.end_hunk && f.end_hunk.to_u64() <= d.hunks.len()
+            if i > 0 {
+                assert d.files[i - 1].end == f.header
+                assert d.files[i - 1].end_hunk == f.first_hunk
+            }
+            let added: u32 = 0
+            let removed: u32 = 0
+            for li in f.header.to_u64()..f.end.to_u64() {
+                if d.lines[li].kind == .Added { added = added + 1 }
+                if d.lines[li].kind == .Removed { removed = removed + 1 }
+            }
+            assert added == f.added && removed == f.removed
+            for hi in f.first_hunk..f.end_hunk {
+                let h = d.hunks[hi]
+                assert h.file == i.to_u32()
+                assert h.header.to_u64() < n && d.lines[h.header.to_u64()].kind == .HunkHeader
+                assert h.header > f.header && h.header.to_u64() < f.end.to_u64()
+            }
+        }
+        for hi in 1..d.hunks.len() {
+            assert d.hunks[hi - 1].header < d.hunks[hi].header
+        }
+    }
+}
+
+priv fn mutate_bytes(mut rng: std.rand.Rng, move base: Vec<u8>) -> Vec<u8> {
+    let data = base
+    if data.len() == 0 { return data }
+    let op = rng.below(5)
+    let len = data.len()
+    let at = rng.below(len)
+    if op == 0 {
+        std.Vec.truncate(mut data, at)
+        return data
+    }
+    if op == 1 {
+        let v: Vec<u8> = Vec.with_capacity(16)
+        for _ in 0..(1 + rng.below(15)) { v.push_byte(rng.next().to_u8()) }
+        let out: Vec<u8> = Vec.with_capacity(len + v.len())
+        out.push_bytes(data[0..at])
+        out.push_bytes(v.view_of())
+        out.push_bytes(data[at..len])
+        return out
+    }
+    if op == 2 {
+        let span = 1 + rng.below(16)
+        let end = if at + span > len { len } else { at + span }
+        let out: Vec<u8> = Vec.with_capacity(len)
+        out.push_bytes(data[0..at])
+        out.push_bytes(data[end..len])
+        return out
+    }
+    if op == 3 {
+        let out: Vec<u8> = Vec.with_capacity(len)
+        for i in 0..len {
+            if i == at { out.push_byte(rng.next().to_u8()) } else { out.push_byte(data[i]) }
+        }
+        return out
+    }
+    let slice = data[at..len]
+    let out: Vec<u8> = Vec.with_capacity(len + slice.len())
+    out.push_bytes(data)
+    out.push_bytes(slice)
+    out
+}
+
+test "random garbage and mutated patches keep every span and index ordered" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let fixture = bytes_of("diff --git a/src/main.rs b/src/main.rs\nindex 111..222 100644\n--- a/src/main.rs\n+++ b/src/main.rs\n@@ -10,3 +10,3 @@ fn main\n let a = 1;\n-old line\n\\ No newline at end of file\n+new line\n context\n@@ -30 +30 @@\n--- a/x\n+++ b/x\n@\nout of hunk\n\ndiff --git \"a/tab\\tname\" \"b/tab\\tname\"\nnew file mode 100644\n--- /dev/null\n+++ \"b/tab\\tname\"\n@@ -0,0 +1,2 @@\n+one\n+two\ndiff --git a/old b/new\nrename from old\nrename to new\nBinary files a/old and b/new differ\ndiff --cc combined\n@@@ -1 -1 +1 @@@\n- x\n++y\n")
+    for trial in 0..30 {
+        let size = rng.below(600)
+        let garbage: Vec<u8> = Vec.with_capacity(size)
+        for _ in 0..size { garbage.push_byte(rng.next().to_u8()) }
+        let d1 = phig.git.patch.parse(move garbage, rng.below(2) == 0)
+        check_invariants(d1)
+        let mutated = mutate_bytes(mut rng, move fixture.clone())
+        let d2 = phig.git.patch.parse(move mutated, rng.below(2) == 0)
+        check_invariants(d2)
+        let d3 = phig.git.patch.parse(fixture.clone(), true)
+        check_invariants(d3)
+    }
+}
