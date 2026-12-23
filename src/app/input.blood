@@ -19,8 +19,15 @@ pub fn App.press(mut a: App, key: phig.keys.Key) {
 }
 
 priv fn App.press_plain(mut a: App, key: phig.keys.Key) {
-    if a.tree is .Some(_) && a.focus is .List && a.press_tree(key) { return }
     let .Some(action) = a.bindings.action(key) else { return }
+    if a.tree is .Some(_) && a.focus is .List {
+        if action is .Back {
+            if a.with_tree({ mut t => t.collapse() }) { return }
+        } else if action is .Open {
+            if !a.with_tree({ mut t => t.expand() }) { a.open_in_tree() }
+            return
+        }
+    }
     if action is .Open && a.focus is .Doc && is_sideways(key) && !a.on_file_row() { return }
     a.act(action)
 }
@@ -33,20 +40,6 @@ priv fn App.on_file_row(a: App) -> bool {
         .Some(d) => d.cursor < d.rows.len() && d.rows[d.cursor].kind is .FileStat | .File
         .None => false
     }
-}
-
-/// Sideways keys fold and unfold in the file tree.
-priv fn App.press_tree(mut a: App, key: phig.keys.Key) -> bool {
-    if key.mods != 0 { return false }
-    if key.code == terminal.KEY_LEFT || key.code == 'h' {
-        a.with_tree { mut t => t.collapse() }
-        return true
-    }
-    if is_sideways(key) {
-        if !a.with_tree({ mut t => t.expand() }) { a.open_in_tree() }
-        return true
-    }
-    false
 }
 
 priv fn App.press_help(mut a: App, top: u64, key: phig.keys.Key) {

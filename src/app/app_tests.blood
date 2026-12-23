@@ -831,3 +831,73 @@ test "reloading stashes keeps the same stash by id" {
     assert a.stashes.cursor.at == 0
     assert a.stashes.stashes[a.stashes.cursor.at].id == test_id(2)
 }
+
+priv fn nested_tree_diff() -> phig.domain.Diff {
+    let files: Vec<phig.domain.DiffFile> = []
+    for name in ["src/a.txt", "src/b.txt"] {
+        let p = phig.domain.Path.of(std.bytes.of_str(name))
+        files.push(phig.domain.DiffFile {
+            header: 0, end: 0, old_path: .Some(p.clone()), new_path: .Some(p), change: .Modified
+            binary: false, added: 0, removed: 0, first_hunk: 0, end_hunk: 0
+        })
+    }
+    phig.domain.Diff { text: [], lines: [], hunks: [], files, truncated: false }
+}
+
+priv fn show_file_tree_doc(mut a: App) {
+    let d = phig.doc.Doc.open(.Commit { rev: "HEAD", parent: 0, title: "" })
+    d.loading = false
+    d.diff = nested_tree_diff()
+    for i in 0..30 { d.rows.push(phig.doc.Row { kind: .Line, a: i.to_u32() }) }
+    d.rows[5] = phig.doc.Row { kind: .File, a: 0 }
+    d.rows[10] = phig.doc.Row { kind: .File, a: 1 }
+    a.docs.push(move d)
+    a.focus = .Doc
+    let i = a.docs.len() - 1
+    let w = a.doc_width()
+    a.docs[i].width = w
+    a.docs[i].look = a.look
+    a.docs[i].cursor = 5
+    a.docs[i].top = 3
+    a.settle()
+    let bindings = phig.keys.Bindings.build(phig.actions.commands(), [("open", "x"), ("back", "z")]) catch {
+        phig.keys.BadBinding { .. } => phig.keys.Bindings { by_key: Map.new() }
+    }
+    a.bindings = move bindings
+}
+
+test "tree navigation follows action overrides instead of raw h l left right" {
+    let a = started(120, 30)
+    show_file_tree_doc(mut a)
+    a.act(.FileTree)
+    assert a.tree is .Some(_) && a.focus is .List
+    a.with_tree { mut t =>
+        t.at = 0
+        true
+    }
+    // Raw h is unbound now and must not fold the open directory.
+    a.press(phig.keys.Key { code: 'h' })
+    let open_after_h = a.with_tree { mut t =>
+        let open = t.nodes[t.visible[t.at].to_u64()].open
+        open
+    }
+    assert a.tree is .Some(_) && open_after_h
+    // z is Back now: it folds the open directory without closing the tree.
+    a.press(phig.keys.Key { code: 'z' })
+    let still_open = a.with_tree { mut t =>
+        let open = t.nodes[t.visible[t.at].to_u64()].open
+        open
+    }
+    assert a.tree is .Some(_) && !still_open
+    // x is Open now: it unfolds the closed directory.
+    a.press(phig.keys.Key { code: 'x' })
+    let unfolded = a.with_tree { mut t =>
+        let open = t.nodes[t.visible[t.at].to_u64()].open
+        open
+    }
+    assert a.tree is .Some(_) && unfolded
+    // Raw l is unbound and must not step into the directory.
+    let at_before = a.list_cursor().at
+    a.press(phig.keys.Key { code: 'l' })
+    assert a.tree is .Some(_) && a.list_cursor().at == at_before
+}
