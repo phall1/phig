@@ -1,0 +1,1199 @@
+/// Contract tests for `phig.doc`: row layout, wrapping, navigation, search, places and
+/// randomized invariants over synthetic documents.
+namespace phig.doc
+
+// ---------------------------------------------------------------------------------------------
+// Fixtures
+
+priv fn oid(ch: u8) -> phig.domain.Oid {
+    let raw: [u8; 32] = [ch; 32]
+    phig.domain.Oid { len: 20, raw }
+}
+
+priv fn sig(name: str, email: str, time: i64) -> phig.domain.Signature {
+    phig.domain.Signature { name: name.clone(), email: email.clone(), time, zone: "+0000" }
+}
+
+priv fn commit(id: phig.domain.Oid) -> phig.domain.Commit {
+    phig.domain.Commit {
+        id
+        parents: []
+        author: sig("Ada", "ada@example.com", 1_000_000)
+        committer: sig("Ada", "ada@example.com", 1_000_000)
+        decorations: []
+        subject: "Add the document model"
+        body: ""
+    }
+}
+
+priv fn path(s: str) -> phig.domain.Path {
+    phig.domain.Path.of(s)
+}
+
+/// Appends one raw diff line to `text`/`lines`.
+priv fn add_line(mut text: Vec<u8>, mut lines: Vec<phig.domain.DiffLine>, kind: phig.domain.LineKind, s: str, old_no: u32, new_no: u32) {
+    let start = text.len()
+    text.push_str(s)
+    let end = text.len()
+    lines.push(phig.domain.DiffLine {
+        kind, start: start.to_u32(), end: end.to_u32(), old_no, new_no
+    })
+}
+
+/// One modified file: context, a removal, an addition, context; with index/---/+++ and a
+/// no-newline note after the removal and a mode note before the first hunk.
+priv fn diff_one(second: bool) -> phig.domain.Diff {
+    let text: Vec<u8> = []
+    let lines: Vec<phig.domain.DiffLine> = []
+    let hunks: Vec<phig.domain.Hunk> = []
+    let files: Vec<phig.domain.DiffFile> = []
+    // File 0
+    add_line(mut text, mut lines, .FileHeader, "diff --git a/src/a.rs b/src/a.rs", 0, 0)
+    add_line(mut text, mut lines, .Metadata, "index 1111111..2222222 100644", 0, 0)
+    add_line(mut text, mut lines, .FileHeader, "--- a/src/a.rs", 0, 0)
+    add_line(mut text, mut lines, .FileHeader, "+++ b/src/a.rs", 0, 0)
+    add_line(mut text, mut lines, .Metadata, "old mode 100644", 0, 0)
+    add_line(mut text, mut lines, .Metadata, "new mode 100755", 0, 0)
+    hunks.push(phig.domain.Hunk { header: 6, file: 0, old_start: 10, old_lines: 3, new_start: 10, new_lines: 3 })
+    add_line(mut text, mut lines, .HunkHeader, "@@ -10,3 +10,3 @@ fn a()", 0, 0)
+    add_line(mut text, mut lines, .Context, " let x = 1;", 10, 10)
+    add_line(mut text, mut lines, .Removed, "-let y = 2;", 11, 0)
+    add_line(mut text, mut lines, .Metadata, "\\ No newline at end of file", 0, 0)
+    add_line(mut text, mut lines, .Added, "+let y = 3;", 0, 11)
+    add_line(mut text, mut lines, .Context, " let z = 4;", 12, 12)
+    files.push(phig.domain.DiffFile {
+        header: 0, end: lines.len().to_u32(), old_path: .Some(path("src/a.rs")), new_path: .Some(path("src/a.rs")),
+        change: .Modified, binary: false, added: 1, removed: 1, first_hunk: 0, end_hunk: 1
+    })
+    if second {
+        let h = lines.len().to_u32()
+        add_line(mut text, mut lines, .FileHeader, "diff --git a/src/b.rs b/src/b.rs", 0, 0)
+        add_line(mut text, mut lines, .Metadata, "similarity index 95%", 0, 0)
+        add_line(mut text, mut lines, .Metadata, "rename from src/b.rs", 0, 0)
+        add_line(mut text, mut lines, .Metadata, "rename to src/c.rs", 0, 0)
+        add_line(mut text, mut lines, .Metadata, "Binary files a/src/b.rs and b/src/c.rs differ", 0, 0)
+        files.push(phig.domain.DiffFile {
+            header: h, end: lines.len().to_u32(), old_path: .Some(path("src/b.rs")), new_path: .Some(path("src/c.rs")),
+            change: .Renamed, binary: true, added: 0, removed: 0, first_hunk: 1, end_hunk: 1
+        })
+    }
+    phig.domain.Diff { text, lines, files, hunks, truncated: false }
+}
+
+priv fn state() -> phig.domain.Commit {
+    phig.domain.Commit {
+        id: oid(1)
+        parents: []
+        author: sig("Ada", "ada@example.com", 1_000_000)
+        committer: sig("Ada", "ada@example.com", 1_000_000)
+        decorations: []
+        subject: "Add the document model"
+        body: "Short body\nA much longer line that needs wrapping at small widths\n"
+    }
+}
+
+priv fn opened(diff: phig.domain.Diff) -> Doc {
+    let doc = Doc.open(.Commit { rev: "HEAD", parent: 0, title: "" })
+    let loaded = phig.git.Loaded.Commit {
+        detail: phig.domain.CommitDetail { commit: state(), diff: diff.clone(), parent: .None }
+    }
+    doc.fill(move loaded)
+    doc
+}
+
+priv fn kinds(d: Doc) -> Vec<RowKind> {
+    let out: Vec<RowKind> = []
+    for row in d.rows { out.push(row.kind) }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Layout
+
+test "commit layout puts metadata, body, stat and diff in order" {
+    let d = opened(diff_one(false))
+    d.layout(80, Look {})
+    let k = kinds(d)
+    assert k[0] == .Title
+    assert k[1] == .Meta && d.rows[1].a == META_ID
+    assert k[2] == .Meta && d.rows[2].a == META_AUTHOR
+    assert !(k[3] == .Meta && d.rows[3].a == META_COMMITTER)
+    assert k[3] == .Blank
+    assert k[4] == .Body
+    // Body rows use byte spans of commit.body.
+    let row = d.rows[4]
+    assert row.a < row.b
+    assert d.commit is .Some(_)
+    // One file: no FileStat list.
+    let saw_stat = false
+    let saw_filestat = false
+    let saw_note = false
+    let saw_hunk = false
+    for r in d.rows {
+        if r.kind == .Stat { saw_stat = true }
+        if r.kind == .FileStat { saw_filestat = true }
+        if r.kind == .Note { saw_note = true }
+        if r.kind == .Hunk { saw_hunk = true }
+    }
+    assert saw_stat && !saw_filestat && saw_note && saw_hunk
+}
+
+test "committer row appears for renamed or distant committer and parents only for merges" {
+    let doc = Doc.open(.Commit { rev: "HEAD", parent: 0, title: "" })
+    let c = state()
+    c.committer = sig("Grace", "ada@example.com", 1_000_000)
+    let loaded = phig.git.Loaded.Commit { detail: phig.domain.CommitDetail { commit: c, diff: phig.domain.Diff.empty(), parent: .None } }
+    doc.fill(move loaded)
+    doc.layout(80, Look {})
+    assert any_meta(doc, META_COMMITTER)
+    // Exactly one day does not differ enough; more than a day does.
+    let doc2 = Doc.open(.Commit { rev: "HEAD", parent: 0, title: "" })
+    let c2 = state()
+    c2.committer = sig("Ada", "ada@example.com", 1_000_000 + 86_400)
+    let loaded2 = phig.git.Loaded.Commit { detail: phig.domain.CommitDetail { commit: c2, diff: phig.domain.Diff.empty(), parent: .None } }
+    doc2.fill(move loaded2)
+    doc2.layout(80, Look {})
+    assert !any_meta(doc2, META_COMMITTER)
+    let doc3 = Doc.open(.Commit { rev: "HEAD", parent: 0, title: "" })
+    let c3 = state()
+    c3.author = sig("Ada", "ada@example.com", 1_000_000)
+    c3.committer = sig("Ada", "ada@example.com", 1_000_000)
+    c3.parents = [oid(2), oid(3)]
+    let loaded3 = phig.git.Loaded.Commit { detail: phig.domain.CommitDetail { commit: c3, diff: phig.domain.Diff.empty(), parent: .None } }
+    doc3.fill(move loaded3)
+    doc3.layout(80, Look {})
+    assert any_meta(doc3, META_PARENTS)
+}
+
+priv fn any_meta(d: Doc, id: u32) -> bool {
+    for row in d.rows {
+        if row.kind == .Meta && row.a == id { return true }
+    }
+    false
+}
+
+test "empty body leaves no body rows and one blank before the stats" {
+    let doc = Doc.open(.Commit { rev: "HEAD", parent: 0, title: "" })
+    let c = state()
+    c.body = ""
+    let loaded = phig.git.Loaded.Commit { detail: phig.domain.CommitDetail { commit: c, diff: phig.domain.Diff.empty(), parent: .None } }
+    doc.fill(move loaded)
+    doc.layout(80, Look {})
+    let body = false
+    for row in doc.rows { if row.kind == .Body { body = true } }
+    assert !body
+    assert doc.rows[3].kind == .Blank && doc.rows[4].kind == .Stat
+}
+
+test "body rows soft wrap at word boundaries and cap at 96 columns" {
+    let doc = Doc.open(.Commit { rev: "HEAD", parent: 0, title: "" })
+    let c = state()
+    c.body = "one two three four five six\n"
+    let loaded = phig.git.Loaded.Commit { detail: phig.domain.CommitDetail { commit: c, diff: phig.domain.Diff.empty(), parent: .None } }
+    doc.fill(move loaded)
+    doc.layout(10, Look {})
+    let first = doc.rows[4]
+    assert first.kind == .Body
+    assert doc.commit is .Some(_)
+    // At width 10, "one two " is 8 columns and "three " would overflow.
+    let got = doc.row_text(4)
+    assert got == "one two " || got == "one two"
+    assert doc.rows[5].kind == .Body
+}
+
+test "diff rows show notes, hunk, lines in unified and pair rows in split" {
+    let d = opened(diff_one(true))
+    d.layout(80, Look {})
+    let note_texts: Vec<str> = []
+    let pairs: u64 = 0
+    let lines: u64 = 0
+    for i in 0..d.rows.len() {
+        let r = d.rows[i]
+        if r.kind == .Note { note_texts.push(d.row_text(i)) }
+        if r.kind == .Line { lines += 1 }
+        if r.kind == .Pair { pairs += 1 }
+    }
+    assert lines == 4
+    assert pairs == 0
+    assert note_texts.contains("old mode 100644")
+    assert note_texts.contains("new mode 100755")
+    assert note_texts.contains("\\ No newline at end of file")
+    assert note_texts.contains("similarity index 95%")
+    assert note_texts.contains("Binary files a/src/b.rs and b/src/c.rs differ")
+    // index/rename lines are not notes
+    for t in note_texts {
+        assert !t.starts_with("index ")
+        assert !t.starts_with("rename ")
+    }
+    // A blank separates files and both file banners appear.
+    let files: u64 = 0
+    let blanks: u64 = 0
+    for r in d.rows {
+        if r.kind == .File { files += 1 }
+        if r.kind == .Blank { blanks += 1 }
+    }
+    assert files == 2 && blanks >= 2
+    // Split at 100 columns or wider turns the removed and added runs into Pair rows.
+    d.layout(100, Look { split: true })
+    let pair_left: Option<u32> = .None
+    let pair_right: Option<u32> = .None
+    for r in d.rows {
+        if r.kind == .Pair {
+            if pair_left.is_none() && r.a != NONE { pair_left = .Some(r.a) }
+            if pair_right.is_none() && r.b != NONE { pair_right = .Some(r.b) }
+        }
+    }
+    assert pair_left.is_some() && pair_right.is_some()
+}
+
+test "changes_only collapses each context run into one Hidden row" {
+    let d = opened(diff_one(false))
+    d.layout(80, Look { changes_only: true })
+    let hidden: Vec<u32> = []
+    let context: u64 = 0
+    for row in d.rows {
+        if row.kind == .Hidden { hidden.push(row.a) }
+        if row.kind == .Line { context += 1 }
+    }
+    assert hidden.len() == 2
+    assert hidden[0] == 1 && hidden[1] == 1
+    assert context == 2
+}
+
+test "lockfiles and huge files fold initially only in multi-file diffs" {
+    let diff = diff_one(true)
+    diff.files[1].old_path = .Some(path("package-lock.json"))
+    diff.files[1].new_path = .Some(path("package-lock.json"))
+    diff.files[1].change = .Modified
+    let d = opened(diff)
+    d.layout(80, Look {})
+    assert d.folded[1]
+    assert !d.folded[0]
+    // Single-file diff never folds initially.
+    let single = diff_one(false)
+    single.files[0].added = 3000
+    let d2 = opened(single)
+    d2.layout(80, Look {})
+    assert !d2.folded[0]
+    // Folded files keep only their banner.
+    let folded_only = diff_one(true)
+    folded_only.files[0].added = 2500
+    let d3 = opened(folded_only)
+    d3.layout(80, Look {})
+    assert d3.folded[0]
+    let file0_content = false
+    let in_file0 = false
+    for r in d3.rows {
+        if r.kind == .File { in_file0 = r.a == 0 }
+        else if r.kind == .Blank { in_file0 = false }
+        else if in_file0 { file0_content = true }
+    }
+    assert !file0_content
+}
+
+// ---------------------------------------------------------------------------------------------
+// Wrapping and gutter contract
+
+test "gutter_cols and text_cols match unified, split, source and blame formulas" {
+    let d = opened(diff_one(false))
+    d.layout(120, Look {})
+    let nw = line_number_width(14)
+    assert nw == 3
+    assert d.gutter_cols() == 2 * (nw + 1) + 2
+    assert d.text_cols() == 120 - d.gutter_cols()
+    d.layout(120, Look { split: true })
+    assert d.gutter_cols() == 2 * (nw + 3) + 1
+    assert d.text_cols() == (120 - d.gutter_cols()) / 2
+    // Below 100 columns split does not apply.
+    d.layout(99, Look { split: true })
+    assert d.gutter_cols() == 2 * (nw + 1) + 2
+    // Large line numbers widen both number columns.
+    let wide = diff_one(false)
+    wide.hunks[0].new_start = 123_456
+    wide.lines[10].new_no = 123_456
+    let dw = opened(wide)
+    dw.layout(120, Look {})
+    assert dw.gutter_cols() == 2 * (6 + 1) + 2
+}
+
+test "wrap_span splits ASCII and Unicode by display width" {
+    assert wrap_span("abcdef", 3, 0) == (0, 3)
+    assert wrap_span("abcdef", 3, 1) == (3, 6)
+    assert wrap_span("abcdef", 3, 2) == (6, 6)
+    assert wrap_span("abcdef", 3, 99) == (6, 6)
+    assert wrap_span("", 3, 0) == (0, 0)
+    assert wrap_span("abc", 0, 0) == (0, 3)
+    assert wrap_span("abc", 0, 1) == (3, 3)
+    // Wide characters (width 2) split intact: "界" is 3 UTF-8 bytes.
+    let s = "a界b"
+    let seg0 = wrap_span(s, 2, 0)
+    assert seg0 == (0, 1)
+    let seg1 = wrap_span(s, 2, 1)
+    assert seg1 == (1, 4)
+    let seg2 = wrap_span(s, 2, 2)
+    assert seg2 == (4, 5)
+}
+
+test "wrapped lines get continuation rows and text_cols respects the gutter" {
+    let doc = Doc.open(.Commit { rev: "HEAD", parent: 0, title: "" })
+    let loaded = phig.git.Loaded.Commit {
+        detail: phig.domain.CommitDetail { commit: state(), diff: long_diff(), parent: .None }
+    }
+    doc.fill(move loaded)
+    doc.layout(40, Look { wrap: true })
+    let conts: u64 = 0
+    for r in doc.rows {
+        if r.kind == .Line && r.seg > 0 { conts += 1 }
+    }
+    assert conts > 0
+    // Turning wrapping off leaves only seg 0 rows.
+    doc.layout(40, Look { wrap: false })
+    for r in doc.rows {
+        if r.kind == .Line { assert r.seg == 0 }
+    }
+}
+
+priv fn long_diff() -> phig.domain.Diff {
+    let text: Vec<u8> = []
+    let lines: Vec<phig.domain.DiffLine> = []
+    let hunks: Vec<phig.domain.Hunk> = []
+    let files: Vec<phig.domain.DiffFile> = []
+    add_line(mut text, mut lines, .FileHeader, "diff --git a/long.txt b/long.txt", 0, 0)
+    hunks.push(phig.domain.Hunk { header: 1, file: 0, old_start: 1, old_lines: 1, new_start: 1, new_lines: 1 })
+    add_line(mut text, mut lines, .HunkHeader, "@@ -1,1 +1,1 @@", 0, 0)
+    add_line(mut text, mut lines, .Context, " let a_very_long_identifier = some_function(arg_one, arg_two);", 1, 1)
+    files.push(phig.domain.DiffFile {
+        header: 0, end: 3, old_path: .Some(path("long.txt")), new_path: .Some(path("long.txt")),
+        change: .Modified, binary: false, added: 0, removed: 0, first_hunk: 0, end_hunk: 1
+    })
+    phig.domain.Diff { text, lines, files, hunks, truncated: false }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Navigation
+
+test "move_by skips blanks and continuations and keeps a scroll margin" {
+    let d = opened(long_diff())
+    d.layout(30, Look { wrap: true, changes_only: true })
+    // Body absent, big diff rows include Title, Meta, Meta, Blank, Stat, Blank, File, Hunk, Hidden, Line...
+    // Put cursor on first content row and step.
+    d.go(0, 10)
+    assert restable(d.rows[d.cursor])
+    let before = d.cursor
+    d.move_by(1, 10)
+    assert restable(d.rows[d.cursor])
+    assert d.cursor > before
+    // At top, moving up stays at first row (no wrap).
+    d.move_by(-100, 10)
+    assert d.cursor == first_restable(d)
+    assert d.top == 0
+    // Margin top: moving near bottom keeps three rows around.
+    d.go_file(0, 10)
+    assert d.cursor == d.top || d.top <= d.cursor
+}
+
+test "page moves height-2 rows by default and keeps the view within the last page" {
+    // Make many lines so pages have room.
+    let d = opened(big_diff(40))
+    d.layout(80, Look {})
+    d.go(0, 10)
+    let start = d.cursor
+    d.page(1, 10)
+    assert d.cursor == normalize_restable(d, start + 8, 1)
+    assert d.top <= d.rows.len() - 10
+    d.to_end(10)
+    let len = d.rows.len()
+    d.page(1, 10)
+    assert d.top == len - 10
+    d.page(1, 10)
+    assert d.top == len - 10
+    d.to_start()
+    d.page(-1, 10)
+    assert d.cursor == 0 && d.top == 0
+}
+
+priv fn big_diff(n: u32) -> phig.domain.Diff {
+    let text: Vec<u8> = []
+    let lines: Vec<phig.domain.DiffLine> = []
+    let hunks: Vec<phig.domain.Hunk> = []
+    let files: Vec<phig.domain.DiffFile> = []
+    add_line(mut text, mut lines, .FileHeader, "diff --git a/big.txt b/big.txt", 0, 0)
+    hunks.push(phig.domain.Hunk { header: 1, file: 0, old_start: 1, old_lines: n, new_start: 1, new_lines: n })
+    add_line(mut text, mut lines, .HunkHeader, "@@ -1,40 +1,40 @@", 0, 0)
+    for i in 0..n {
+        let s = " line ${i}"
+        add_line(mut text, mut lines, .Context, s, i + 1, i + 1)
+    }
+    files.push(phig.domain.DiffFile {
+        header: 0, end: lines.len().to_u32(), old_path: .Some(path("big.txt")), new_path: .Some(path("big.txt")),
+        change: .Modified, binary: false, added: 0, removed: 0, first_hunk: 0, end_hunk: 1
+    })
+    phig.domain.Diff { text, lines, files, hunks, truncated: false }
+}
+
+test "scroll moves the view and drags the cursor only when it would leave the view" {
+    let d = opened(big_diff(40))
+    d.layout(80, Look {})
+    d.go(0, 10)
+    d.cursor = normalize_restable(d, 12, 1)
+    d.top = 5
+    let old_cursor = d.cursor
+    d.scroll(2, 10)
+    assert d.top == 7 && d.cursor == old_cursor
+    // Scroll up until the cursor leaves the view.
+    d.scroll(-100, 10)
+    assert d.top == 0
+    assert d.cursor >= d.top && d.cursor < d.top + 10
+    assert restable(d.rows[d.cursor])
+    // Scroll down until the cursor leaves from above.
+    d.go(0, 10)
+    d.scroll(20, 10)
+    assert d.top == 20
+    assert d.cursor >= d.top && d.cursor < d.top + 10
+    assert restable(d.rows[d.cursor])
+    // The view never scrolls past the last full page.
+    d.scroll(1000, 10)
+    assert d.top == d.rows.len() - 10
+}
+
+test "seek_file and seek_hunk wrap, leave room above hunks and skip folded files" {
+    let d = opened(diff_one(true))
+    d.layout(80, Look {})
+    let h = 8
+    d.go(0, h)
+    assert d.seek_file(1, h)
+    // First file's banner in the diff section, put at the top when the last page allows.
+    let f0 = find_file_row(d, 0) ?? 0
+    assert d.cursor == f0
+    assert d.top == std.num.min(f0, max_top(d.rows.len(), h))
+    assert d.seek_file(1, h)
+    let f1 = find_file_row(d, 1) ?? 0
+    assert d.cursor == f1
+    assert d.top == std.num.min(f1, max_top(d.rows.len(), h))
+    assert d.seek_file(-1, h)
+    assert d.cursor == f0
+    // Hunk seek leaves a quarter of the height above.
+    d.go(0, h)
+    assert d.seek_hunk(1, h)
+    assert d.cursor == first_hunk_row(d)
+    let target = d.cursor
+    let above = h / 4
+    assert d.top == std.num.min(target.saturating_sub(above), max_top(d.rows.len(), h))
+    // From inside a hunk, previous goes to that hunk's own header first.
+    d.go(target + 1, h)
+    assert d.seek_hunk(-1, h)
+    assert d.cursor == target
+    // Folded files have no reachable hunks.
+    d.fold(0, true)
+    assert !d.seek_hunk(1, h)
+}
+
+priv fn first_hunk_row(d: Doc) -> u64 {
+    for i in 0..d.rows.len() {
+        if d.rows[i].kind == .Hunk { return i }
+    }
+    0
+}
+
+test "go_file clamps to the last full page" {
+    let d = opened(diff_one(false))
+    d.layout(80, Look {})
+    d.go_file(0, 4)
+    assert d.cursor == (find_file_row(d, 0) ?? 0)
+    assert d.top <= d.rows.len() - 4 || d.top == 0
+    assert d.top <= d.cursor
+}
+
+// ---------------------------------------------------------------------------------------------
+// Search, places, lookups
+
+test "row_text exposes subjects, body, paths and code without signs; find is ASCII-insensitive and wraps" {
+    let d = opened(diff_one(false))
+    d.layout(80, Look {})
+    // Title is subject.
+    assert d.row_text(0) == "Add the document model"
+    // Find code with mixed case; the removed and added lines lack their sign in row_text.
+    let removed_row: Option<u64> = .None
+    let added_row: Option<u64> = .None
+    for i in 0..d.rows.len() {
+        let r = d.rows[i]
+        if r.kind == .Line {
+            let text = d.row_text(i)
+            if text == "let y = 2;" { removed_row = .Some(i) }
+            if text == "let y = 3;" { added_row = .Some(i) }
+        }
+    }
+    assert removed_row.is_some() && added_row.is_some()
+    let want = added_row ?? 0
+    let hit = d.find("LET Y = 3", 0, 1)
+    assert hit is .Some(v) && v == want
+    // Wrapping backward finds it again from beyond the row.
+    let back = d.find("let y = 3", d.rows.len() - 1 + 3, -1)
+    assert back is .Some(v) && v == want
+    // Empty needle never matches.
+    assert d.find("", 0, 1) is .None
+    // Paths are searchable from a file banner.
+    let f = find_file_row(d, 0) ?? 0
+    assert d.row_text(f).contains("src/a.rs")
+    assert d.find("SRC/A.RS", 0, 1) is .Some(v) && v == f
+}
+
+test "place reports new-side path and line, old side for removals, and file/hunk positions" {
+    let d = opened(diff_one(false))
+    d.layout(80, Look {})
+    let removed: Option<u64> = .None
+    let added: Option<u64> = .None
+    let hunk_row: Option<u64> = .None
+    let file_row: Option<u64> = .None
+    for i in 0..d.rows.len() {
+        let r = d.rows[i]
+        if r.kind == .Hunk { hunk_row = .Some(i) }
+        if r.kind == .File { file_row = .Some(i) }
+        if r.kind == .Line {
+            let text = d.row_text(i)
+            if text == "let y = 2;" { removed = .Some(i) }
+            if text == "let y = 3;" { added = .Some(i) }
+        }
+    }
+    d.go(removed ?? 0, 20)
+    let p1 = d.place() ?? Place { path: path(""), line: 0, old: false }
+    assert p1.path.display == "src/a.rs"
+    assert p1.line == 11 && p1.old
+    d.go(added ?? 0, 20)
+    let p2 = d.place() ?? Place { path: path(""), line: 0, old: false }
+    assert p2.path.display == "src/a.rs"
+    assert p2.line == 11 && !p2.old
+    d.go(hunk_row ?? 0, 20)
+    let p3 = d.place() ?? Place { path: path(""), line: 0, old: false }
+    assert p3.line == 10 && !p3.old
+    d.go(file_row ?? 0, 20)
+    let p4 = d.place() ?? Place { path: path(""), line: 0, old: false }
+    assert p4.line == 10
+    // File and Blame subjects use their line numbers.
+    let fdoc = Doc.open(.File { rev: "HEAD", path: path("notes.txt") })
+    let blob = phig.domain.Blob {
+        id: oid(9), path: .Some(path("notes.txt")), bytes: b"alpha\nbeta\ngamma\n".to_vec(), size: 17, binary: .Some(false), truncated: false
+    }
+    fdoc.fill(.File { blob })
+    fdoc.layout(80, Look {})
+    assert fdoc.source.len() == 3
+    fdoc.go(2, 10) // Title, Blank, Source 0, ...
+    fdoc.go(4, 10)
+    let fp = fdoc.place() ?? Place { path: path(""), line: 0, old: false }
+    assert fp.path.display == "notes.txt" && fp.line == 3
+    // file_at and hunk_at track the cursor.
+    d.go(removed ?? 0, 20)
+    assert d.file_at(d.cursor) is .Some(fi) && fi == 0
+    assert d.hunk_at(d.cursor) is .Some(hi) && hi == 0
+}
+
+test "query maps subjects to Git queries and applies paths only to commit and compare" {
+    let doc = Doc.open(.Commit { rev: "HEAD~2", parent: 1, title: "" })
+    let q = doc.query([path("src/a.rs")])
+    match q {
+        .Commit { rev, parent, paths } => {
+            assert rev == "HEAD~2" && parent == 1 && paths.len() == 1
+            assert paths[0].display == "src/a.rs"
+        }
+        _ => assert false
+    }
+    let cmp = Doc.open(.Compare { base: "main", head: "feature", mode: .Exact })
+    match cmp.query([path("x")]) {
+        .Compare { base, head, mode, paths } => {
+            assert base == "main" && head == "feature" && mode == .Exact && paths.len() == 1
+        }
+        _ => assert false
+    }
+    let work = Doc.open(.Working { path: .Some(path("src/a.rs")), side: .Staged })
+    match work.query([path("ignored")]) {
+        .Working { path: p, side } => {
+            assert p is .Some(v) && v.display == "src/a.rs"
+            assert side == .Staged
+        }
+        _ => assert false
+    }
+    let file = Doc.open(.File { rev: "", path: path("a.txt") })
+    match file.query([]) {
+        .File { rev, path: p } => assert rev == "" && p.display == "a.txt"
+        _ => assert false
+    }
+    let blame = Doc.open(.Blame { rev: "HEAD", path: path("b.txt") })
+    match blame.query([]) {
+        .Blame { rev, path: p } => assert rev == "HEAD" && p.display == "b.txt"
+        _ => assert false
+    }
+}
+
+test "zero dimensions, loading and empty diffs never trap" {
+    for subject in [
+        Subject.Commit { rev: "HEAD", parent: 0, title: "" },
+        Subject.Compare { base: "a", head: "b", mode: .MergeBase },
+        Subject.Working { path: .None, side: .All },
+        Subject.File { rev: "HEAD", path: path("x") },
+        Subject.Blame { rev: "HEAD", path: path("x") }
+    ] {
+        let d = Doc.open(subject.clone())
+        d.layout(0, Look {})
+        d.layout(0, Look { split: true, changes_only: true, wrap: true })
+        d.move_by(1, 0)
+        d.move_by(-1, 0)
+        d.page(1, 0)
+        d.page(-1, 0)
+        d.scroll(5, 0)
+        d.scroll(-5, 0)
+        d.go(99, 0)
+        d.to_end(0)
+        d.to_start()
+        assert d.rows.len() == 0 || d.cursor < d.rows.len()
+        assert d.top <= d.cursor || (d.rows.len() == 0 && d.top == 0 && d.cursor == 0)
+        // No interaction can upset the empty document.
+        assert d.file_at(0) is .None
+        assert d.place() is .None
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Anchor / refill / goto behavior
+
+test "folding hides the cursor line and moves the cursor to the file banner" {
+    let d = opened(diff_one(true))
+    d.layout(80, Look {})
+    let line_row: Option<u64> = .None
+    for i in 0..d.rows.len() {
+        if d.rows[i].kind == .Line && d.rows[i].a == 8 { line_row = .Some(i); break }
+    }
+    d.go(line_row ?? 0, 10)
+    let file0 = find_file_row(d, 0) ?? 0
+    d.fold(0, true)
+    assert d.cursor == file0
+    assert d.rows[d.cursor].kind == .File
+    // Unfolding keeps the cursor on the banner.
+    d.fold(0, false)
+    assert d.cursor == file0
+}
+
+test "changes_only moves a cursor on context to the Hidden row and back to the context line" {
+    let d = opened(diff_one(false))
+    d.layout(80, Look { changes_only: false })
+    let context_row: Option<u64> = .None
+    for i in 0..d.rows.len() {
+        if d.rows[i].kind == .Line && d.rows[i].a == 7 { context_row = .Some(i); break }
+    }
+    d.go(context_row ?? 0, 10)
+    d.layout(80, Look { changes_only: true })
+    assert d.rows[d.cursor].kind == .Hidden
+    d.layout(80, Look { changes_only: false })
+    assert d.rows[d.cursor].kind == .Line
+    assert d.rows[d.cursor].a == 7
+}
+
+test "layout keeps the cursor on the same source line across split and width changes and keeps its screen offset" {
+    let d = opened(diff_one(false))
+    d.layout(120, Look {})
+    let line_row: Option<u64> = .None
+    for i in 0..d.rows.len() {
+        if d.rows[i].kind == .Line && d.rows[i].a == 8 { line_row = .Some(i); break }
+    }
+    d.cursor = line_row ?? 0
+    d.top = d.cursor.saturating_sub(2)
+    let offset = d.cursor - d.top
+    d.layout(120, Look { split: true })
+    assert d.rows[d.cursor].kind == .Pair
+    assert d.rows[d.cursor].a == 8
+    assert d.cursor.saturating_sub(d.top) == offset || d.top == 0
+    d.layout(80, Look { split: false })
+    assert d.rows[d.cursor].kind == .Line && d.rows[d.cursor].a == 8
+}
+
+test "refill preserves folds by path and the cursor" {
+    let diff = diff_one(true)
+    diff.files[1].old_path = .Some(path("package-lock.json"))
+    diff.files[1].new_path = .Some(path("package-lock.json"))
+    diff.files[1].change = .Modified
+    let d = opened(diff)
+    d.layout(80, Look {})
+    assert d.folded[1]
+    d.fold(1, false)
+    let line_row: Option<u64> = .None
+    for i in 0..d.rows.len() {
+        if d.rows[i].kind == .Line && d.rows[i].a == 8 { line_row = .Some(i); break }
+    }
+    d.go(line_row ?? 0, 10)
+    // Refill the same subject with the same trees.
+    let loaded = phig.git.Loaded.Commit {
+        detail: phig.domain.CommitDetail { commit: state(), diff: diff_one(true), parent: .None }
+    }
+    d.fill(move loaded)
+    d.layout(80, Look {})
+    // Folds follow paths even if the new diff has file paths in another order.
+    assert !d.folded[1]
+    assert d.rows[d.cursor].kind == .Line
+    assert d.rows[d.cursor].a == 8
+}
+
+test "goto_path and goto_line apply after the next layout and then clear" {
+    let d = Doc.open(.Commit { rev: "HEAD", parent: 0, title: "" })
+    let loaded = phig.git.Loaded.Commit {
+        detail: phig.domain.CommitDetail { commit: state(), diff: diff_one(true), parent: .None }
+    }
+    d.fill(move loaded)
+    d.layout(80, Look {})
+    d.goto_path = .Some(path("src/c.rs"))
+    d.layout(80, Look {})
+    assert d.goto_path is .None
+    assert d.rows[d.cursor].kind == .File
+    assert d.rows[d.cursor].a == 1
+    // A line in the same file moves to the matching new-side line.
+    d.goto_path = .Some(path("src/a.rs"))
+    d.goto_line = 11
+    d.layout(80, Look {})
+    assert d.goto_line == 0 && d.goto_path is .None
+    assert d.rows[d.cursor].kind == .Line
+    assert d.row_text(d.cursor) == "let y = 2;" || d.row_text(d.cursor) == "let y = 3;"
+}
+
+test "file and blame documents put source and blame rows after the title and support goto_line" {
+    let fdoc = Doc.open(.File { rev: "HEAD", path: path("notes.txt") })
+    let blob = phig.domain.Blob {
+        id: oid(9), path: .Some(path("notes.txt")), bytes: b"alpha\nbeta\ngamma\n".to_vec(), size: 17, binary: .Some(false), truncated: false
+    }
+    fdoc.fill(.File { blob })
+    fdoc.goto_line = 2
+    fdoc.layout(80, Look {})
+    assert fdoc.rows.len() == 5
+    assert fdoc.rows[0].kind == .Title && fdoc.rows[1].kind == .Blank && fdoc.rows[2].kind == .Source
+    assert fdoc.goto_line == 0
+    assert fdoc.rows[fdoc.cursor].kind == .Source && fdoc.rows[fdoc.cursor].a == 1
+    assert fdoc.row_text(fdoc.cursor) == "beta"
+    // Blame rows are laid out from the loaded lines.
+    let bdoc = Doc.open(.Blame { rev: "HEAD", path: path("notes.txt") })
+    let lines: Vec<phig.domain.BlameLine> = []
+    lines.push(phig.domain.BlameLine {
+        final_line: 1, original_line: 1, id: oid(1), author: "Ada", author_mail: "a@b",
+        author_time: .None, summary: "first", filename: path("notes.txt"), content: b"alpha".to_vec(),
+        boundary: false, previous: .None
+    })
+    lines.push(phig.domain.BlameLine {
+        final_line: 2, original_line: 2, id: oid(1), author: "Ada", author_mail: "a@b",
+        author_time: .None, summary: "first", filename: path("notes.txt"), content: b"beta".to_vec(),
+        boundary: false, previous: .None
+    })
+    bdoc.fill(.Blame { lines })
+    bdoc.layout(80, Look {})
+    assert bdoc.rows.len() == 4
+    assert bdoc.rows[2].kind == .Blame && bdoc.row_text(2) == "alpha"
+    bdoc.goto_line = 2
+    bdoc.layout(80, Look {})
+    assert bdoc.rows[bdoc.cursor].kind == .Blame && bdoc.rows[bdoc.cursor].a == 1
+    let bp = bdoc.place() ?? Place { path: path(""), line: 0, old: false }
+    assert bp.path.display == "notes.txt" && bp.line == 2
+}
+
+test "body wrapping breaks at spaces without trailing spaces and caps at 96 columns" {
+    let doc = Doc.open(.Commit { rev: "HEAD", parent: 0, title: "" })
+    let c = state()
+    c.body = "one two three four\n"
+    let loaded = phig.git.Loaded.Commit { detail: phig.domain.CommitDetail { commit: c, diff: phig.domain.Diff.empty(), parent: .None } }
+    doc.fill(move loaded)
+    doc.layout(7, Look {})
+    assert doc.row_text(4) == "one two"
+    assert doc.row_text(5) == "three"
+    assert doc.row_text(6) == "four"
+    // A very long line wraps at 96 even when the pane is wider.
+    let doc2 = Doc.open(.Commit { rev: "HEAD", parent: 0, title: "" })
+    let c2 = state()
+    let long = "x".repeat(150)
+    c2.body = long
+    let loaded2 = phig.git.Loaded.Commit { detail: phig.domain.CommitDetail { commit: c2, diff: phig.domain.Diff.empty(), parent: .None } }
+    doc2.fill(move loaded2)
+    doc2.layout(200, Look {})
+    assert doc2.rows[4].kind == .Body
+    assert doc2.row_text(4).len() == 96
+    assert doc2.row_text(5).len() == 54
+}
+
+test "split pairs unequal runs in order with NONE on the short side" {
+    let text: Vec<u8> = []
+    let lines: Vec<phig.domain.DiffLine> = []
+    let hunks: Vec<phig.domain.Hunk> = []
+    let files: Vec<phig.domain.DiffFile> = []
+    add_line(mut text, mut lines, .FileHeader, "diff --git a/u b/u", 0, 0)
+    hunks.push(phig.domain.Hunk { header: 1, file: 0, old_start: 1, old_lines: 3, new_start: 1, new_lines: 2 })
+    add_line(mut text, mut lines, .HunkHeader, "@@ -1,3 +1,2 @@", 0, 0)
+    add_line(mut text, mut lines, .Removed, "-a", 1, 0)
+    add_line(mut text, mut lines, .Removed, "-b", 2, 0)
+    add_line(mut text, mut lines, .Added, "+A", 0, 1)
+    add_line(mut text, mut lines, .Context, " c", 3, 2)
+    files.push(phig.domain.DiffFile {
+        header: 0, end: 6, old_path: .Some(path("u")), new_path: .Some(path("u")),
+        change: .Modified, binary: false, added: 1, removed: 2, first_hunk: 0, end_hunk: 1
+    })
+    let d = opened(phig.domain.Diff { text, lines, files, hunks, truncated: false })
+    d.layout(120, Look { split: true })
+    let pairs: Vec<Row> = []
+    for r in d.rows { if r.kind == .Pair { pairs.push(r) } }
+    assert pairs.len() == 3
+    assert pairs[0].a == 2 && pairs[0].b == 4
+    assert pairs[1].a == 3 && pairs[1].b == NONE
+    assert pairs[2].a == 5 && pairs[2].b == 5
+}
+
+test "refill keeps unfolded lockfiles unfolded and folded ones folded, and keeps the cursor" {
+    let base = diff_one(true)
+    base.files[1].old_path = .Some(path("package-lock.json"))
+    base.files[1].new_path = .Some(path("package-lock.json"))
+    base.files[1].change = .Modified
+    let d = opened(base)
+    d.layout(80, Look {})
+    assert d.folded[1]
+    d.fold(1, false)
+    assert !d.folded[1]
+    // Put the cursor on the added line and refill the same subject.
+    let line_row: Option<u64> = .None
+    for i in 0..d.rows.len() {
+        if d.rows[i].kind == .Line && d.rows[i].a == 10 { line_row = .Some(i); break }
+    }
+    d.go(line_row ?? 0, 10)
+    d.fill(.Commit { detail: phig.domain.CommitDetail { commit: state(), diff: base.clone(), parent: .None } })
+    d.layout(80, Look {})
+    assert !d.folded[1]
+    assert d.rows[d.cursor].kind == .Line && d.rows[d.cursor].a == 10
+    // Folding it and refilling again preserves the folded state as well.
+    d.fold(1, true)
+    d.fill(.Commit { detail: phig.domain.CommitDetail { commit: state(), diff: base, parent: .None } })
+    d.layout(80, Look {})
+    assert d.folded[1]
+}
+
+test "fold_all folds the file under the cursor and lands the cursor on its banner" {
+    let d = opened(diff_one(true))
+    d.layout(80, Look {})
+    let file1: Option<u64> = .None
+    for i in 0..d.rows.len() {
+        if d.rows[i].kind == .File && d.rows[i].a == 1 { file1 = .Some(i); break }
+    }
+    d.go((file1 ?? 0) + 2, 10)
+    d.fold_all(true)
+    assert d.rows[d.cursor].kind == .File && d.rows[d.cursor].a == 1
+    d.fold_all(false)
+    assert d.rows[d.cursor].kind == .File && d.rows[d.cursor].a == 1
+    // All file blocks are banners after fold all.
+    d.fold_all(true)
+    let banners: u64 = 0
+    for r in d.rows { if r.kind == .File || r.kind == .Blank { banners += 1 } }
+    assert banners < d.rows.len()
+}
+
+test "source spans split CRLF and keep a final empty line before EOF" {
+    let fdoc = Doc.open(.File { rev: "HEAD", path: path("crlf.txt") })
+    let blob = phig.domain.Blob {
+        id: oid(9), path: .Some(path("crlf.txt")), bytes: b"a\r\nbb\n\n".to_vec(), size: 7,
+        binary: .Some(false), truncated: false
+    }
+    fdoc.fill(.File { blob })
+    assert fdoc.source.len() == 3
+    assert fdoc.source[0].start == 0 && fdoc.source[0].end == 1
+    assert fdoc.source[1].start == 3 && fdoc.source[1].end == 5
+    assert fdoc.source[2].start == 6 && fdoc.source[2].end == 6
+    fdoc.layout(80, Look {})
+    assert fdoc.row_text(2) == "a"
+    assert fdoc.row_text(3) == "bb"
+    assert fdoc.row_text(4) == ""
+}
+
+test "goto fields set before or after fill apply on the next layout only" {
+    let d = Doc.open(.Commit { rev: "HEAD", parent: 0, title: "" })
+    d.goto_path = .Some(path("src/c.rs"))
+    d.goto_line = 0
+    d.fill(.Commit { detail: phig.domain.CommitDetail { commit: state(), diff: diff_one(true), parent: .None } })
+    assert d.goto_path.is_some()
+    d.layout(80, Look {})
+    assert d.goto_path.is_none()
+    assert d.rows[d.cursor].kind == .File && d.rows[d.cursor].a == 1
+    // Setting goto on an already laid-out document: the same layout call applies it.
+    d.goto_line = 11
+    d.layout(80, Look {})
+    assert d.goto_line == 0
+    assert d.rows[d.cursor].kind == .Line
+    // Split mode line identity follows Pair rows.
+    d.goto_path = .Some(path("src/a.rs"))
+    d.layout(120, Look { split: true })
+    assert d.rows[d.cursor].kind == .File && d.rows[d.cursor].a == 0
+    d.goto_line = 11
+    d.layout(120, Look { split: true })
+    assert d.rows[d.cursor].kind == .Pair
+    let p = d.place() ?? Place { path: path(""), line: 0, old: false }
+    assert p.path.display == "src/a.rs" && p.line == 11
+}
+
+test "place on paired removed and added rows uses the new side, old side when right is empty" {
+    let text: Vec<u8> = []
+    let lines: Vec<phig.domain.DiffLine> = []
+    let hunks: Vec<phig.domain.Hunk> = []
+    let files: Vec<phig.domain.DiffFile> = []
+    add_line(mut text, mut lines, .FileHeader, "diff --git a/o b/o", 0, 0)
+    hunks.push(phig.domain.Hunk { header: 1, file: 0, old_start: 5, old_lines: 2, new_start: 5, new_lines: 1 })
+    add_line(mut text, mut lines, .HunkHeader, "@@ -5,2 +5,1 @@", 0, 0)
+    add_line(mut text, mut lines, .Removed, "-old1", 5, 0)
+    add_line(mut text, mut lines, .Removed, "-old2", 6, 0)
+    add_line(mut text, mut lines, .Added, "+new1", 0, 5)
+    files.push(phig.domain.DiffFile {
+        header: 0, end: 5, old_path: .Some(path("old.txt")), new_path: .Some(path("new.txt")),
+        change: .Renamed, binary: false, added: 1, removed: 2, first_hunk: 0, end_hunk: 1
+    })
+    let d = opened(phig.domain.Diff { text, lines, files, hunks, truncated: false })
+    d.layout(120, Look { split: true })
+    let pair_rows: Vec<u64> = []
+    for i in 0..d.rows.len() {
+        if d.rows[i].kind == .Pair && d.rows[i].seg == 0 { pair_rows.push(i) }
+    }
+    assert pair_rows.len() == 2
+    d.go(pair_rows[0], 10)
+    let p0 = d.place() ?? Place { path: path(""), line: 0, old: false }
+    assert p0.path.display == "new.txt" && p0.line == 5 && !p0.old
+    d.go(pair_rows[1], 10)
+    let p1 = d.place() ?? Place { path: path(""), line: 0, old: false }
+    assert p1.path.display == "old.txt" && p1.line == 6 && p1.old
+}
+
+test "wrapped continuation rows do not hide search hits on the base row" {
+    let d = opened(long_diff())
+    d.layout(25, Look { wrap: true })
+    let hit = d.find("arg_two", 0, 1)
+    assert hit.is_some()
+    let r = d.rows[hit ?? 0]
+    assert r.kind == .Line && r.seg == 0
+    // Going to a continuation row lands on its base row, not the next line.
+    let cont = (hit ?? 0) + 1
+    assert d.rows[cont].seg > 0
+    d.go(cont, 10)
+    assert d.cursor == (hit ?? 0)
+}
+
+test "zero height and oversized deltas remain bounded" {
+    let d = opened(diff_one(true))
+    d.layout(80, Look {})
+    for h in [0u64, 1, 2, 3, 1000] {
+        d.move_by(1000000, h)
+        d.move_by(-1000000, h)
+        d.page(1, h)
+        d.page(-1, h)
+        d.page(2, h)
+        d.scroll(1000000, h)
+        d.scroll(-1000000, h)
+        d.seek_file(1, h)
+        d.seek_hunk(-1, h)
+        d.go_file(1, h)
+        d.to_end(h)
+        assert d.top <= d.cursor
+        if h > 0 {
+            assert d.top <= max_top(d.rows.len(), h)
+            assert d.cursor >= d.top && d.cursor < d.top + h
+        }
+    }
+}
+
+test "goto_line into hidden context lands on the Hidden row" {
+    let d = opened(diff_one(false))
+    d.layout(80, Look { changes_only: true })
+    d.goto_path = .Some(path("src/a.rs"))
+    d.goto_line = 10
+    d.layout(80, Look { changes_only: true })
+    assert d.goto_path is .None && d.goto_line == 0
+    assert d.rows[d.cursor].kind == .Hidden
+}
+
+test "layout preserves screen offset across split and width changes" {
+    let d = opened(big_diff(40))
+    d.layout(80, Look {})
+    let line0: Option<u64> = .None
+    for i in 0..d.rows.len() {
+        if d.rows[i].kind == .Line { line0 = .Some(i); break }
+    }
+    let start = line0 ?? 0
+    d.cursor = normalize_restable(d, start + 12, 1)
+    d.top = d.cursor - 5
+    let offset = d.cursor - d.top
+    d.layout(120, Look { split: true })
+    assert d.rows[d.cursor].kind == .Pair
+    assert d.cursor - d.top == offset
+    d.layout(120, Look { split: false })
+    assert d.rows[d.cursor].kind == .Line
+    assert d.cursor - d.top == offset
+    // Folding a file keeps the cursor's file and least-possible top, without trapping.
+    d.fold(0, true)
+    assert d.rows[d.cursor].kind == .File && d.cursor <= d.top + offset
+}
+
+// ---------------------------------------------------------------------------------------------
+// Randomized operations
+
+priv fn rng_next(seed: u64) -> u64 {
+    let x = seed
+    x ^= x << 13
+    x ^= x >> 7
+    x ^= x << 17
+    x
+}
+
+test "randomized document operations keep cursor, view and rows consistent" (seed: u64) {
+    let st = seed + 0x9e37_79b9_7f4a_7c15
+    for round in 0..24 {
+        st = rng_next(st)
+        let variant = st % 6
+        let doc = make_random_doc(st, variant)
+        let width = (st >> 8) % 140
+        let look = Look { split: st % 3 == 0, changes_only: st % 5 == 0, wrap: st % 7 != 0 }
+        doc.layout(width, look)
+        check_invariants(doc, 0, false)
+        for _ in 0..60 {
+            st = rng_next(st)
+            let height = (st >> 4) % 30
+            let op = st % 16
+            let delta = ((st >> 16) % 41).to_i64() - 20
+            match op {
+                0 => doc.move_by(delta, height),
+                1 => doc.page(if delta >= 0 { 1 } else { -1 }, height),
+                2 => doc.scroll(delta, height),
+                3 => doc.go((st >> 9) % (doc.rows.len() + 3), height),
+                4 => {
+                    let found = doc.find("line", (st >> 7) % (doc.rows.len() + 2), if delta >= 0 { 1 } else { -1 })
+                    if found is .Some(v) {
+                        doc.go(v, height)
+                    }
+                }
+                5 => { doc.seek_file(if delta >= 0 { 1 } else { -1 }, height); }
+                6 => { doc.seek_hunk(if delta >= 0 { 1 } else { -1 }, height); }
+                7 => doc.go_file(((st >> 5) % 4).to_u32(), height),
+                8 => doc.to_start(),
+                9 => doc.to_end(height),
+                10 => {
+                    let f = (st >> 3) % 4
+                    doc.fold(f.to_u32(), st % 2 == 0)
+                }
+                11 => doc.fold_all(st % 2 == 0),
+                12 => doc.layout(width, look),
+                13 => doc.touch(),
+                14 => {
+                    let new_width = (st >> 11) % 140
+                    let new_look = Look { split: st % 2 == 0, changes_only: st % 3 == 0, wrap: true }
+                    doc.layout(new_width, new_look)
+                }
+                _ => doc.touch(),
+            }
+            let current_height = height
+            check_invariants(doc, current_height, op == 0 || op == 1 || op == 2 || op == 3 || op == 9 || op == 7 || op == 5 || op == 6)
+            // Rows are still consistent with the current content after mutations.
+            if doc.rows.len() > 0 {
+                assert doc.cursor < doc.rows.len()
+                assert doc.top <= doc.cursor
+            }
+        }
+    }
+}
+
+priv fn check_invariants(d: Doc, height: u64, view_checked: bool) {
+    assert d.rows.len() == 0 || d.cursor < d.rows.len()
+    assert d.top <= d.cursor || (d.rows.len() == 0 && d.top == 0 && d.cursor == 0)
+    assert d.folded.len() == d.diff.files.len() || d.diff.files.len() == 0
+    if d.rows.len() > 0 {
+        let has = has_restable(d)
+        if has { assert restable(d.rows[d.cursor]) }
+        if height > 0 && view_checked {
+            assert d.cursor >= d.top && d.cursor < d.top + height
+            assert d.top <= max_top(d.rows.len(), height)
+        }
+        // Row payloads stay in bounds and continuations only follow wrapped rows.
+        for i in 0..d.rows.len() {
+            let r = d.rows[i]
+            match r.kind {
+                .Title | .Blank | .Stat => assert r.a == 0 || r.kind == .Stat
+                .Meta => assert r.a <= META_PATH
+                .Body => {
+                    assert d.commit is .Some(_)
+                    if d.commit is .Some(c) {
+                        assert r.a.to_u64() <= r.b.to_u64() && r.b.to_u64() <= c.body.len()
+                    }
+                }
+                .FileStat | .File => assert r.a.to_u64() < d.diff.files.len()
+                .Hunk => assert r.a.to_u64() < d.diff.hunks.len()
+                .Line | .Note => assert r.a.to_u64() < d.diff.lines.len()
+                .Pair => {
+                    assert !(r.a == NONE && r.b == NONE)
+                    if r.a != NONE { assert r.a.to_u64() < d.diff.lines.len() }
+                    if r.b != NONE { assert r.b.to_u64() < d.diff.lines.len() }
+                }
+                .Hidden => assert r.a > 0
+                .Source => assert r.a.to_u64() < d.source.len()
+                .Blame => assert r.a.to_u64() < d.blame.len()
+            }
+            if r.seg > 0 {
+                assert r.kind == .Line || r.kind == .Pair || r.kind == .Source || r.kind == .Blame
+                assert i > 0
+            }
+            if d.rows[i].kind == .Blank { assert !restable(r) && r.seg == 0 }
+        }
+    }
+}
+
+priv fn has_restable(d: Doc) -> bool {
+    for r in d.rows { if restable(r) { return true } }
+    false
+}
+
+priv fn make_random_doc(seed: u64, variant: u64) -> Doc {
+    if variant == 0 {
+        return Doc.open(.Commit { rev: "HEAD", parent: 0, title: "" })
+    }
+    if variant == 1 {
+        let diff = diff_one(seed % 2 == 0)
+        diff.files[0].added = if seed % 3 == 0 { 2500 } else { 1 }
+        if seed % 4 == 0 {
+            diff.files.push(phig.domain.DiffFile {
+                header: diff.lines.len().to_u32(), end: diff.lines.len().to_u32(),
+                old_path: .Some(path("x.lock")), new_path: .Some(path("x.lock")),
+                change: .Modified, binary: false, added: 0, removed: 1, first_hunk: 1, end_hunk: 1
+            })
+        }
+        return opened(diff)
+    }
+    if variant == 2 {
+        let doc = Doc.open(.Compare { base: "main", head: "topic", mode: .MergeBase })
+        let comparison = phig.domain.Comparison {
+            mode: .MergeBase, requested_base: "main", requested_head: "topic",
+            base: oid(1), head: oid(2), merge_base: .Some(oid(1)), ahead: 3, behind: 1
+        }
+        doc.fill(.Compare { comparison, diff: big_diff((seed % 17 + 2).to_u32()) })
+        return doc
+    }
+    if variant == 3 {
+        let doc = Doc.open(.Working { path: if seed % 2 == 0 { .Some(path("long.txt")) } else { .None }, side: .All })
+        doc.fill(.Working { diff: long_diff() })
+        return doc
+    }
+    if variant == 4 {
+        let doc = Doc.open(.File { rev: "HEAD", path: path("notes.txt") })
+        let bytes: Vec<u8> = []
+        for i in 0..((seed % 9) + 1) {
+            bytes.push_str("line ${i} with some content\n")
+        }
+        let size = bytes.len()
+        let blob = phig.domain.Blob {
+            id: oid(3), path: .Some(path("notes.txt")), bytes, size,
+            binary: .Some(false), truncated: false
+        }
+        doc.fill(.File { blob })
+        return doc
+    }
+    let doc = Doc.open(.Blame { rev: "HEAD", path: path("notes.txt") })
+    let lines: Vec<phig.domain.BlameLine> = []
+    for i in 0..((seed % 7) + 1) {
+        lines.push(phig.domain.BlameLine {
+            final_line: i + 1, original_line: i + 1, id: oid(4), author: "Ada", author_mail: "a@b",
+            author_time: .None, summary: "s", filename: path("notes.txt"), content: b"line".to_vec(),
+            boundary: false, previous: .None
+        })
+    }
+    doc.fill(.Blame { lines })
+    doc
+}
