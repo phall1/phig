@@ -134,6 +134,7 @@ pub fn App.show_tab(mut a: App, tab: Tab) {
 /// Files shows the open commit's tree when one is open, else the tree of the history's revision.
 priv fn App.aim_files(mut a: App) {
     let rev = match a.doc() { .Some(d) => doc_rev(d), .None => a.history.range.rev.clone() ?? "HEAD" }
+    if rev.is_empty() { rev = "HEAD" }
     if rev == a.files.rev || a.tab is .Files { return }
     a.files = Files { rev }
 }
