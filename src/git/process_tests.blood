@@ -31,10 +31,10 @@ priv fn script_in(td: std.r#test.TempDir, name: str, body: str) -> str needs { s
 }
 
 test "process.run passes hardened argv and environment and preserves the exit code" {
-    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.ProcSys, std.os.Libc } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("phig-proc")?
         defer std.r#test.TempDir.close_quiet(move td)
-        let script: str = script_in(td, "fake-git", "#!/bin/sh\nshift 26\nprintf '%s' \"$$1\"\nprintf '|%s' \"$$2\"\nprintf '\\n'\nprintf 'LC_ALL=%s GIT_LITERAL_PATHSPECS=%s GIT_DIR=%s GIT_PAGER=%s\\n' \"$$LC_ALL\" \"$$GIT_LITERAL_PATHSPECS\" \"$${GIT_DIR-unset}\" \"$$GIT_PAGER\"\nprintf 'oops\\n' >&2\nexit 7\n")?
+        let script: str = script_in(td, "fake-git", "#!/bin/sh\nshift 28\nprintf '%s' \"$$1\"\nprintf '|%s' \"$$2\"\nprintf '\\n'\nprintf 'LC_ALL=%s GIT_LITERAL_PATHSPECS=%s GIT_DIR=%s GIT_PAGER=%s\\n' \"$$LC_ALL\" \"$$GIT_LITERAL_PATHSPECS\" \"$${GIT_DIR-unset}\" \"$$GIT_PAGER\"\nprintf 'oops\\n' >&2\nexit 7\n")?
         let c: phig.git.Client = phig.git.Client { program: script.clone() }
         let args: [std.bytes.Bytes] = [bytes_arg("one"), bytes_arg("two")]
         let out: Output = run(c, "", args, 1024, "run test", { => false })?
@@ -47,10 +47,10 @@ test "process.run passes hardened argv and environment and preserves the exit co
 }
 
 test "process.run passes non-UTF-8 arguments verbatim" {
-    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.ProcSys, std.os.Libc } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("phig-raw")?
         defer std.r#test.TempDir.close_quiet(move td)
-        let script: str = script_in(td, "fake-git", "#!/bin/sh\nshift 26\nprintf '<%s>' \"$$1\"\nprintf '%s' \"$$2\"\nprintf '>%s' \"$$3\"\n")?
+        let script: str = script_in(td, "fake-git", "#!/bin/sh\nshift 28\nprintf '<%s>' \"$$1\"\nprintf '%s' \"$$2\"\nprintf '>%s' \"$$3\"\n")?
         let c: phig.git.Client = phig.git.Client { program: script }
         let raw: std.bytes.Bytes = std.bytes.Bytes.new()
         raw.push_byte(0xffu8)
@@ -66,7 +66,7 @@ test "process.run passes non-UTF-8 arguments verbatim" {
 }
 
 test "process.run bounds stdout and stops a flooding child" {
-    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.ProcSys, std.os.Libc } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("phig-limit")?
         defer std.r#test.TempDir.close_quiet(move td)
         let flood: str = script_in(td, "flood", "#!/bin/sh\nwhile :; do printf '0123456789'; done\n")?
@@ -86,7 +86,7 @@ test "process.run bounds stdout and stops a flooding child" {
 }
 
 test "process.run keeps the printable tail of stderr and drains full pipes" {
-    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.ProcSys, std.os.Libc } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("phig-err")?
         defer std.r#test.TempDir.close_quiet(move td)
         let noisy: str = script_in(td, "noisy", "#!/bin/sh\ni=0\nwhile [ $$i -lt 7000 ]; do printf 'aaaaaaaaaa' >&2; i=$$((i+1)); done\nprintf '\\377\\033' >&2\nprintf 'done'\n")?
@@ -100,7 +100,7 @@ test "process.run keeps the printable tail of stderr and drains full pipes" {
 }
 
 test "process.run reports timeout and pre-start cancellation" {
-    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.ProcSys, std.os.Libc } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("phig-time")?
         defer std.r#test.TempDir.close_quiet(move td)
         let slow: str = script_in(td, "slow", "#!/bin/sh\nsleep 30\n")?
@@ -123,7 +123,7 @@ test "process.run reports timeout and pre-start cancellation" {
 }
 
 test "process.run polls stop while a child runs" {
-    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.ProcSys, std.os.Libc } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("phig-cancel")?
         defer std.r#test.TempDir.close_quiet(move td)
         let slow: str = script_in(td, "slow-cancel", "#!/bin/sh\nsleep 30\n")?
@@ -148,13 +148,13 @@ test "process.run_pair stops both children as soon as the answer is unwanted" {
         let c: phig.git.Client = phig.git.Client { program: slow.clone() }
         let polls: u64 = 0
         let start = std.perf.now_ns()
-        assert run_pair(c, "", [], [], 1024, 1024, "one", "two", { => polls += 1; polls > 3 }) is .None
+        assert run_pair(c, [], [], [], [], 1024, 1024, "one", "two", { => polls += 1; polls > 3 }) is .None
         assert std.perf.now_ns() - start < 10_000_000_000
     }
 }
 
 test "process.run observes deadlines after a child closes both streams" {
-    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.ProcSys, std.os.Libc } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("phig-closed")?
         defer std.r#test.TempDir.close_quiet(move td)
         let closed: str = script_in(td, "closed", "#!/bin/sh\nexec 1>&- 2>&-\nexec sleep 30\n")?
@@ -170,7 +170,7 @@ test "process.run observes deadlines after a child closes both streams" {
 }
 
 test "process.run cancels a flooding child and reports spawn failure" {
-    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.ProcSys, std.os.Libc } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("phig-stop")?
         defer std.r#test.TempDir.close_quiet(move td)
         let flood: str = script_in(td, "flood", "#!/bin/sh\nwhile :; do printf '0123456789'; done\n")?
@@ -197,7 +197,7 @@ test "process.run cancels a flooding child and reports spawn failure" {
 }
 
 test "process.run returns promptly when a descendant keeps pipes open" {
-    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.ProcSys, std.os.Libc } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("phig-desc")?
         defer std.r#test.TempDir.close_quiet(move td)
         let script: str = script_in(td, "desc", "#!/bin/sh\nsleep 30 &\nexit 0\n")?
@@ -205,5 +205,82 @@ test "process.run returns promptly when a descendant keeps pipes open" {
         let out: Output = run(c, "", [], 1024, "descendant test", { => false })?
         assert out.code == 0
         assert !out.truncated
+    }
+}
+
+test "process.run raw path keeps the true exit code, stderr and one invocation" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.ProcSys, std.os.Libc } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("phig-raw-exit")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let marker: str = std.r#test.TempDir.join(td, "calls")?
+        let script: str = script_in(td, "fake-git", "#!/bin/sh\nshift 28\nprintf 'called\\n' >> '$marker'\nprintf 'out'\nprintf 'oops' >&2\nexit 42\n")?
+        let c: phig.git.Client = phig.git.Client { program: script }
+        let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+        raw.push_byte(0xffu8)
+        raw.push_byte(0x80u8)
+        let many: Vec<std.bytes.Bytes> = []
+        for i in 0..600u64 {
+            let a: std.bytes.Bytes = std.bytes.Bytes.new()
+            a.push_byte(0xffu8)
+            a.push_byte((i % 249u64 + 1u64).to_u8())
+            many.push(move a)
+        }
+        let args: [std.bytes.Bytes] = [raw, many[0].clone(), many[1].clone()]
+        let out: Output = run(c, "", args, 1024, "raw exit", { => false })?
+        assert out.code == 42
+        assert !out.truncated
+        assert out.stderr == "oops"
+        assert (std.bytes.to_str(out.stdout.view_of()) ?? "") == "out"
+        let calls: str = std.sys.Fs.read_text(marker)?
+        assert calls == "called\n"
+    }
+}
+
+test "process.run raw path bounds output, times out and cancels" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.ProcSys, std.os.Libc } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("phig-raw-limits")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let flood: str = script_in(td, "flood", "#!/bin/sh\nshift 28\nwhile :; do printf '0123456789'; done\n")?
+        let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+        raw.push_byte(0xffu8)
+        let c: phig.git.Client = phig.git.Client { program: flood }
+        let args: [std.bytes.Bytes] = [raw.clone()]
+        let out: Output = run(c, "", args, 25u64, "raw flood", { => false })?
+        assert out.truncated
+        assert out.stdout.len() == 25u64
+        assert (std.bytes.to_str(out.stdout.view_of()) ?? "") == "0123456789012345678901234"
+
+        let slow: str = script_in(td, "slow", "#!/bin/sh\nexec sleep 30\n")?
+        let c2: phig.git.Client = phig.git.Client { program: slow, timeout_ns: 100_000_000u64 }
+        let args2: [std.bytes.Bytes] = [raw.clone()]
+        let timed_out: bool = try {
+            let _ = run(c2, "", args2, 1024, "raw timeout", { => false })?
+            false
+        } catch {
+            phig.git.Failure { kind, .. } => kind is .TimedOut,
+        }
+        assert timed_out
+
+        let closed: str = script_in(td, "closed", "#!/bin/sh\nexec 1>&- 2>&-\nexec sleep 30\n")?
+        let c3: phig.git.Client = phig.git.Client { program: closed, timeout_ns: 100_000_000u64 }
+        let closed_timed_out: bool = try {
+            let _ = run(c3, "", args2, 1024, "raw closed timeout", { => false })?
+            false
+        } catch {
+            phig.git.Failure { kind, .. } => kind is .TimedOut,
+        }
+        assert closed_timed_out
+
+        let slow2: str = script_in(td, "slow-cancel", "#!/bin/sh\nsleep 30\n")?
+        let c4: phig.git.Client = phig.git.Client { program: slow2 }
+        let polls: u64 = 0
+        let cancelled: bool = try {
+            let _ = run(c4, "", args2, 1024, "raw cancel", { => polls += 1; polls > 3 })?
+            false
+        } catch {
+            phig.git.Failure { kind, .. } => kind is .Cancelled,
+        }
+        assert cancelled
+        assert polls > 3u64
     }
 }

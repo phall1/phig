@@ -15,8 +15,7 @@ const INTERNAL: u8 = 70
 
 pub fn main() -> u8
 needs {
-    std.sys.Stdio, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup,
-    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Signals, std.tasks.Tasks,
+    std.sys.Stdio, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Signals, std.tasks.Tasks, std.sys.ProcSys,
 } {
     let request = phig.cli.parse(std.os.args_bytes()) catch {
         phig.cli.Usage { text, code } => return usage(text, code)
@@ -47,8 +46,7 @@ priv fn write(text: str) needs { std.sys.Stdio } fails { Stop } {
 
 priv fn answer(r: phig.cli.Request) -> u8
 needs {
-    std.sys.Stdio, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup,
-    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Signals, std.tasks.Tasks,
+    std.sys.Stdio, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Signals, std.tasks.Tasks, std.sys.ProcSys,
 }
 fails { Stop } {
     match r.command {
@@ -80,7 +78,7 @@ priv fn manpages(dir: Option<str>) needs { std.sys.Stdio, std.sys.Fs } fails { S
     } catch { std.sys.IoError { .. } => fail Stop { message: "could not write the manual pages in $into", code: INTERNAL } }
 }
 
-priv fn update(check: bool) needs { std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { Stop } {
+priv fn update(check: bool) needs { std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.os.Libc } fails { Stop } {
     let done = phig.selfupdate.run(phig.cli.VERSION, check) catch {
         e => fail Stop { message: "update unavailable: ${phig.selfupdate.Error.message(e)}", code: UPDATE_FAILED }
     }
@@ -132,7 +130,7 @@ pub fn git_stop(f: phig.git.Failure) -> Stop {
     Stop { message: if f.kind is .NotRepository { f.detail.clone() } else { "could not ${f.what}: ${f.detail}" }, code }
 }
 
-priv fn snapshot(r: phig.cli.Request, target: phig.protocol.Target, offset: u64) needs { std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Env } fails { Stop } {
+priv fn snapshot(r: phig.cli.Request, target: phig.protocol.Target, offset: u64) needs { std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.os.Libc } fails { Stop } {
     let config = configured(r)?.config
     let git = client(config)
     let repo = git.discover(r.repo) catch { f => fail git_stop(f) }
@@ -171,14 +169,15 @@ priv fn accepted(end: phig.term.End) -> bool fails { Stop } {
 
 priv fn browse(r: phig.cli.Request, view: phig.cli.Start) -> u8
 needs {
-    terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup,
-    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Signals, std.tasks.Tasks,
+    terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Signals, std.tasks.Tasks, std.sys.ProcSys,
 }
 fails { Stop } {
     let config = configured(r)?.config
     let git = client(config)
     let repo = git.discover(r.repo) catch { f => fail git_stop(f) }
     let plan = phig.launch.plan(git, repo, r.repo, view, config)?
+    repo.compare_base_oid = plan.compare_base_oid.clone()
+    repo.compare_label = plan.compare_label.clone()
     let a = new_app(move repo, config)?
     a.paths = plan.paths.clone()
     a.start(plan.start.clone())
@@ -188,14 +187,16 @@ fails { Stop } {
 
 priv fn select(r: phig.cli.Request, kind: phig.app.SelectKind, json: bool, rev: str, base: Option<str>, paths: Vec<phig.domain.Path>) -> u8
 needs {
-    std.sys.Stdio, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup,
-    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Signals, std.tasks.Tasks,
+    std.sys.Stdio, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Signals, std.tasks.Tasks, std.sys.ProcSys,
 }
 fails { Stop } {
     let config = configured(r)?.config
     let git = client(config)
     let repo = git.discover(r.repo) catch { f => fail git_stop(f) }
-    let start = phig.launch.selecting(git, repo, kind, rev, base, paths, config)?
+    let plan = phig.launch.selecting_plan(git, repo, kind, rev, base, paths, config)?
+    repo.compare_base_oid = plan.compare_base_oid.clone()
+    repo.compare_label = plan.compare_label.clone()
+    let start = plan.start.clone()
     let a = new_app(move repo, config)?
     a.select = .Some(kind)
     a.paths = paths.clone()

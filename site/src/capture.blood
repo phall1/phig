@@ -10,7 +10,7 @@ priv struct Recorder { git: phig.git.Client, repo: str, out: str }
 priv struct Trouble { what: str }
 
 pub fn main() -> u8 {
-    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio } {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Live, std.sys.ProcSys, std.os.Libc } {
         let args = std.os.args()
         if args.len() != 2 {
             std.sys.Stdio.eprintln("usage: capture REPOSITORY OUTPUT-DIRECTORY")
@@ -28,7 +28,7 @@ pub fn main() -> u8 {
     }
 }
 
-priv fn record_all(r: Recorder) needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { Trouble } {
+priv fn record_all(r: Recorder) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.os.Libc } fails { Trouble } {
     let head = r.text(["rev-parse", "HEAD"])?
     let branch = r.text(["symbolic-ref", "--short", "HEAD"])?
     r.save("repo", std.bytes.of_str("$head $branch\n"))?
@@ -47,12 +47,12 @@ priv fn record_all(r: Recorder) needs { std.sys.Process, std.sys.Fs, std.sys.Env
     r.save("paths/all", r.read(["ls-tree", "-r", "-z", "--name-only", "HEAD"])?)?
 }
 
-priv fn Recorder.history(r: Recorder, rev: str) needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { Trouble } {
+priv fn Recorder.history(r: Recorder, rev: str) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.os.Libc } fails { Trouble } {
     let log = r.read(["log", "-z", "--decorate=full", "--format=${phig.git.parse.LOG_FORMAT}", "--max-count=600", "--end-of-options", rev.clone(), "--"])?
     r.save("history/${phig_site.record.hex(std.bytes.of_str(rev))}", log)?
 }
 
-priv fn Recorder.commits(r: Recorder) needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { Trouble } {
+priv fn Recorder.commits(r: Recorder) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.os.Libc } fails { Trouble } {
     for id in r.text(["rev-list", "--all", "--max-count=600"])?.lines() {
         let record = r.read(["show", "-s", "-z", "--decorate=full", "--format=${phig.git.parse.COMMIT_FORMAT}", id.clone(), "--"])?
         let parents = r.text(["rev-list", "--no-walk", "--parents", id.clone()])?.split(" ")
@@ -61,7 +61,7 @@ priv fn Recorder.commits(r: Recorder) needs { std.sys.Process, std.sys.Fs, std.s
     }
 }
 
-priv fn Recorder.compare(r: Recorder, base: str, head: str) needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { Trouble } {
+priv fn Recorder.compare(r: Recorder, base: str, head: str) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.os.Libc } fails { Trouble } {
     let from = r.text(["rev-parse", "$base^{commit}"])?
     let fork = r.text(["merge-base", from.clone(), head.clone()]) catch { Trouble { .. } => return }
     let counts = r.text(["rev-list", "--left-right", "--count", "$from...$head"])?.split("\t")
@@ -71,7 +71,7 @@ priv fn Recorder.compare(r: Recorder, base: str, head: str) needs { std.sys.Proc
 }
 
 /// Whole-tree and per-file changes, on each side.
-priv fn Recorder.working(r: Recorder) needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { Trouble } {
+priv fn Recorder.working(r: Recorder) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.os.Libc } fails { Trouble } {
     let changed = r.text(["-c", "core.quotePath=false", "diff", "--name-only", "HEAD"])?.lines()
     let new = r.text(["ls-files", "--others", "--exclude-standard"])?.lines()
     let sides: [phig.git.Side] = [.All, .Staged, .Unstaged]
@@ -102,7 +102,7 @@ priv fn Recorder.work_file(r: Recorder, path: str) needs { std.sys.Fs } fails { 
 }
 
 /// Every directory listing at HEAD, and the text files in it.
-priv fn Recorder.tree(r: Recorder, dir: Option<str>) needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { Trouble } {
+priv fn Recorder.tree(r: Recorder, dir: Option<str>) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.os.Libc } fails { Trouble } {
     let prefix: str = if dir is .Some(d) { "$d/" } else { "" }
     let object: str = if dir is .Some(d) { "HEAD:$d" } else { "HEAD" }
     let listing = r.read(["ls-tree", "-z", "-l", object.clone()])?
@@ -117,7 +117,7 @@ priv fn Recorder.tree(r: Recorder, dir: Option<str>) needs { std.sys.Process, st
     }
 }
 
-priv fn Recorder.file(r: Recorder, path: str) needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { Trouble } {
+priv fn Recorder.file(r: Recorder, path: str) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.os.Libc } fails { Trouble } {
     let name = phig_site.record.hex(std.bytes.of_str(path))
     r.save("file/$name", r.read(["cat-file", "blob", "HEAD:$path"])?)?
     let blame = r.read(["blame", "--porcelain", "--root", "HEAD", "--", path.clone()])?
@@ -135,14 +135,14 @@ priv fn joined(first: [u8], second: [u8]) -> std.bytes.Bytes {
 
 priv const PATCH: [str; 5] = ["--patch", "--no-ext-diff", "--no-textconv", "--find-renames", "--histogram"]
 
-priv fn Recorder.patch(r: Recorder, move ends: Vec<str>) -> std.bytes.Bytes needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { Trouble } {
+priv fn Recorder.patch(r: Recorder, move ends: Vec<str>) -> std.bytes.Bytes needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.os.Libc } fails { Trouble } {
     let args: Vec<str> = ["diff"]
     for flag in PATCH { args.push(flag.clone()) }
     args.append_move(move ends)
     cut(r.read(args)?)
 }
 
-priv fn Recorder.root_patch(r: Recorder, id: str) -> std.bytes.Bytes needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { Trouble } {
+priv fn Recorder.root_patch(r: Recorder, id: str) -> std.bytes.Bytes needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.os.Libc } fails { Trouble } {
     let args: Vec<str> = ["diff-tree", "--root", "--no-commit-id", "-r"]
     for flag in PATCH { args.push(flag.clone()) }
     args.push(id.clone())
@@ -150,7 +150,7 @@ priv fn Recorder.root_patch(r: Recorder, id: str) -> std.bytes.Bytes needs { std
 }
 
 /// `git diff --no-index` answers 1 when the files differ, which here they always do.
-priv fn Recorder.new_file(r: Recorder, path: str) -> std.bytes.Bytes needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { Trouble } {
+priv fn Recorder.new_file(r: Recorder, path: str) -> std.bytes.Bytes needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.os.Libc } fails { Trouble } {
     r.git_run(["diff", "--patch", "--no-ext-diff", "--no-textconv", "--no-index", "--", "/dev/null", path.clone()], 1)?
 }
 
@@ -163,15 +163,15 @@ priv fn cut(patch: std.bytes.Bytes) -> std.bytes.Bytes {
     out
 }
 
-priv fn Recorder.read(r: Recorder, args: [str]) -> std.bytes.Bytes needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { Trouble } { r.git_run(args, 0)? }
+priv fn Recorder.read(r: Recorder, args: [str]) -> std.bytes.Bytes needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.os.Libc } fails { Trouble } { r.git_run(args, 0)? }
 
-priv fn Recorder.text(r: Recorder, args: [str]) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { Trouble } {
+priv fn Recorder.text(r: Recorder, args: [str]) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.os.Libc } fails { Trouble } {
     let bytes = r.read(args)?
     let text = bytes.to_str() catch { std.Malformed { .. } => fail Trouble { what: "git ${args[0]} did not answer in UTF-8" } }
     text.trim()
 }
 
-priv fn Recorder.git_run(r: Recorder, args: [str], expected: i32) -> std.bytes.Bytes needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { Trouble } {
+priv fn Recorder.git_run(r: Recorder, args: [str], expected: i32) -> std.bytes.Bytes needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.os.Libc } fails { Trouble } {
     let argv: Vec<std.bytes.Bytes> = []
     for a in args {
         let b = std.bytes.Bytes.new()

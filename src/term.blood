@@ -518,10 +518,7 @@ priv fn close_host(move host: terminal.Host, move tty: Option<std.os.Fd>) needs 
 /// Restores the terminal and joins every worker on each exit path.
 pub fn run(mut a: phig.app.App, client: phig.git.Client, settings: Settings) -> End
 needs {
-    terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
-    std.os.Libc, std.os.ExitCleanup,
-    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Signals,
-    std.tasks.Tasks,
+    terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Signals, std.tasks.Tasks, std.sys.ProcSys,
 } {
     let sig_opt: Option<std.sys.SignalWatcher> = open_signals()
     let opened: HostOpen = open_host(settings)
@@ -548,7 +545,7 @@ priv fn load_git(
     repo: phig.domain.Repository,
     job: phig.app.Job,
     stop: () -> bool,
-) -> Result<phig.git.Loaded, phig.git.Failure> needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+) -> Result<phig.git.Loaded, phig.git.Failure> needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.os.Libc } {
     try phig.git.Client.load(client, repo, job.query, stop)
 }
 
@@ -562,10 +559,7 @@ priv fn run_hosted(
     move sig_opt: Option<std.sys.SignalWatcher>,
 ) -> End
 needs {
-    terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
-    std.os.Libc, std.os.ExitCleanup,
-    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Signals,
-    std.tasks.Tasks,
+    terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Signals, std.tasks.Tasks, std.sys.ProcSys,
 } {
     let ws: terminal.Winsize = host.size()
     let caps: terminal.Caps = initial_caps(settings)

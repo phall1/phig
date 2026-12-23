@@ -14,10 +14,11 @@ pub struct Output {
 priv const READ_SLICE_NS: u64 = 5_000_000
 priv const STDERR_TAIL: u64 = 65_536
 priv const STDERR_COMPACT: u64 = 131_072
-priv const GLOBAL_CONFIG: [str; 12] = [
+priv const GLOBAL_CONFIG: [str; 13] = [
     "color.ui=false",
     "core.pager=cat",
     "core.fsmonitor=false",
+    "core.hooksPath=/dev/null",
     "core.quotePath=false",
     "diff.mnemonicPrefix=false",
     "diff.noprefix=false",
@@ -28,12 +29,29 @@ priv const GLOBAL_CONFIG: [str; 12] = [
     "log.showSignature=false",
     "fetch.writeCommitGraph=false",
 ]
+priv const STDERR_FILE_LIMIT: u64 = 4_194_304
 
 /// `what` finishes "could not …". Fails for spawn errors, deadline and cancellation; a non-zero
 /// exit is the caller's to judge from `code`.
-pub fn run(c: phig.git.Client, cwd: str, args: [std.bytes.Bytes], limit: u64, what: str, stop: () -> bool) -> Output needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { phig.git.Failure } {
+pub fn run(c: phig.git.Client, cwd: str, args: [std.bytes.Bytes], limit: u64, what: str, stop: () -> bool) -> Output needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys } fails { phig.git.Failure } {
+    let cwd_bytes: Vec<u8> = std.bytes.of_str(cwd)
+    let configs: Vec<(Vec<u8>, Vec<u8>)> = []
+    run_in(c, cwd_bytes.view_of(), configs.view_of(), args, limit, what, stop)?
+}
+
+/// Runs Git with raw-byte `cwd`, extra `-c` config pairs and arguments. Non-UTF-8 arguments use
+/// Blood's raw command shape (`spawn_stdout_raw`) directly, never a shell or xargs.
+pub fn run_in(c: phig.git.Client, cwd: [u8], configs: [(Vec<u8>, Vec<u8>)], args: [std.bytes.Bytes], limit: u64, what: str, stop: () -> bool) -> Output needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys } fails { phig.git.Failure } {
     if stop() {
         fail phig.git.Failure { kind: .Cancelled, what: what.clone(), detail: "Git was not started because the request was cancelled" }
+    }
+    if has_nul(cwd) {
+        fail phig.git.Failure { kind: .Io, what: what.clone(), detail: "Git argument contains a NUL byte" }
+    }
+    for i in 0..configs.len() {
+        if has_nul(configs[i].0.view_of()) || has_nul(configs[i].1.view_of()) {
+            fail phig.git.Failure { kind: .Io, what: what.clone(), detail: "Git argument contains a NUL byte" }
+        }
     }
     for i in 0..args.len() {
         if has_nul(args[i].view_of()) {
@@ -43,19 +61,25 @@ pub fn run(c: phig.git.Client, cwd: str, args: [std.bytes.Bytes], limit: u64, wh
     if c.timeout_ns == 0 {
         fail phig.git.Failure { kind: .TimedOut, what: what.clone(), detail: timeout_detail(0) }
     }
-    let child: std.sys.IoChild = spawn_git(c, cwd, args, what)?
-    supervise(move child, limit, what, c.timeout_ns, stop)?
+    if all_utf8(cwd, configs, args) {
+        let child: std.sys.IoChild = spawn_text(c, cwd, configs, args, what)?
+        return supervise(move child, limit, what, c.timeout_ns, stop)?
+    }
+    run_raw(c, cwd, configs, args, limit, what, stop)?
 }
 
 /// Starts both commands and returns both answers, or `None` without a diagnostic when either
 /// could not start or finish cleanly; callers then rerun them one at a time for the exact error.
 /// Each child gets its own process-group budget from spawn, so a timeout still ends both.
-pub fn run_pair(c: phig.git.Client, cwd: str, args1: [std.bytes.Bytes], args2: [std.bytes.Bytes], limit1: u64, limit2: u64, what1: str, what2: str, stop: () -> bool) -> Option<(Output, Output)> needs { std.sys.Process, std.sys.Env } {
+pub fn run_pair(c: phig.git.Client, cwd: [u8], configs: [(Vec<u8>, Vec<u8>)], args1: [std.bytes.Bytes], args2: [std.bytes.Bytes], limit1: u64, limit2: u64, what1: str, what2: str, stop: () -> bool) -> Option<(Output, Output)> needs { std.sys.Process, std.sys.Env } {
     if c.timeout_ns == 0 || stop() { return Option.None }
-    for a in args1 { if has_nul(a.view_of()) { return Option.None } }
-    for a in args2 { if has_nul(a.view_of()) { return Option.None } }
-    let child1: std.sys.IoChild = spawn_git(c, cwd, args1, what1) catch { phig.git.Failure { .. } => return Option.None }
-    let child2: std.sys.IoChild = spawn_git(c, cwd, args2, what2) catch {
+    for args in [args1, args2] {
+        for a in args { if has_nul(a.view_of()) { return Option.None } }
+        if !all_utf8(cwd, configs, args) { return Option.None }
+    }
+    if has_nul(cwd) { return Option.None }
+    let child1: std.sys.IoChild = spawn_text(c, cwd, configs, args1, what1) catch { phig.git.Failure { .. } => return Option.None }
+    let child2: std.sys.IoChild = spawn_text(c, cwd, configs, args2, what2) catch {
         phig.git.Failure { .. } => {
             std.sys.IoChild.abort(move child1)
             return Option.None
@@ -80,27 +104,35 @@ priv fn has_nul(bytes: [u8]) -> bool {
     false
 }
 
-priv fn spawn_git(c: phig.git.Client, cwd: str, args: [std.bytes.Bytes], what: str) -> std.sys.IoChild needs { std.sys.Process, std.sys.Env } fails { phig.git.Failure } {
-    match first_non_utf8(args) {
-        Option.Some { value: at } => spawn_raw(c, cwd, args, at, what)?,
-        Option.None => spawn_text(c, cwd, args, what)?,
+priv fn all_utf8(cwd: [u8], configs: [(Vec<u8>, Vec<u8>)], args: [std.bytes.Bytes]) -> bool {
+    if !std.bytes.is_valid_utf8(cwd) { return false }
+    for i in 0..configs.len() {
+        if !std.bytes.is_valid_utf8(configs[i].0.view_of()) { return false }
+        if !std.bytes.is_valid_utf8(configs[i].1.view_of()) { return false }
     }
-}
-
-priv fn first_non_utf8(args: [std.bytes.Bytes]) -> Option<u64> {
     for i in 0..args.len() {
-        if !std.bytes.is_valid_utf8(args[i].view_of()) {
-            return Option.Some { value: i }
-        }
+        if !std.bytes.is_valid_utf8(args[i].view_of()) { return false }
     }
-    Option.None
+    true
 }
 
-priv fn spawn_text(c: phig.git.Client, cwd: str, args: [std.bytes.Bytes], what: str) -> std.sys.IoChild needs { std.sys.Process, std.sys.Env } fails { phig.git.Failure } {
+priv fn spawn_text(c: phig.git.Client, cwd: [u8], configs: [(Vec<u8>, Vec<u8>)], args: [std.bytes.Bytes], what: str) -> std.sys.IoChild needs { std.sys.Process, std.sys.Env } fails { phig.git.Failure } {
     let cmd: std.sys.Command = std.sys.command(c.program)
-    append_global(mut cmd, cwd)
+    if cwd.len > 0 {
+        std.sys.arg(mut cmd, "-C")
+        std.sys.arg(mut cmd, arg_text(cwd))
+    }
+    std.sys.arg(mut cmd, "--no-pager")
+    std.sys.arg(mut cmd, "--literal-pathspecs")
+    for entry in GLOBAL_CONFIG {
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, entry)
+    }
+    for i in 0..configs.len() {
+        for part in config_args(configs[i].0.view_of(), configs[i].1.view_of()) { std.sys.arg(mut cmd, arg_text(part.view_of())) }
+    }
     for i in 0..args.len() {
-        std.sys.arg(mut cmd, arg_text(args[i]))
+        std.sys.arg(mut cmd, arg_text(args[i].view_of()))
     }
     std.sys.timeout(mut cmd, c.timeout_ns)
     cmd.env = .Some(spawn_env(c))
@@ -113,64 +145,29 @@ priv fn spawn_text(c: phig.git.Client, cwd: str, args: [std.bytes.Bytes], what: 
     }
 }
 
-/// Non-UTF-8 arguments travel through `xargs -0`, which rebuilds a raw argv and runs the
-/// command directly while `IoChild` keeps streaming, the deadline and group cleanup.
-priv fn spawn_raw(c: phig.git.Client, cwd: str, args: [std.bytes.Bytes], at: u64, what: str) -> std.sys.IoChild needs { std.sys.Process, std.sys.Env } fails { phig.git.Failure } {
-    let cmd: std.sys.Command = std.sys.command("xargs")
-    std.sys.arg(mut cmd, "-0")
-    std.sys.arg(mut cmd, "--")
-    std.sys.arg(mut cmd, c.program)
-    append_global(mut cmd, cwd)
-    for i in 0..at {
-        std.sys.arg(mut cmd, arg_text(args[i]))
+/// Git ends a `-c` name at the first `=`, which a repository may put inside a filter's name, and a
+/// `--config-env` name at the last. Such a name gets the empty value, which runs nothing.
+priv fn config_args(key: [u8], value: [u8]) -> Vec<std.bytes.Bytes> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(key.len + value.len + 32)
+    if std.bytes.find_byte(key, 0, key.len, '=') < key.len {
+        out.push_str("--config-env=")
+        out.push_bytes(key)
+        out.push_str("=$EMPTY_VAR")
+        return [out]
     }
-    std.sys.timeout(mut cmd, c.timeout_ns)
-    cmd.env = .Some(spawn_env(c))
-    let opts: std.sys.SpawnOptions = std.sys.SpawnOptions.piped()
-    let child: std.sys.IoChild = try {
-        std.sys.spawn_io(cmd, opts)?
-    } catch {
-        e => fail spawn_failure(what, e),
-    }
-    let payload: std.bytes.Bytes = std.bytes.Bytes.new()
-    for i in at..args.len() {
-        payload.push_bytes(args[i].view_of())
-        payload.push_byte(0)
-    }
-    let write_err: Option<std.sys.IoError> = try {
-        child.write_all(payload.view_of())?
-        Option.None
-    } catch {
-        e => Option.Some { value: e },
-    }
-    match write_err {
-        Option.Some { value: e } => if e.kind is std.sys.IoKind.BrokenPipe {
-            ()
-        } else {
-            std.sys.IoChild.abort(move child)
-            fail sys_failure(.Io, what, e)
-        },
-        Option.None => (),
-    }
-    child.close_stdin()
-    child
+    out.push_bytes(key)
+    out.push_byte('=')
+    out.push_bytes(value)
+    let flag = std.bytes.Bytes.new()
+    flag.push_str("-c")
+    [flag, out]
 }
 
-priv fn append_global(mut cmd: std.sys.Command, cwd: str) {
-    if cwd.len > 0 {
-        std.sys.arg(mut cmd, "-C")
-        std.sys.arg(mut cmd, cwd)
-    }
-    std.sys.arg(mut cmd, "--no-pager")
-    std.sys.arg(mut cmd, "--literal-pathspecs")
-    for entry in GLOBAL_CONFIG {
-        std.sys.arg(mut cmd, "-c")
-        std.sys.arg(mut cmd, entry)
-    }
-}
+/// Always set, and empty, for Git.
+priv const EMPTY_VAR: str = "PHIG_EMPTY"
 
-priv fn arg_text(arg: std.bytes.Bytes) -> str {
-    std.bytes.to_str(arg.view_of()) ?? ""
+priv fn arg_text(arg: [u8]) -> str {
+    std.bytes.to_str(arg) ?? ""
 }
 
 priv fn env_removed(name: str) -> bool {
@@ -183,39 +180,51 @@ priv fn env_removed(name: str) -> bool {
 priv fn env_overridden(name: str) -> bool {
     name == "GIT_PAGER" || name == "PAGER" || name == "GIT_TERMINAL_PROMPT" || name == "GIT_OPTIONAL_LOCKS"
         || name == "GIT_NO_LAZY_FETCH" || name == "GIT_LITERAL_PATHSPECS"
-        || name == "GIT_NO_REPLACE_OBJECTS" || name == "GIT_EXTERNAL_DIFF" || name == "LC_ALL"
+        || name == "GIT_NO_REPLACE_OBJECTS" || name == "GIT_EXTERNAL_DIFF" || name == "LC_ALL" || name == EMPTY_VAR
 }
 
-priv fn spawn_env(c: phig.git.Client) -> Vec<str> needs { std.sys.Env } {
-    match c.child_env {
-        .Some(env) => env.clone(),
-        .None => child_env(),
-    }
-}
-
-/// The sanitized environment Git children run with, with overrides for pager, prompts,
-/// lazy fetching, path globs and locale.
-pub fn child_env() -> std.Vec<str> needs { std.sys.Env } {
+priv fn child_env_pairs() -> Vec<(str, str)> needs { std.sys.Env } {
     let vars: Vec<(str, str)> = std.sys.Env.vars()
-    let out: Vec<str> = Vec.with_capacity(vars.len() + 9)
+    let out: Vec<(str, str)> = Vec.with_capacity(vars.len() + 10)
     for i in 0..vars.len() {
         let name: str = vars[i].0
         if env_removed(name) || env_overridden(name) { continue }
-        let entry: str = name.clone()
+        out.push((name.clone(), vars[i].1.clone()))
+    }
+    out.push(("GIT_PAGER", "cat"))
+    out.push(("PAGER", "cat"))
+    out.push(("GIT_TERMINAL_PROMPT", "0"))
+    out.push(("GIT_OPTIONAL_LOCKS", "0"))
+    out.push(("GIT_NO_LAZY_FETCH", "1"))
+    out.push(("GIT_LITERAL_PATHSPECS", "1"))
+    out.push(("GIT_NO_REPLACE_OBJECTS", "1"))
+    out.push(("GIT_EXTERNAL_DIFF", ""))
+    out.push(("LC_ALL", "C"))
+    out.push((EMPTY_VAR, ""))
+    out
+}
+
+/// The environment every Git child gets; built once per session and passed in `Client`.
+pub fn child_env() -> std.Vec<str> needs { std.sys.Env } {
+    let pairs: Vec<(str, str)> = child_env_pairs()
+    let out: Vec<str> = Vec.with_capacity(pairs.len())
+    for i in 0..pairs.len() {
+        let entry: str = pairs[i].0.clone()
         entry.push("=")
-        entry.push(vars[i].1)
+        entry.push(pairs[i].1)
         out.push(move entry)
     }
-    out.push("GIT_PAGER=cat")
-    out.push("PAGER=cat")
-    out.push("GIT_TERMINAL_PROMPT=0")
-    out.push("GIT_OPTIONAL_LOCKS=0")
-    out.push("GIT_NO_LAZY_FETCH=1")
-    out.push("GIT_LITERAL_PATHSPECS=1")
-    out.push("GIT_NO_REPLACE_OBJECTS=1")
-    out.push("GIT_EXTERNAL_DIFF=")
-    out.push("LC_ALL=C")
     out
+}
+
+priv fn spawn_env(c: phig.git.Client) -> Vec<str> needs { std.sys.Env } { if c.child_env is .Some(env) { env.clone() } else { child_env() } }
+
+priv fn raw_env(what: str) -> std.sys.EnvMap needs { std.sys.Env } fails { phig.git.Failure } {
+    let pairs: Vec<(str, str)> = child_env_pairs()
+    match (try { std.sys.EnvMap.from(pairs.view_of())? }) {
+        std.Result.Ok { value: map } => map,
+        std.Result.Err { .. } => fail phig.git.Failure { kind: .Io, what: what.clone(), detail: "could not prepare the Git environment" },
+    }
 }
 
 priv fn spawn_failure(what: str, e: std.sys.IoError) -> phig.git.Failure {
@@ -240,9 +249,228 @@ priv fn abort_failure(move child: std.sys.IoChild, kind: phig.git.FailKind, what
     phig.git.Failure { kind, what: what.clone(), detail: detail.clone() }
 }
 
+priv fn monotonic_ns() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now()
+}
+
 priv fn timeout_detail(timeout_ns: u64) -> str {
     let ms: u64 = timeout_ns / 1_000_000
     "Git did not finish within $ms ms"
+}
+
+// ---------------------------------------------------------------------------
+// Raw-byte arguments
+// ---------------------------------------------------------------------------
+
+priv fn raw_temp_parent() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("TMPDIR") {
+        Option.Some { value: dir } => if dir.is_empty() { "/tmp" } else { dir },
+        Option.None => "/tmp",
+    }
+}
+
+priv fn make_stderr_dir(what: str) -> str needs { std.sys.Env, std.sys.Fs } fails { phig.git.Failure } {
+    let base: str = raw_temp_parent()
+    let (pid, seed) = std.sys.Fs.temp_seed("phig-git-err")
+    for attempt in 0..64u64 {
+        let name: str = ".phig-git-err-${pid}-${std.u64.wrapping_add(seed, attempt)}"
+        let dir: str = std.path.join(base, name)
+        let made: bool = try {
+            std.sys.Fs.create_dir_mode(dir, 448u32)?
+            true
+        } catch {
+            std.sys.IoError { kind, .. } => if kind is std.sys.IoKind.Exists { false } else {
+                fail phig.git.Failure { kind: .Io, what: what.clone(), detail: "could not create a temporary directory for Git error output" }
+            },
+        }
+        if made { return dir }
+    }
+    fail phig.git.Failure { kind: .Io, what: what.clone(), detail: "could not create a temporary directory for Git error output" }
+}
+
+priv fn raw_abort_failure(move child: std.sys.ReadPipeChild, kind: phig.git.FailKind, what: str, detail: str) -> phig.git.Failure needs { std.sys.Process } {
+    std.sys.ReadPipeChild.abort(move child)
+    phig.git.Failure { kind, what: what.clone(), detail: detail.clone() }
+}
+
+priv fn raw_argv(c: phig.git.Client, cwd: [u8], configs: [(Vec<u8>, Vec<u8>)], args: [std.bytes.Bytes]) -> Vec<std.bytes.Bytes> {
+    let argv: Vec<std.bytes.Bytes> = Vec.with_capacity(4u64 + GLOBAL_CONFIG.len() * 2u64 + configs.len() * 2u64 + args.len())
+    let prog: std.bytes.Bytes = std.bytes.Bytes.with_capacity(c.program.len)
+    prog.push_str(c.program)
+    argv.push(move prog)
+    if cwd.len > 0 {
+        argv.push(arg_bytes("-C"))
+        argv.push(raw_bytes(cwd))
+    }
+    argv.push(arg_bytes("--no-pager"))
+    argv.push(arg_bytes("--literal-pathspecs"))
+    for entry in GLOBAL_CONFIG {
+        argv.push(arg_bytes("-c"))
+        argv.push(arg_bytes(entry))
+    }
+    for i in 0..configs.len() {
+        argv.append_move(config_args(configs[i].0.view_of(), configs[i].1.view_of()))
+    }
+    for i in 0..args.len() {
+        argv.push(raw_bytes(args[i].view_of()))
+    }
+    argv
+}
+
+priv fn arg_bytes(text: str) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len)
+    out.push_str(text)
+    out
+}
+
+priv fn raw_bytes(bytes: [u8]) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bytes.len)
+    out.push_bytes(bytes)
+    out
+}
+
+priv fn spawn_raw_child(c: phig.git.Client, cwd: [u8], configs: [(Vec<u8>, Vec<u8>)], args: [std.bytes.Bytes], err_path: str, what: str) -> std.sys.ReadPipeChild needs { std.sys.Process, std.sys.Env } fails { phig.git.Failure } {
+    let cmd: std.sys.RawCommand = std.sys.RawCommand.new(raw_argv(c, cwd, configs, args))
+    cmd.env = .Some { value: raw_env(what)? }
+    let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Inherit,
+        stderr: std.sys.Stream.File { path: err_path.clone(), append: false },
+        own_group: true,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    try {
+        std.sys.spawn_stdout_raw(cmd, opts)?
+    } catch {
+        e => fail spawn_failure(what, e),
+    }
+}
+
+priv fn raw_file_size(path: str) -> u64 needs { std.sys.Fs } {
+    let st: std.Result<std.sys.Stat, std.sys.IoError> = try { std.Result.Ok(std.sys.Fs.stat(path)?) } catch { e => std.Result.Err(e) }
+    match st {
+        std.Result.Ok { value: s } => s.len,
+        std.Result.Err { .. } => 0u64,
+    }
+}
+
+priv fn raw_stderr_tail(path: str) -> Vec<u8> needs { std.sys.Fs } {
+    let res: std.Result<Vec<u8>, std.sys.IoError> = try {
+        let st: std.sys.Stat = std.sys.Fs.stat(path)?
+        if !(st.kind is std.sys.FileKind.File) || st.len == 0u64 {
+            std.Result.Ok(Vec.new())
+        } else {
+            let want: u64 = if st.len < STDERR_TAIL { st.len } else { STDERR_TAIL }
+            let at: u64 = st.len - want
+            let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+            defer std.sys.Fs.close_quiet(move fd)
+            let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(want)
+            let _ = std.sys.Fs.read_at(fd, at, want, mut buf)?
+            std.Result.Ok(std.bytes.Bytes.into_vec(move buf))
+        }
+    } catch {
+        e => std.Result.Err(e),
+    }
+    match res {
+        std.Result.Ok { value: bytes } => bytes,
+        std.Result.Err { .. } => Vec.new(),
+    }
+}
+
+priv fn run_raw(c: phig.git.Client, cwd: [u8], configs: [(Vec<u8>, Vec<u8>)], args: [std.bytes.Bytes], limit: u64, what: str, stop: () -> bool) -> Output needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys } fails { phig.git.Failure } {
+    let directory: str = make_stderr_dir(what)?
+    defer { std.sys.Fs.remove_tree(directory) ?? () }
+    let err_path: str = std.path.join(directory, "stderr")
+    let child: std.sys.ReadPipeChild = spawn_raw_child(c, cwd, configs, args, err_path, what)?
+    supervise_raw(move child, err_path, limit, what, c.timeout_ns, stop)?
+}
+
+priv fn supervise_raw(move child: std.sys.ReadPipeChild, err_path: str, limit: u64, what: str, timeout_ns: u64, stop: () -> bool) -> Output needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.ProcSys } fails { phig.git.Failure } {
+    let pid: i32 = std.sys.ReadPipeChild.pid(child).to_i32()
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.new()
+    let start: u64 = monotonic_ns()
+    let deadline: u64 = if std.u64.MAX - start < timeout_ns { std.u64.MAX } else { start + timeout_ns }
+    let out_done: bool = false
+    let exit_opt: Option<std.sys.Exit> = Option.None
+    loop {
+        if !(exit_opt is .Some(_)) {
+            let probed: std.Result<Option<std.sys.Exit>, std.sys.IoError> = try {
+                std.Result.Ok(std.sys.peek_child_exit(pid)?)
+            } catch {
+                e => std.Result.Err(e),
+            }
+            match probed {
+                std.Result.Ok { value } => match value {
+                    Option.Some { value: status } => exit_opt = Option.Some { value: status },
+                    Option.None => (),
+                },
+                std.Result.Err { error: e } => fail raw_abort_failure(move child, .Io, what, io_detail(e)),
+            }
+        }
+        if stop() {
+            fail raw_abort_failure(move child, .Cancelled, what, "Git was cancelled")
+        }
+        let now: u64 = monotonic_ns()
+        if now >= deadline {
+            fail raw_abort_failure(move child, .TimedOut, what, timeout_detail(timeout_ns))
+        }
+        if raw_file_size(err_path) > STDERR_FILE_LIMIT {
+            fail raw_abort_failure(move child, .TooLarge, what, "Git wrote too much to standard error")
+        }
+        if !out_done {
+            let running: bool = exit_opt is .None
+            let remaining: u64 = deadline - now
+            let wait_ns: u64 = if !running { 0u64 } else if remaining < READ_SLICE_NS { remaining } else { READ_SLICE_NS }
+            chunk.clear()
+            let got: std.Result<u64, std.sys.IoError> = try {
+                std.Result.Ok(child.read_within(mut chunk, wait_ns)?)
+            } catch {
+                e => std.Result.Err(e),
+            }
+            match got {
+                std.Result.Ok { value: n } => if n == 0u64 {
+                    out_done = true
+                } else if append_output(mut out, chunk.view_of(), limit) {
+                    let code: i32 = match exit_opt {
+                        Option.Some { value: status } => exit_code(status),
+                        Option.None => 137i32,
+                    }
+                    std.sys.ReadPipeChild.abort(move child)
+                    let tail: Vec<u8> = raw_stderr_tail(err_path)
+                    return finish_output(move out, move tail, code, true)
+                },
+                std.Result.Err { error: e } => if e.kind is std.sys.IoKind.TimedOut {
+                    if exit_opt is .Some(_) { out_done = true }
+                } else {
+                    fail raw_abort_failure(move child, .Io, what, io_detail(e))
+                },
+            }
+        } else {
+            match exit_opt {
+                Option.Some { .. } => {
+                    let closed: std.Result<std.sys.Exit, std.sys.IoError> = try {
+                        std.Result.Ok(std.sys.ReadPipeChild.close(move child)?)
+                    } catch {
+                        e => std.Result.Err(e),
+                    }
+                    match closed {
+                        std.Result.Ok { value: status } => {
+                            let tail: Vec<u8> = raw_stderr_tail(err_path)
+                            return finish_output(move out, move tail, exit_code(status), false)
+                        },
+                        std.Result.Err { error: e } => fail phig.git.Failure { kind: .Io, what: what.clone(), detail: io_detail(e) },
+                    }
+                },
+                Option.None => {
+                    let remaining: u64 = deadline - now
+                    let slice_ns: u64 = if remaining < READ_SLICE_NS { remaining } else { READ_SLICE_NS }
+                    std.sys.Clock.sleep(std.time.nanos(slice_ns))
+                },
+            }
+        }
+    }
 }
 
 @derive(Copy, Eq)

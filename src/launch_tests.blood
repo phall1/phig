@@ -1,0 +1,61 @@
+/// Tests for launch decisions that resolve revisions before opening the browser.
+namespace phig.launch
+
+priv fn git_run(dir: str, argv: Vec<str>) -> (i32, str) needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command("git")
+    std.sys.in_dir(mut cmd, dir)
+    for a in argv { std.sys.arg(mut cmd, a) }
+    match (try { std.sys.Process.run_status(cmd)? }) {
+        std.Result.Ok { value: out } => {
+            let code: i32 = match out.status { std.sys.Exit.Code { code } => code.to_i32(), _ => -1i32 }
+            (code, out.stdout)
+        },
+        std.Result.Err { .. } => (-1i32, ""),
+    }
+}
+
+priv fn git_ok(dir: str, argv: Vec<str>) -> bool needs { std.sys.Process } {
+    let (code, _) = git_run(dir, argv)
+    code == 0i32
+}
+
+priv fn write_file(path: str, text: str) needs { std.sys.Fs } {
+    std.sys.write_text(path, text) ?? ()
+}
+
+test "inferred comparison base resolves by object id and keeps its display label" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.ProcSys, std.os.Libc } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("phig-launch")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let repo_dir: str = std.r#test.TempDir.join(td, "repo")?
+        std.sys.Fs.make_dir_all(repo_dir) ?? ()
+        assert git_ok(repo_dir, ["init", "-q", "-b", "main"])
+        assert git_ok(repo_dir, ["config", "user.name", "Test"])
+        assert git_ok(repo_dir, ["config", "user.email", "test@example.invalid"])
+        write_file(std.path.join(repo_dir, "a.txt"), "base\n")
+        assert git_ok(repo_dir, ["add", "."])
+        assert git_ok(repo_dir, ["commit", "-qm", "base"])
+        let main_out: (i32, str) = git_run(repo_dir, ["rev-parse", "main"])
+        assert main_out.0 == 0i32
+        let main_oid: str = main_out.1.trim()
+        assert git_ok(repo_dir, ["checkout", "-q", "-b", "feature"])
+        write_file(std.path.join(repo_dir, "b.txt"), "feature\n")
+        assert git_ok(repo_dir, ["add", "."])
+        assert git_ok(repo_dir, ["commit", "-qm", "feature"])
+
+        let git: phig.git.Client = phig.git.Client {}
+        let repo: phig.domain.Repository = git.discover(repo_dir)?
+        let view: phig.cli.Start = .Compare { base: Option.None, head: "HEAD", paths: [] }
+        let plan: Plan = plan(git, repo, repo_dir, view, phig.config.Config {})?
+        assert plan.compare_label == "main"
+        assert plan.compare_base_oid == main_oid
+        match plan.start {
+            .Compare { base, head, mode } => {
+                assert base == main_oid
+                assert head == "HEAD"
+                assert mode == phig.domain.CompareMode.MergeBase
+            },
+            _ => assert false,
+        }
+    }
+}

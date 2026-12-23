@@ -98,7 +98,8 @@ priv fn date_text(commit: phig.domain.Commit, s: phig.view.paint.Scene) -> str {
 }
 
 priv fn stamp(time: i64, offset: i64) -> str {
-    let local = std.i64.saturating_add(time, offset)
+    // A commit can claim any second an i64 holds; the calendar arithmetic needs room around it.
+    let local = std.num.clamp(std.i64.saturating_add(time, offset), -1_000_000_000_000_000, 1_000_000_000_000_000)
     let days = std.i64.div_floor(local, 86_400)
     let secs = local - days * 86_400
     let (year, month, day) = civil_from_days(days)

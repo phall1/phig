@@ -95,7 +95,7 @@ pub fn visible_tabs(bytes: [u8], tab: u64) -> str {
 
 /// `now`, `5m`, `3h`, `2d`, `6w`, `4mo`, `3y`: how long ago `then` was.
 pub fn age(now: i64, then: i64) -> str {
-    let s = if now > then { now - then } else { 0 }
+    let s: i64 = if now > then { std.i64.saturating_sub(now, then) } else { 0 }
     if s < 60 { return "now" }
     if s < 3600 { return "${s / 60}m" }
     if s < 86400 { return "${s / 3600}h" }

@@ -690,3 +690,15 @@ test "columns hold still as older pages arrive, and widen only for a longer auth
     assert max_age_width(a, sc) == age && phig.view.paint.width(date_text(a.history.commits[1], sc)) == age
     assert max_author_width(a) == 12
 }
+
+test "absurd commit times still draw" {
+    for time in [std.i64.MIN, std.i64.MAX, 0, -1] {
+        let c = mk(1, [], "x")
+        c.author.time = time
+        for sc in [scene(.Local, false, 0, 50_400), scene(.Iso, false, 0, 0), scene(.Relative, false, 1_700_000_000, 0), scene(.Unix, false, 0, 0)] {
+            let g = terminal.new_grid(120, 2)
+            phig.view.history.draw(mut g, app([c.clone()]), sc, phig.layout.Rect { x: 0, y: 0, w: 120, h: 2 }, true)
+            assert row_text(g, 0, 120).ends_with("01010101")
+        }
+    }
+}

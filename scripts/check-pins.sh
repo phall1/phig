@@ -31,3 +31,25 @@ if [ "$revs" != "$rev" ]; then
   printf '%s\n' "$revs" >&2
   exit 1
 fi
+
+check_lock_commits() {
+  lock=$1
+  if [ ! -f "$lock" ]; then
+    echo "check-pins: missing $lock" >&2
+    exit 1
+  fi
+  commits=$(sed -n 's/.*commit:[[:space:]]*"\([^"]*\)".*/\1/p' "$lock")
+  if [ -z "$commits" ]; then
+    echo "check-pins: $lock has no commit: pins" >&2
+    exit 1
+  fi
+  unique=$(printf '%s\n' "$commits" | sort -u)
+  if [ "$unique" != "$rev" ]; then
+    echo "check-pins: $lock commits do not match blood.rev ($rev):" >&2
+    printf '%s\n' "$unique" >&2
+    exit 1
+  fi
+}
+
+check_lock_commits "$root/package.lock"
+check_lock_commits "$root/tests/e2e/package.lock"

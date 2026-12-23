@@ -40,6 +40,10 @@ All notable changes to phig are documented here. The format follows
 - Automatic diff previews on startup and while moving in lists. Use `p` to peek or `Enter` to open.
 - The separate error panel and `retry` action. Failed lists and documents show the error in their pane, and `R`/`F5` reloads.
 
+### Security
+
+- Opening a repository no longer runs commands its own `.git/config` sets up as content filters. phig 1, like `git status` and `git diff`, ran them. Filters from your own Git configuration, such as Git LFS, still run; `docs/SECURITY.md` has the details.
+
 ### Upgrade notes
 
 - `install.sh` now installs into `~/.local/bin` unless `~/.cargo/bin` (or `$CARGO_HOME/bin`) already holds phig. `--prefix` still chooses another place.

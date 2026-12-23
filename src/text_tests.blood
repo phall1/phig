@@ -1,0 +1,11 @@
+/// Tests for visible text helpers and timestamp formatting.
+namespace phig.text
+
+test "age saturates hostile timestamp differences" {
+    assert age(std.i64.MAX, std.i64.MIN).ends_with("y")
+    assert age(std.i64.MIN, std.i64.MAX) == "now"
+    assert age(0i64, std.i64.MIN).ends_with("y")
+    assert age(60i64, 0i64) == "1m"
+    assert age(50i64, 100i64) == "now"
+    assert age(std.i64.MAX, 0i64).ends_with("y")
+}

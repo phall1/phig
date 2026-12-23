@@ -246,6 +246,7 @@ priv fn status_args(ignored: bool) -> Vec<std.bytes.Bytes> {
         arg("-z"),
         arg("--branch"),
         arg("--untracked-files=all"),
+        arg("--ignore-submodules=dirty"),
     ]
     if ignored {
         args.push(arg("--ignored=matching"))
@@ -454,8 +455,19 @@ priv fn parse_failure(what: str, bad: phig.git.parse.Bad) -> phig.git.Failure {
     phig.git.Failure { kind: .Parse, what: what.clone(), detail: printable(bad.what) }
 }
 
-priv fn run_git(c: phig.git.Client, cwd: str, args: Vec<std.bytes.Bytes>, limit: u64, what: str, stop: () -> bool) -> phig.git.process.Output needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { phig.git.Failure } {
-    phig.git.process.run(c, cwd, args.view_of(), limit, what, stop)?
+priv fn run_git(c: phig.git.Client, cwd: str, args: Vec<std.bytes.Bytes>, limit: u64, what: str, stop: () -> bool) -> phig.git.process.Output needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.os.Libc } fails { phig.git.Failure } {
+    let cwd_bytes: Vec<u8> = std.bytes.of_str(cwd)
+    let configs: Vec<(Vec<u8>, Vec<u8>)> = []
+    phig.git.process.run_in(c, cwd_bytes.view_of(), configs.view_of(), args.view_of(), limit, what, stop)?
+}
+
+priv fn run_git_bytes(c: phig.git.Client, cwd: [u8], args: Vec<std.bytes.Bytes>, limit: u64, what: str, stop: () -> bool) -> phig.git.process.Output needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.os.Libc } fails { phig.git.Failure } {
+    let configs: Vec<(Vec<u8>, Vec<u8>)> = []
+    phig.git.process.run_in(c, cwd, configs.view_of(), args.view_of(), limit, what, stop)?
+}
+
+priv fn run_repo_git(c: phig.git.Client, repo: phig.domain.Repository, args: Vec<std.bytes.Bytes>, limit: u64, what: str, stop: () -> bool) -> phig.git.process.Output needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.os.Libc } fails { phig.git.Failure } {
+    phig.git.process.run_in(c, repo.root.bytes.view_of(), repo.config_overrides.view_of(), args.view_of(), limit, what, stop)?
 }
 
 priv fn bytes_to_str_opt(bytes: [u8]) -> Option<str> {
@@ -466,15 +478,194 @@ priv fn bytes_to_str_opt(bytes: [u8]) -> Option<str> {
     }
 }
 
-priv fn path_str(p: phig.domain.Path) -> str {
-    match bytes_to_str_opt(p.bytes.view_of()) {
-        Option.Some { value: s } => s,
-        Option.None => std.text.from_utf8_lossy(p.bytes.view_of()),
-    }
+// ---------------------------------------------------------------------------
+// Repository configuration hardening
+// ---------------------------------------------------------------------------
+
+priv struct FilterChoice {
+    key: Vec<u8>
+    has_untrusted: bool
+    has_trusted: bool
+    trusted_rank: u8
+    trusted: Vec<u8>
 }
 
-priv fn root_cwd(repo: phig.domain.Repository) -> str {
-    path_str(repo.root)
+priv fn scope_rank(scope: [u8]) -> u8 {
+    if std.bytes.eq(scope, b"system") { 0u8 }
+    else if std.bytes.eq(scope, b"global") { 1u8 }
+    else if std.bytes.eq(scope, b"local") { 2u8 }
+    else if std.bytes.eq(scope, b"worktree") { 3u8 }
+    else { 4u8 }
+}
+
+/// Reads every `filter.*.{clean,smudge,process,required}` entry with its scope. A repository's
+/// own local/worktree values are untrusted; system and global values (Git LFS) are kept.
+priv fn parse_filter_overrides(bytes: [u8], what: str) -> Vec<(Vec<u8>, Vec<u8>)> fails { phig.git.Failure } {
+    let choices: Vec<FilterChoice> = []
+    let index: Map<Vec<u8>, u64> = Map.new()
+    let pos: u64 = 0
+    while pos < bytes.len() {
+        let scope_end = std.bytes.find_byte(bytes, pos, bytes.len(), 0)
+        if scope_end >= bytes.len() {
+            fail phig.git.Failure { kind: .Parse, what: what.clone(), detail: "repository configuration output is malformed" }
+        }
+        let scope: [u8] = bytes[pos..scope_end]
+        pos = scope_end + 1u64
+        if pos >= bytes.len() {
+            fail phig.git.Failure { kind: .Parse, what: what.clone(), detail: "repository configuration output is malformed" }
+        }
+        let record_end = std.bytes.find_byte(bytes, pos, bytes.len(), 0)
+        if record_end >= bytes.len() {
+            fail phig.git.Failure { kind: .Parse, what: what.clone(), detail: "repository configuration output is malformed" }
+        }
+        let record: [u8] = bytes[pos..record_end]
+        pos = record_end + 1u64
+        let nl = std.bytes.find_byte(record, 0u64, record.len(), '\n')
+        let key_end: u64 = if nl < record.len() { nl } else { record.len() }
+        let key: Vec<u8> = record[0..key_end].to_vec()
+        let value: Vec<u8> = if nl < record.len() { record[nl + 1u64..record.len()].to_vec() } else { Vec.new() }
+        let rank: u8 = scope_rank(scope)
+        match index.lookup(key) {
+            Option.Some { value: at } => {
+                if rank > 1u8 {
+                    choices[at].has_untrusted = true
+                } else if !choices[at].has_trusted || rank >= choices[at].trusted_rank {
+                    choices[at].has_trusted = true
+                    choices[at].trusted_rank = rank
+                    choices[at].trusted = value
+                }
+            },
+            Option.None => {
+                let c = FilterChoice {
+                    key: key.clone(),
+                    has_untrusted: rank > 1u8,
+                    has_trusted: !(rank > 1u8),
+                    trusted_rank: if rank > 1u8 { 0u8 } else { rank },
+                    trusted: if rank > 1u8 { Vec.new() } else { value },
+                }
+                let at: u64 = choices.len()
+                index.insert(key, at)
+                choices.push(c)
+            },
+        }
+    }
+    let out: Vec<(Vec<u8>, Vec<u8>)> = []
+    for i in 0..choices.len() {
+        if choices[i].has_untrusted {
+            let value: Vec<u8> = if choices[i].has_trusted { choices[i].trusted.clone() } else { Vec.new() }
+            out.push((choices[i].key.clone(), move value))
+        }
+    }
+    out
+}
+
+priv fn join_bytes(dir: [u8], leaf: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(dir.len + 1u64 + leaf.len)
+    out.push_bytes(dir)
+    if dir.len == 0u64 || dir[dir.len - 1u64] != '/' { out.push_byte('/') }
+    out.push_bytes(leaf)
+    out
+}
+
+priv fn contains_ascii_fold(bytes: [u8], needle: [u8]) -> bool {
+    let n: u64 = needle.len
+    if bytes.len() < n { return false }
+    let last: u64 = bytes.len() - n
+    for i in 0..=last {
+        let same: bool = for j in 0..n {
+            let a: u8 = bytes[i + j]
+            let b: u8 = needle[j]
+            let al: u8 = if a >= 'A' && a <= 'Z' { a + 32u8 } else { a }
+            if al != b { break false }
+        } else { true }
+        if same { return true }
+    }
+    false
+}
+
+priv fn contains_filter_or_include(bytes: [u8]) -> bool {
+    contains_ascii_fold(bytes, b"filter") || contains_ascii_fold(bytes, b"include")
+}
+
+priv fn config_path_may_have_filters(path_os: std.path.OsPath) -> bool needs { std.sys.Fs } {
+    let exists: bool = std.sys.Fs.exists_os(path_os) catch { std.sys.IoError { .. } => return true }
+    if !exists { return false }
+    let st: std.sys.Stat = std.sys.Fs.stat_os(path_os) catch { std.sys.IoError { .. } => return true }
+    if !(st.kind is std.sys.FileKind.File) { return true }
+    if st.len > 1_048_576u64 { return true }
+    let fd: std.os.Fd = std.sys.Fs.open_os(path_os, std.sys.OpenHow.Read) catch { std.sys.IoError { .. } => return true }
+    defer std.sys.Fs.close_quiet(move fd)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(st.len)
+    let got: u64 = std.sys.Fs.read_at(fd, 0u64, st.len, mut buf) catch { std.sys.IoError { .. } => return true }
+    if got < st.len { return true }
+    contains_filter_or_include(buf.view_of())
+}
+
+/// Cheap local-config scan avoids spawning `git config` for repositories with no filter or
+/// include directives; a suspicious local or worktree config is checked by Git itself.
+priv fn local_config_may_have_filters(repo: phig.domain.Repository) -> bool needs { std.sys.Fs } {
+    let git_dir: [u8] = repo.git_dir.bytes.view_of()
+    let common_file: Vec<u8> = join_bytes(git_dir, b"commondir")
+    let common_dir: Vec<u8> = git_dir.to_vec()
+    let common_exists: bool = std.sys.Fs.exists_os(std.path.OsPath.from_bytes(common_file.view_of())) catch { std.sys.IoError { .. } => return true }
+    if common_exists {
+    let st: std.sys.Stat = std.sys.Fs.stat_os(std.path.OsPath.from_bytes(common_file.view_of())) catch { std.sys.IoError { .. } => return true }
+    if !(st.kind is std.sys.FileKind.File) { return true }
+    if st.len > 4096u64 { return true }
+    if st.len > 0u64 {
+        let cfd: std.os.Fd = std.sys.Fs.open_os(std.path.OsPath.from_bytes(common_file.view_of()), std.sys.OpenHow.Read) catch { std.sys.IoError { .. } => return true }
+        let cbuf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(st.len)
+        let got: u64 = std.sys.Fs.read_at(cfd, 0u64, st.len, mut cbuf) catch { std.sys.IoError { .. } => { std.sys.Fs.close_quiet(move cfd); return true } }
+        std.sys.Fs.close_quiet(move cfd)
+        if got > 0u64 {
+            let raw: [u8] = cbuf.view_of()
+            let end: u64 = raw.len
+            while end > 0u64 && (raw[end - 1u64] == '\n' || raw[end - 1u64] == '\r') { end -= 1u64 }
+            if end > 0u64 {
+                let rel: [u8] = raw[0..end]
+                if rel[0] == '/' {
+                    common_dir.clear()
+                    common_dir.push_bytes(rel)
+                } else {
+                    common_dir.clear()
+                    common_dir.push_bytes(git_dir)
+                    if git_dir[git_dir.len - 1u64] != '/' { common_dir.push_byte('/') }
+                    common_dir.push_bytes(rel)
+                }
+            }
+        }
+    }
+    }
+    let common_cfg: Vec<u8> = join_bytes(common_dir.view_of(), b"config")
+    if config_path_may_have_filters(std.path.OsPath.from_bytes(common_cfg.view_of())) { return true }
+    let wt_cfg: Vec<u8> = join_bytes(git_dir, b"config.worktree")
+    config_path_may_have_filters(std.path.OsPath.from_bytes(wt_cfg.view_of()))
+}
+
+/// One bounded config read per suspicious session; repository-only filter commands are
+/// overridden on every later Git call. `-c` values run after config files, so local and worktree
+/// scopes lose.
+priv fn load_filter_overrides(c: phig.git.Client, repo: phig.domain.Repository) -> Vec<(Vec<u8>, Vec<u8>)> needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.os.Libc } fails { phig.git.Failure } {
+    if !local_config_may_have_filters(repo) {
+        return Vec.new()
+    }
+    let what: str = "read the repository configuration"
+    let args: Vec<std.bytes.Bytes> = [
+        arg("config"),
+        arg("--show-scope"),
+        arg("-z"),
+        arg("--get-regexp"),
+        arg("^filter\\..*\\.(clean|smudge|process|required)$"),
+    ]
+    let configs: Vec<(Vec<u8>, Vec<u8>)> = []
+    let out: phig.git.process.Output = phig.git.process.run_in(c, repo.root.bytes.view_of(), configs.view_of(), args.view_of(), c.output_bytes, what, { => false })?
+    if out.truncated {
+        fail phig.git.Failure { kind: .TooLarge, what: what.clone(), detail: "Git output exceeded the configured limit" }
+    }
+    if out.code != 0 && !(out.code == 1 && out.stdout.is_empty()) {
+        fail git_failure(what, out.stderr, out.code)
+    }
+    parse_filter_overrides(out.stdout.view_of(), what)?
 }
 
 // ---------------------------------------------------------------------------
@@ -575,7 +766,7 @@ priv fn parse_git_version(move out: phig.git.process.Output) -> str fails { phig
     version
 }
 
-priv fn git_version(c: phig.git.Client) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { phig.git.Failure } {
+priv fn git_version(c: phig.git.Client) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.os.Libc } fails { phig.git.Failure } {
     let what: str = "check the Git version"
     let out: phig.git.process.Output = run_git(c, "", git_version_args(), c.output_bytes, what, { => false })?
     parse_git_version(move out)?
@@ -737,7 +928,7 @@ priv fn parse_repository_fields(bytes: [u8]) -> RepoFields fails { phig.git.Fail
     RepoFields { git_dir: path_from_output(path_field), bare, format }
 }
 
-priv fn repository_fields(c: phig.git.Client, path: str) -> RepoFields needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { phig.git.Failure } {
+priv fn repository_fields(c: phig.git.Client, path: str) -> RepoFields needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.os.Libc } fails { phig.git.Failure } {
     let what: str = "open the repository"
     let args: Vec<std.bytes.Bytes> = [
         arg("rev-parse"),
@@ -759,9 +950,9 @@ priv fn repository_fields(c: phig.git.Client, path: str) -> RepoFields needs { s
     parse_repository_fields(out.stdout.view_of())?
 }
 
-priv fn symbolic_head(c: phig.git.Client, root: str) -> Option<phig.domain.Path> needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { phig.git.Failure } {
+priv fn symbolic_head(c: phig.git.Client, root: [u8]) -> Option<phig.domain.Path> needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.os.Libc } fails { phig.git.Failure } {
     let what: str = "read the repository"
-    let out: phig.git.process.Output = run_git(c, root, [arg("symbolic-ref"), arg("--quiet"), arg("HEAD")], c.output_bytes, what, { => false })?
+    let out: phig.git.process.Output = run_git_bytes(c, root, [arg("symbolic-ref"), arg("--quiet"), arg("HEAD")], c.output_bytes, what, { => false })?
     if out.truncated {
         fail phig.git.Failure { kind: .TooLarge, what: what.clone(), detail: "Git output exceeded the configured limit" }
     }
@@ -777,9 +968,9 @@ priv fn symbolic_head(c: phig.git.Client, root: str) -> Option<phig.domain.Path>
     fail git_failure(what, out.stderr, out.code)
 }
 
-priv fn resolve_oid(c: phig.git.Client, root: str, rev: str, format: phig.domain.ObjectFormat) -> phig.domain.Oid needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { phig.git.Failure } {
+priv fn resolve_oid(c: phig.git.Client, root: [u8], configs: [(Vec<u8>, Vec<u8>)], rev: str, format: phig.domain.ObjectFormat) -> phig.domain.Oid needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.os.Libc } fails { phig.git.Failure } {
     let what: str = "resolve a revision"
-    let out_raw: phig.git.process.Output = run_git(c, root, resolve_args(rev), c.output_bytes, what, { => false })?
+    let out_raw: phig.git.process.Output = phig.git.process.run_in(c, root, configs, resolve_args(rev).view_of(), c.output_bytes, what, { => false })?
     if out_raw.truncated {
         fail phig.git.Failure { kind: .TooLarge, what: what.clone(), detail: "Git output exceeded the configured limit" }
     }
@@ -796,9 +987,9 @@ priv fn resolve_oid(c: phig.git.Client, root: str, rev: str, format: phig.domain
     }
 }
 
-priv fn resolve_spec(c: phig.git.Client, root: str, id: phig.domain.Oid, path: phig.domain.Path, format: phig.domain.ObjectFormat) -> phig.domain.Oid needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { phig.git.Failure } {
+priv fn resolve_spec(c: phig.git.Client, root: [u8], configs: [(Vec<u8>, Vec<u8>)], id: phig.domain.Oid, path: phig.domain.Path, format: phig.domain.ObjectFormat) -> phig.domain.Oid needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.os.Libc } fails { phig.git.Failure } {
     let what: str = "resolve a revision"
-    let out_raw: phig.git.process.Output = run_git(c, root, rev_parse_spec_args(id, path), c.output_bytes, what, { => false })?
+    let out_raw: phig.git.process.Output = phig.git.process.run_in(c, root, configs, rev_parse_spec_args(id, path).view_of(), c.output_bytes, what, { => false })?
     if out_raw.truncated {
         fail phig.git.Failure { kind: .TooLarge, what: what.clone(), detail: "Git output exceeded the configured limit" }
     }
@@ -819,8 +1010,9 @@ priv fn show_ref_args(refp: phig.domain.Path) -> Vec<std.bytes.Bytes> {
     [arg("show-ref"), arg("--verify"), arg("--quiet"), path_arg(refp)]
 }
 
-priv fn discover_head(c: phig.git.Client, root: str, format: phig.domain.ObjectFormat, symbolic: Option<phig.domain.Path>) -> Option<phig.domain.Oid> needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { phig.git.Failure } {
-    let result: std.Result<phig.domain.Oid, phig.git.Failure> = try resolve_oid(c, root, "HEAD", format)
+priv fn discover_head(c: phig.git.Client, root: [u8], format: phig.domain.ObjectFormat, symbolic: Option<phig.domain.Path>) -> Option<phig.domain.Oid> needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.os.Libc } fails { phig.git.Failure } {
+    let configs: Vec<(Vec<u8>, Vec<u8>)> = []
+    let result: std.Result<phig.domain.Oid, phig.git.Failure> = try resolve_oid(c, root, configs.view_of(), "HEAD", format)
     match result {
         std.Result.Ok { value: id } => Option.Some { value: id },
         std.Result.Err { error: e } => {
@@ -828,7 +1020,7 @@ priv fn discover_head(c: phig.git.Client, root: str, format: phig.domain.ObjectF
                 match symbolic {
                     Option.Some { value: refp } => {
                         let check: std.Result<phig.git.process.Output, phig.git.Failure> = try {
-                            std.Result.Ok(run_git(c, root, show_ref_args(refp), c.output_bytes, "read the repository", { => false })?)
+                            std.Result.Ok(run_git_bytes(c, root, show_ref_args(refp), c.output_bytes, "read the repository", { => false })?)
                         } catch {
                             err => std.Result.Err(err),
                         }
@@ -851,7 +1043,7 @@ priv fn discover_head(c: phig.git.Client, root: str, format: phig.domain.ObjectF
     }
 }
 
-pub fn discover(c: phig.git.Client, path: str) -> phig.domain.Repository needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { phig.git.Failure } {
+pub fn discover(c: phig.git.Client, path: str) -> phig.domain.Repository needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.os.Libc } fails { phig.git.Failure } {
     if std.os.target() is .Windows {
         fail phig.git.Failure {
             kind: .UnsupportedPlatform,
@@ -872,20 +1064,25 @@ pub fn discover(c: phig.git.Client, path: str) -> phig.domain.Repository needs {
         arg("--"),
     ]
     let (version, probe): (str, phig.git.process.Output) =
-        match phig.git.process.run_pair(c, path, git_version_args(), probe_args.view_of(), c.output_bytes, c.output_bytes, "check the Git version", what, { => false }) {
+        match phig.git.process.run_pair(c, std.bytes.of_str(path), [], git_version_args(), probe_args.view_of(), c.output_bytes, c.output_bytes, "check the Git version", what, { => false }) {
             Option.Some { value: (ver_out, probe_out) } => (parse_git_version(move ver_out)?, probe_out),
             Option.None => (git_version(c)?, run_git(c, path, probe_args, c.output_bytes, what, { => false })?),
         }
     if probe.code == 0 && !probe.truncated && probe.stderr.is_empty() {
         match worktree_probe(probe.stdout.view_of(), version) {
-            Option.Some { value: repo } => return repo,
+            Option.Some { value: repo } => {
+                repo.config_overrides = load_filter_overrides(c, repo)?
+                return repo
+            },
             Option.None => (),
         }
     }
-    discover_separately(c, path, version)?
+    let repo: phig.domain.Repository = discover_separately(c, path, version)?
+    repo.config_overrides = load_filter_overrides(c, repo)?
+    repo
 }
 
-priv fn discover_separately(c: phig.git.Client, path: str, version: str) -> phig.domain.Repository needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { phig.git.Failure } {
+priv fn discover_separately(c: phig.git.Client, path: str, version: str) -> phig.domain.Repository needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.os.Libc } fails { phig.git.Failure } {
     let what: str = "open the repository"
     let fields: RepoFields = repository_fields(c, path)?
     let root: phig.domain.Path = if fields.bare {
@@ -900,13 +1097,12 @@ priv fn discover_separately(c: phig.git.Client, path: str, version: str) -> phig
         let ok: phig.git.process.Output = require_ok(move out, what)?
         path_from_output(ok.stdout.view_of())
     }
-    let root_text: str = path_str(root)
-    let symbolic: Option<phig.domain.Path> = symbolic_head(c, root_text)?
+    let symbolic: Option<phig.domain.Path> = symbolic_head(c, root.bytes.view_of())?
     let branch: Option<str> = match symbolic {
         Option.Some { value: refp } => Option.Some { value: branch_name(refp.bytes.view_of()) },
         Option.None => Option.None,
     }
-    let head: Option<phig.domain.Oid> = discover_head(c, root_text, fields.format, symbolic)?
+    let head: Option<phig.domain.Oid> = discover_head(c, root.bytes.view_of(), fields.format, symbolic)?
     phig.domain.Repository {
         root,
         git_dir: fields.git_dir,
@@ -947,25 +1143,24 @@ priv fn parse_history_out(out: phig.git.process.Output, limit: u64) -> phig.git.
     phig.git.Loaded.History { commits, more }
 }
 
-priv fn commit_target(c: phig.git.Client, repo: phig.domain.Repository, rev: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { phig.git.Failure } {
+priv fn commit_target(c: phig.git.Client, repo: phig.domain.Repository, rev: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.os.Libc } fails { phig.git.Failure } {
     if repo.format != phig.domain.ObjectFormat.Unknown && std.text.trim(rev) == rev {
         if parse_oid_text(rev, repo.format) is Option.Some { value: _ } {
             return prefixed(rev, "^{commit}")
         }
     }
-    let id: phig.domain.Oid = resolve_oid(c, root_cwd(repo), rev, repo.format)?
+    let id: phig.domain.Oid = resolve_oid(c, repo.root.bytes.view_of(), repo.config_overrides.view_of(), rev, repo.format)?
     id.hex()
 }
 
 /// The commit metadata and its patch against the first parent run as two Git processes at
 /// once. Answers `None` when either does not finish cleanly; the caller then runs them apart so
 /// every failure and limit keeps its single-path wording.
-priv fn load_commit_together(c: phig.git.Client, repo: phig.domain.Repository, target: str, stop: () -> bool) -> Option<phig.git.Loaded> needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
-    let cwd: str = root_cwd(repo)
+priv fn load_commit_together(c: phig.git.Client, repo: phig.domain.Repository, target: str, stop: () -> bool) -> Option<phig.git.Loaded> needs { std.sys.Process, std.sys.Env } {
     let meta_args: Vec<std.bytes.Bytes> = commit_metadata_args(target)
     let patch_args: Vec<std.bytes.Bytes> = commit_patch_args(c, target)
     let (meta_raw, patch_raw): (phig.git.process.Output, phig.git.process.Output) =
-        phig.git.process.run_pair(c, cwd, meta_args.view_of(), patch_args.view_of(), c.output_bytes, max_u64(1u64, c.patch_bytes), "open the commit", "read the commit diff", stop)?
+        phig.git.process.run_pair(c, repo.root.bytes, repo.config_overrides, meta_args.view_of(), patch_args.view_of(), c.output_bytes, max_u64(1u64, c.patch_bytes), "open the commit", "read the commit diff", stop)?
     if meta_raw.truncated || meta_raw.code != 0 { return Option.None }
     let commit: phig.domain.Commit = phig.git.parse.commit(meta_raw.stdout.view_of()) catch { phig.git.parse.Bad { .. } => return Option.None }
     if patch_raw.truncated || patch_raw.code == 0 {
@@ -978,7 +1173,7 @@ priv fn load_commit_together(c: phig.git.Client, repo: phig.domain.Repository, t
     Option.None
 }
 
-priv fn load_commit(c: phig.git.Client, repo: phig.domain.Repository, rev: str, parent_index: u64, paths: Vec<phig.domain.Path>, stop: () -> bool) -> phig.git.Loaded needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { phig.git.Failure } {
+priv fn load_commit(c: phig.git.Client, repo: phig.domain.Repository, rev: str, parent_index: u64, paths: Vec<phig.domain.Path>, stop: () -> bool) -> phig.git.Loaded needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.os.Libc } fails { phig.git.Failure } {
     let what: str = "open the commit"
     let target: str = commit_target(c, repo, rev)?
     if parent_index == 0u64 && paths.is_empty() {
@@ -987,7 +1182,7 @@ priv fn load_commit(c: phig.git.Client, repo: phig.domain.Repository, rev: str, 
             Option.None => (),
         }
     }
-    let meta_raw: phig.git.process.Output = run_git(c, root_cwd(repo), commit_metadata_args(target), c.output_bytes, what, stop)?
+    let meta_raw: phig.git.process.Output = run_repo_git(c, repo, commit_metadata_args(target), c.output_bytes, what, stop)?
     let meta: phig.git.process.Output = require_ok(move meta_raw, what)?
     let commit: phig.domain.Commit = phig.git.parse.commit(meta.stdout.view_of()) catch {
         bad => fail parse_failure(what, bad),
@@ -1004,7 +1199,7 @@ priv fn load_commit(c: phig.git.Client, repo: phig.domain.Repository, rev: str, 
         }
     }
     let diff_args_vec: Vec<std.bytes.Bytes> = commit_diff_args(c, commit.id, parent, paths)
-    let patch_raw: phig.git.process.Output = run_git(c, root_cwd(repo), diff_args_vec, max_u64(1u64, c.patch_bytes), "read the commit diff", stop)?
+    let patch_raw: phig.git.process.Output = run_repo_git(c, repo, diff_args_vec, max_u64(1u64, c.patch_bytes), "read the commit diff", stop)?
     if !patch_raw.truncated && patch_raw.code != 0 {
         fail git_failure("read the commit diff", patch_raw.stderr, patch_raw.code)
     }
@@ -1090,14 +1285,14 @@ priv fn parse_oid_lines(bytes: [u8], format: phig.domain.ObjectFormat, what: str
     ids
 }
 
-priv fn load_compare(c: phig.git.Client, repo: phig.domain.Repository, base: str, head: str, mode: phig.domain.CompareMode, paths: Vec<phig.domain.Path>, stop: () -> bool) -> phig.git.Loaded needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { phig.git.Failure } {
+priv fn load_compare(c: phig.git.Client, repo: phig.domain.Repository, base: str, head: str, mode: phig.domain.CompareMode, paths: Vec<phig.domain.Path>, stop: () -> bool) -> phig.git.Loaded needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.os.Libc } fails { phig.git.Failure } {
     let what: str = "compare revisions"
-    let root: str = root_cwd(repo)
-    let resolved_head: phig.domain.Oid = resolve_oid(c, root, head, repo.format)?
-    let requested_base: phig.domain.Oid = resolve_oid(c, root, base, repo.format)?
+    let root: [u8] = repo.root.bytes.view_of()
+    let resolved_head: phig.domain.Oid = resolve_oid(c, root, repo.config_overrides.view_of(), head, repo.format)?
+    let requested_base: phig.domain.Oid = resolve_oid(c, root, repo.config_overrides.view_of(), base, repo.format)?
     let merge_base: Option<phig.domain.Oid> = match mode {
         phig.domain.CompareMode.MergeBase => {
-            let out_raw: phig.git.process.Output = run_git(c, root, merge_base_args(requested_base, resolved_head), c.output_bytes, what, stop)?
+            let out_raw: phig.git.process.Output = run_repo_git(c, repo, merge_base_args(requested_base, resolved_head), c.output_bytes, what, stop)?
             if out_raw.truncated {
                 fail phig.git.Failure { kind: .TooLarge, what: what.clone(), detail: "Git output exceeded the configured limit" }
             }
@@ -1119,20 +1314,23 @@ priv fn load_compare(c: phig.git.Client, repo: phig.domain.Repository, base: str
         phig.domain.CompareMode.Exact => Option.None,
     }
     let resolved_base: phig.domain.Oid = merge_base ?? requested_base
-    let counts_out: phig.git.process.Output = run_git(c, root, ahead_behind_args(requested_base, resolved_head), c.output_bytes, what, stop)?
+    let counts_out: phig.git.process.Output = run_repo_git(c, repo, ahead_behind_args(requested_base, resolved_head), c.output_bytes, what, stop)?
     let counts: phig.git.process.Output = require_ok(move counts_out, what)?
     let pair: (u64, u64) = parse_count_pair(counts.stdout.view_of(), what)?
     let ahead: u64 = pair.1
     let behind: u64 = pair.0
-    let patch_raw: phig.git.process.Output = run_git(c, root, compare_diff_args(c, resolved_base, resolved_head, paths), max_u64(1u64, c.patch_bytes), "read the comparison diff", stop)?
+    let patch_raw: phig.git.process.Output = run_repo_git(c, repo, compare_diff_args(c, resolved_base, resolved_head, paths), max_u64(1u64, c.patch_bytes), "read the comparison diff", stop)?
     if !patch_raw.truncated && patch_raw.code != 0 {
         fail git_failure("read the comparison diff", patch_raw.stderr, patch_raw.code)
     }
     let truncated: bool = patch_raw.truncated
     let diff: phig.domain.Diff = phig.git.patch.parse(move patch_raw.stdout, truncated)
+    let requested_base_label: str = if !repo.compare_label.is_empty() && base == repo.compare_base_oid {
+        repo.compare_label.clone()
+    } else { base.clone() }
     let comparison: phig.domain.Comparison = phig.domain.Comparison {
         mode,
-        requested_base: base.clone(),
+        requested_base: requested_base_label,
         requested_head: head.clone(),
         base: resolved_base,
         head: resolved_head,
@@ -1143,40 +1341,48 @@ priv fn load_compare(c: phig.git.Client, repo: phig.domain.Repository, base: str
     phig.git.Loaded.Compare { comparison, diff }
 }
 
-priv fn parse_nul_paths(bytes: [u8]) -> Vec<Vec<u8>> {
+/// Splits NUL-terminated untracked paths, copying at most `cap` entries while counting all.
+priv fn parse_untracked_paths(bytes: [u8], cap: u64) -> (Vec<Vec<u8>>, u64) {
     let out: Vec<Vec<u8>> = []
-    let start: u64 = 0u64
+    let count: u64 = 0
+    let start: u64 = 0
     for i in 0..bytes.len() {
         if bytes[i] != 0u8 { continue }
         if i > start {
-            let item: Vec<u8> = Vec.with_capacity(i - start)
-            item.push_bytes(bytes[start..i])
-            out.push(move item)
+            if count < cap {
+                let item: Vec<u8> = Vec.with_capacity(i - start)
+                item.push_bytes(bytes[start..i])
+                out.push(move item)
+            }
+            count += 1u64
         }
         start = i + 1u64
     }
     if start < bytes.len() {
-        let item: Vec<u8> = Vec.with_capacity(bytes.len() - start)
-        item.push_bytes(bytes[start..bytes.len()])
-        out.push(move item)
+        if count < cap {
+            let item: Vec<u8> = Vec.with_capacity(bytes.len() - start)
+            item.push_bytes(bytes[start..bytes.len()])
+            out.push(move item)
+        }
+        count += 1u64
     }
-    out
+    (out, count)
 }
 
-priv fn count_untracked(c: phig.git.Client, repo: phig.domain.Repository, path: Option<phig.domain.Path>, stop: () -> bool) -> Vec<Vec<u8>> needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { phig.git.Failure } {
+priv fn count_untracked(c: phig.git.Client, repo: phig.domain.Repository, path: Option<phig.domain.Path>, stop: () -> bool) -> (Vec<Vec<u8>>, u64) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.os.Libc } fails { phig.git.Failure } {
     let what: str = "read the working tree changes"
-    let out_raw: phig.git.process.Output = run_git(c, root_cwd(repo), untracked_list_args(path), c.output_bytes, what, stop)?
+    let out_raw: phig.git.process.Output = run_repo_git(c, repo, untracked_list_args(path), c.output_bytes, what, stop)?
     let out: phig.git.process.Output = require_ok(move out_raw, what)?
-    parse_nul_paths(out.stdout.view_of())
+    parse_untracked_paths(out.stdout.view_of(), MAX_UNTRACKED_FILES)
 }
 
-priv fn load_working(c: phig.git.Client, repo: phig.domain.Repository, path: Option<phig.domain.Path>, side: phig.git.Side, stop: () -> bool) -> phig.git.Loaded needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { phig.git.Failure } {
+priv fn load_working(c: phig.git.Client, repo: phig.domain.Repository, path: Option<phig.domain.Path>, side: phig.git.Side, stop: () -> bool) -> phig.git.Loaded needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.os.Libc } fails { phig.git.Failure } {
     let what: str = "read the working tree changes"
     if repo.bare {
         fail phig.git.Failure { kind: .Git, what: what.clone(), detail: "working-tree diff is unavailable in a bare repository" }
     }
     let limit: u64 = max_u64(1u64, c.patch_bytes)
-    let tracked_raw: phig.git.process.Output = run_git(c, root_cwd(repo), working_args(c, repo, path, side), limit, what, stop)?
+    let tracked_raw: phig.git.process.Output = run_repo_git(c, repo, working_args(c, repo, path, side), limit, what, stop)?
     let truncated: bool = tracked_raw.truncated
     if !tracked_raw.truncated && tracked_raw.code != 0 {
         fail git_failure(what, tracked_raw.stderr, tracked_raw.code)
@@ -1188,9 +1394,10 @@ priv fn load_working(c: phig.git.Client, repo: phig.domain.Repository, path: Opt
         phig.git.Side.Staged => false,
     }
     if with_untracked && !truncated {
-        let untracked: Vec<Vec<u8>> = count_untracked(c, repo, path, stop)?
-        let upto: u64 = if untracked.len() > MAX_UNTRACKED_FILES { MAX_UNTRACKED_FILES } else { untracked.len() }
-        if untracked.len() > MAX_UNTRACKED_FILES {
+        let pair: (Vec<Vec<u8>>, u64) = count_untracked(c, repo, path, stop)?
+        let untracked: Vec<Vec<u8>> = pair.0
+        let upto: u64 = untracked.len()
+        if pair.1 > MAX_UNTRACKED_FILES {
             truncated = true
         }
         for i in 0..upto {
@@ -1200,7 +1407,7 @@ priv fn load_working(c: phig.git.Client, repo: phig.domain.Repository, path: Opt
                 break
             }
             let uargs: Vec<std.bytes.Bytes> = untracked_diff_args(c, untracked[i].view_of())
-            let uraw: phig.git.process.Output = run_git(c, root_cwd(repo), uargs, room, what, stop)?
+            let uraw: phig.git.process.Output = run_repo_git(c, repo, uargs, room, what, stop)?
             if !uraw.truncated {
                 let ok: bool = uraw.code == 0 || ((uraw.code == 1 || uraw.code == 123) && uraw.stderr.is_empty())
                 if !ok {
@@ -1222,21 +1429,21 @@ priv fn load_working(c: phig.git.Client, repo: phig.domain.Repository, path: Opt
     phig.git.Loaded.Working { diff }
 }
 
-priv fn load_refs_inner(c: phig.git.Client, repo: phig.domain.Repository, stop: () -> bool) -> Vec<phig.domain.Ref> needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { phig.git.Failure } {
+priv fn load_refs_inner(c: phig.git.Client, repo: phig.domain.Repository, stop: () -> bool) -> Vec<phig.domain.Ref> needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.os.Libc } fails { phig.git.Failure } {
     let what: str = "read the refs"
-    let out_raw: phig.git.process.Output = run_git(c, root_cwd(repo), refs_args(), c.output_bytes, what, stop)?
+    let out_raw: phig.git.process.Output = run_repo_git(c, repo, refs_args(), c.output_bytes, what, stop)?
     let out: phig.git.process.Output = require_ok(move out_raw, what)?
     phig.git.parse.refs(out.stdout.view_of()) catch {
         bad => fail parse_failure(what, bad),
     }
 }
 
-priv fn load_status(c: phig.git.Client, repo: phig.domain.Repository, ignored: bool, stop: () -> bool) -> phig.git.Loaded needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { phig.git.Failure } {
+priv fn load_status(c: phig.git.Client, repo: phig.domain.Repository, ignored: bool, stop: () -> bool) -> phig.git.Loaded needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.os.Libc } fails { phig.git.Failure } {
     let what: str = "read the status"
     if repo.bare {
         fail phig.git.Failure { kind: .Git, what: what.clone(), detail: "working-tree status is unavailable in a bare repository" }
     }
-    let out_raw: phig.git.process.Output = run_git(c, root_cwd(repo), status_args(ignored), c.output_bytes, what, stop)?
+    let out_raw: phig.git.process.Output = run_repo_git(c, repo, status_args(ignored), c.output_bytes, what, stop)?
     let out: phig.git.process.Output = require_ok(move out_raw, what)?
     let status: phig.domain.Status = phig.git.parse.status(out.stdout.view_of()) catch {
         bad => fail parse_failure(what, bad),
@@ -1244,10 +1451,10 @@ priv fn load_status(c: phig.git.Client, repo: phig.domain.Repository, ignored: b
     phig.git.Loaded.Status { status }
 }
 
-priv fn load_tree(c: phig.git.Client, repo: phig.domain.Repository, rev: str, path: Option<phig.domain.Path>, stop: () -> bool) -> phig.git.Loaded needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { phig.git.Failure } {
+priv fn load_tree(c: phig.git.Client, repo: phig.domain.Repository, rev: str, path: Option<phig.domain.Path>, stop: () -> bool) -> phig.git.Loaded needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.os.Libc } fails { phig.git.Failure } {
     let what: str = "read the tree"
-    let resolved: phig.domain.Oid = resolve_oid(c, root_cwd(repo), rev, repo.format)?
-    let out_raw: phig.git.process.Output = run_git(c, root_cwd(repo), tree_args(resolved, path), c.output_bytes, what, stop)?
+    let resolved: phig.domain.Oid = resolve_oid(c, repo.root.bytes.view_of(), repo.config_overrides.view_of(), rev, repo.format)?
+    let out_raw: phig.git.process.Output = run_repo_git(c, repo, tree_args(resolved, path), c.output_bytes, what, stop)?
     let out: phig.git.process.Output = require_ok(move out_raw, what)?
     let entries: Vec<phig.domain.TreeEntry> = phig.git.parse.tree(out.stdout.view_of()) catch {
         bad => fail parse_failure(what, bad),
@@ -1255,10 +1462,10 @@ priv fn load_tree(c: phig.git.Client, repo: phig.domain.Repository, rev: str, pa
     phig.git.Loaded.Tree { entries }
 }
 
-priv fn load_paths(c: phig.git.Client, repo: phig.domain.Repository, rev: str, stop: () -> bool) -> phig.git.Loaded needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { phig.git.Failure } {
+priv fn load_paths(c: phig.git.Client, repo: phig.domain.Repository, rev: str, stop: () -> bool) -> phig.git.Loaded needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.os.Libc } fails { phig.git.Failure } {
     let what: str = "read the file list"
-    let resolved: phig.domain.Oid = resolve_oid(c, root_cwd(repo), rev, repo.format)?
-    let out_raw: phig.git.process.Output = run_git(c, root_cwd(repo), paths_args(resolved), c.output_bytes, what, stop)?
+    let resolved: phig.domain.Oid = resolve_oid(c, repo.root.bytes.view_of(), repo.config_overrides.view_of(), rev, repo.format)?
+    let out_raw: phig.git.process.Output = run_repo_git(c, repo, paths_args(resolved), c.output_bytes, what, stop)?
     let out: phig.git.process.Output = require_ok(move out_raw, what)?
     let paths: Vec<phig.domain.Path> = phig.git.parse.paths(out.stdout.view_of()) catch {
         bad => fail parse_failure(what, bad),
@@ -1279,47 +1486,171 @@ priv fn zero_oid() -> phig.domain.Oid {
     phig.domain.Oid { len: 0u8, raw: [0u8; 32] }
 }
 
-priv fn has_parent_component(bytes: [u8]) -> bool {
-    let start: u64 = 0u64
-    for i in 0..bytes.len() {
-        if bytes[i] != '/' { continue }
-        if i == start + 2u64 && bytes[start] == '.' && bytes[start + 1u64] == '.' {
-            return true
-        }
-        start = i + 1u64
+priv fn rest_is_slashes(bytes: [u8], from: u64) -> bool {
+    for i in from..bytes.len() {
+        if bytes[i] != '/' { return false }
     }
-    bytes.len() == start + 2u64 && bytes.len() >= 2u64 && bytes[bytes.len() - 2u64] == '.' && bytes[bytes.len() - 1u64] == '.'
+    true
 }
 
-priv fn load_working_blob(repo: phig.domain.Repository, path: phig.domain.Path, limit: u64) -> phig.domain.Blob needs { std.sys.Fs } fails { phig.git.Failure } {
+priv fn errno_message(e: std.os.Errno) -> str {
+    std.os.Errno.message(e)
+}
+
+/// Opens a regular file under `start` without ever following a symbolic link in an intermediate
+/// directory; a final symbolic link is resolved by hand, staying beneath `root`, so absolute and
+/// `..` targets cannot escape. `depth` is `start`'s distance below `root`.
+priv fn open_beneath(move start: std.os.DirFd, depth: u64, rel: [u8], root: [u8], links: u64, what: str) -> std.os.Fd needs { std.os.Libc } fails { phig.git.Failure } {
+    let cur: std.os.DirFd = move start
+    let level: u64 = depth
+    let path: Vec<u8> = rel.to_vec()
+    let pos: u64 = 0
+    let remaining_links: u64 = links
+    loop {
+        while pos < path.len() && path[pos] == '/' { pos += 1u64 }
+        if pos >= path.len() {
+            std.os.DirFd.close_quiet(move cur)
+            fail phig.git.Failure { kind: .Io, what: what.clone(), detail: "refusing a non-regular file" }
+        }
+        let slash = std.bytes.find_byte(path.view_of(), pos, path.len(), '/')
+        let end: u64 = if slash < path.len() { slash } else { path.len() }
+        let comp: [u8] = path.view_of()[pos..end]
+        let last: bool = end >= path.len() || rest_is_slashes(path.view_of(), slash + 1u64)
+        if std.bytes.eq(comp, b".") {
+            pos = if slash < path.len() { slash + 1u64 } else { path.len() }
+            continue
+        }
+        if std.bytes.eq(comp, b"..") {
+            if level == 0u64 {
+                std.os.DirFd.close_quiet(move cur)
+                fail phig.git.Failure { kind: .Io, what: what.clone(), detail: "refusing a path outside the repository" }
+            }
+            let parent: std.os.DirFd = std.os.DirFd.open_dir_at_nofollow_bytes(cur, b"..") catch {
+                e => {
+                    std.os.DirFd.close_quiet(move cur)
+                    fail phig.git.Failure { kind: .Io, what: what.clone(), detail: "could not open a parent directory: ${errno_message(e)}" }
+                },
+            }
+            std.os.DirFd.close_quiet(move cur)
+            cur = parent
+            level -= 1u64
+            pos = if slash < path.len() { slash + 1u64 } else { path.len() }
+            continue
+        }
+        if !last {
+            let next: std.os.DirFd = std.os.DirFd.open_dir_at_nofollow_bytes(cur, comp) catch {
+                e => {
+                    std.os.DirFd.close_quiet(move cur)
+                    fail phig.git.Failure { kind: .Io, what: what.clone(), detail: "refusing a symbolic link or non-directory in the path: ${errno_message(e)}" }
+                },
+            }
+            std.os.DirFd.close_quiet(move cur)
+            cur = next
+            level += 1u64
+            pos = slash + 1u64
+            continue
+        }
+        let st: std.sys.CStat = cur.fstatat_bytes(comp, std.os.AT_SYMLINK_NOFOLLOW) catch {
+            e => {
+                std.os.DirFd.close_quiet(move cur)
+                fail phig.git.Failure { kind: .Io, what: what.clone(), detail: "could not inspect ${printable_path(comp)}: ${errno_message(e)}" }
+            },
+        }
+        let mode: u16 = std.sys.stat_mode(st)
+        let kind_bits: u16 = mode & 0o170000u16
+        if kind_bits == 0o120000u16 {
+            if remaining_links == 0u64 {
+                std.os.DirFd.close_quiet(move cur)
+                fail phig.git.Failure { kind: .Io, what: what.clone(), detail: "refusing a symbolic link loop" }
+            }
+            let name: Option<str> = bytes_to_str_opt(comp)
+            let .Some(name_text) = name else {
+                std.os.DirFd.close_quiet(move cur)
+                fail phig.git.Failure { kind: .Io, what: what.clone(), detail: "refusing a symbolic link with a non-text name" }
+            }
+            let target_buf: [u8; 4096] = [0u8; 4096]
+            let n: u64 = std.os.readlinkat(cur, name_text, mut target_buf) catch {
+                e => {
+                    std.os.DirFd.close_quiet(move cur)
+                    fail phig.git.Failure { kind: .Io, what: what.clone(), detail: "could not read a symbolic link: ${errno_message(e)}" }
+                },
+            }
+            if n >= 4096u64 {
+                std.os.DirFd.close_quiet(move cur)
+                fail phig.git.Failure { kind: .Io, what: what.clone(), detail: "refusing an overlong symbolic link target" }
+            }
+            let target: Vec<u8> = target_buf[0..n].to_vec()
+            if target.is_empty() {
+                std.os.DirFd.close_quiet(move cur)
+                fail phig.git.Failure { kind: .Io, what: what.clone(), detail: "refusing an empty symbolic link target" }
+            }
+            if target[0] == '/' {
+                std.os.DirFd.close_quiet(move cur)
+                let .Some(rel_part) = absolute_under_root(target.view_of(), root) else {
+                    fail phig.git.Failure { kind: .Io, what: what.clone(), detail: "refusing a symbolic link outside the repository" }
+                }
+                let root_dir: std.os.DirFd = std.os.DirFd.open_dir_bytes(root) catch {
+                    e => fail phig.git.Failure { kind: .Io, what: what.clone(), detail: "could not open the repository root: ${errno_message(e)}" }
+                }
+                return open_beneath(move root_dir, 0u64, rel_part.view_of(), root, remaining_links - 1u64, what)?
+            }
+            return open_beneath(move cur, level, target.view_of(), root, remaining_links - 1u64, what)?
+        }
+        if kind_bits == 0o040000u16 {
+            std.os.DirFd.close_quiet(move cur)
+            fail phig.git.Failure { kind: .Io, what: what.clone(), detail: "refusing a non-regular file" }
+        }
+        let flags: i32 = std.sys.open_flags(std.sys.OpenHow.ReadNonBlockNoFollow)
+        let fd: std.os.Fd = cur.open_at_bytes(comp, flags, 0u32) catch {
+            e => {
+                std.os.DirFd.close_quiet(move cur)
+                fail phig.git.Failure { kind: .Io, what: what.clone(), detail: "could not open ${printable_path(comp)}: ${errno_message(e)}" }
+            },
+        }
+        std.os.DirFd.close_quiet(move cur)
+        return fd
+    }
+}
+
+priv fn printable_path(bytes: [u8]) -> str {
+    phig.text.visible(bytes)
+}
+
+/// Rewrites an absolute symlink target as a path relative to `root`; refuses targets outside it.
+priv fn absolute_under_root(target: [u8], root: [u8]) -> Option<Vec<u8>> {
+    if std.bytes.eq(root, b"/") {
+        if target.len <= 1u64 { return Option.None }
+        return Option.Some(target[1..target.len()].to_vec())
+    }
+    if target.len <= root.len || !std.bytes.starts_with(target, root) {
+        return Option.None
+    }
+    if target[root.len] != '/' {
+        return Option.None
+    }
+    Option.Some(target[root.len + 1u64..target.len()].to_vec())
+}
+
+priv fn load_working_blob(repo: phig.domain.Repository, path: phig.domain.Path, limit: u64) -> phig.domain.Blob needs { std.sys.Fs, std.os.Libc } fails { phig.git.Failure } {
     let what: str = "read the file"
     if repo.bare {
         fail phig.git.Failure { kind: .Git, what: what.clone(), detail: "the working tree is unavailable in a bare repository" }
     }
-    let rel_os: std.path.OsPath = std.path.OsPath.from_bytes(path.bytes.view_of())
-    if rel_os.is_absolute() {
+    let rel: [u8] = path.bytes.view_of()
+    if rel.len == 0u64 {
+        fail phig.git.Failure { kind: .Io, what: what.clone(), detail: "refusing an empty path" }
+    }
+    if rel[0] == '/' {
         fail phig.git.Failure { kind: .Io, what: what.clone(), detail: "refusing a path outside the repository" }
     }
-    let root_os: std.path.OsPath = std.path.OsPath.from_bytes(repo.root.bytes.view_of())
-    let joined_os: std.path.OsPath = root_os.join(path.bytes.view_of())
-    let opened_os: std.path.OsPath = joined_os.clone()
-    let root_text: Option<str> = bytes_to_str_opt(repo.root.bytes.view_of())
-    let target_text: Option<str> = bytes_to_str_opt(joined_os.view_of())
-    if root_text is Option.Some { value: rt } && target_text is Option.Some { value: tt } {
-        let canonical_root: str = try { std.sys.Fs.resolve(rt)? } catch { e => fail fs_failure(what, e) }
-        let canonical_target: str = try { std.sys.Fs.resolve(tt)? } catch { e => fail fs_failure(what, e) }
-        if !std.path.is_under_in(std.path.host_flavor(), canonical_target, canonical_root) {
-            fail phig.git.Failure { kind: .Io, what: what.clone(), detail: "refusing a symbolic link outside the repository" }
-        }
-        opened_os = std.path.OsPath.from_str(canonical_target)
-    } else if has_parent_component(path.bytes.view_of()) {
-        fail phig.git.Failure { kind: .Io, what: what.clone(), detail: "refusing a path outside the repository" }
+    if std.bytes.find_byte(rel, 0u64, rel.len, 0u8) < rel.len {
+        fail phig.git.Failure { kind: .Io, what: what.clone(), detail: "refusing a path containing a NUL byte" }
     }
-    let fd: std.os.Fd = try {
-        std.sys.Fs.open_os(opened_os, std.sys.OpenHow.ReadNonBlockNoFollow)?
-    } catch {
-        e => fail fs_failure(what, e),
+    let root_bytes: [u8] = repo.root.bytes.view_of()
+    let root_dir: std.os.DirFd = std.os.DirFd.open_dir_bytes(root_bytes) catch {
+        e => fail phig.git.Failure { kind: .Io, what: what.clone(), detail: "could not open the repository root: ${errno_message(e)}" }
     }
+    let fd: std.os.Fd = open_beneath(move root_dir, 0u64, rel, root_bytes, 32u64, what)?
     defer std.sys.Fs.close_quiet(move fd)
     let stat: std.sys.Stat = try {
         std.sys.Fs.stat_fd(fd)?
@@ -1388,20 +1719,20 @@ priv fn parse_single_size(bytes: [u8], what: str) -> u64 fails { phig.git.Failur
     }
 }
 
-priv fn load_file(c: phig.git.Client, repo: phig.domain.Repository, rev: str, path: phig.domain.Path, stop: () -> bool) -> phig.git.Loaded needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { phig.git.Failure } {
+priv fn load_file(c: phig.git.Client, repo: phig.domain.Repository, rev: str, path: phig.domain.Path, stop: () -> bool) -> phig.git.Loaded needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.os.Libc } fails { phig.git.Failure } {
     let blob_limit: u64 = max_u64(1u64, c.blob_bytes)
     if rev.is_empty() {
         let blob: phig.domain.Blob = load_working_blob(repo, path, blob_limit)?
         return phig.git.Loaded.File { blob }
     }
     let what: str = "read the file"
-    let root: str = root_cwd(repo)
-    let commit: phig.domain.Oid = resolve_oid(c, root, rev, repo.format)?
-    let blob_id: phig.domain.Oid = resolve_spec(c, root, commit, path, repo.format)?
-    let size_raw: phig.git.process.Output = run_git(c, root, cat_file_size_args(blob_id), c.output_bytes, what, stop)?
+    let root: [u8] = repo.root.bytes.view_of()
+    let commit: phig.domain.Oid = resolve_oid(c, root, repo.config_overrides.view_of(), rev, repo.format)?
+    let blob_id: phig.domain.Oid = resolve_spec(c, root, repo.config_overrides.view_of(), commit, path, repo.format)?
+    let size_raw: phig.git.process.Output = run_repo_git(c, repo, cat_file_size_args(blob_id), c.output_bytes, what, stop)?
     let size_out: phig.git.process.Output = require_ok(move size_raw, what)?
     let size: u64 = parse_single_size(size_out.stdout.view_of(), what)?
-    let blob_raw: phig.git.process.Output = run_git(c, root, cat_file_blob_args(blob_id), blob_limit, what, stop)?
+    let blob_raw: phig.git.process.Output = run_repo_git(c, repo, cat_file_blob_args(blob_id), blob_limit, what, stop)?
     if !blob_raw.truncated && blob_raw.code != 0 {
         fail git_failure(what, blob_raw.stderr, blob_raw.code)
     }
@@ -1421,11 +1752,10 @@ priv fn load_file(c: phig.git.Client, repo: phig.domain.Repository, rev: str, pa
     phig.git.Loaded.File { blob }
 }
 
-priv fn load_blame(c: phig.git.Client, repo: phig.domain.Repository, rev: str, path: phig.domain.Path, stop: () -> bool) -> phig.git.Loaded needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { phig.git.Failure } {
+priv fn load_blame(c: phig.git.Client, repo: phig.domain.Repository, rev: str, path: phig.domain.Path, stop: () -> bool) -> phig.git.Loaded needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.os.Libc } fails { phig.git.Failure } {
     let what: str = "read the blame"
-    let root: str = root_cwd(repo)
-    let resolved: phig.domain.Oid = resolve_oid(c, root, rev, repo.format)?
-    let out_raw: phig.git.process.Output = run_git(c, root, blame_args(resolved, path), c.output_bytes, what, stop)?
+    let resolved: phig.domain.Oid = resolve_oid(c, repo.root.bytes.view_of(), repo.config_overrides.view_of(), rev, repo.format)?
+    let out_raw: phig.git.process.Output = run_repo_git(c, repo, blame_args(resolved, path), c.output_bytes, what, stop)?
     let out: phig.git.process.Output = require_ok(move out_raw, what)?
     let lines: Vec<phig.domain.BlameLine> = phig.git.parse.blame(out.stdout.view_of()) catch {
         bad => fail parse_failure(what, bad),
@@ -1433,9 +1763,9 @@ priv fn load_blame(c: phig.git.Client, repo: phig.domain.Repository, rev: str, p
     phig.git.Loaded.Blame { lines }
 }
 
-priv fn load_stashes(c: phig.git.Client, repo: phig.domain.Repository, stop: () -> bool) -> phig.git.Loaded needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { phig.git.Failure } {
+priv fn load_stashes(c: phig.git.Client, repo: phig.domain.Repository, stop: () -> bool) -> phig.git.Loaded needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.os.Libc } fails { phig.git.Failure } {
     let what: str = "read the stashes"
-    let out_raw: phig.git.process.Output = run_git(c, root_cwd(repo), stashes_args(), c.output_bytes, what, stop)?
+    let out_raw: phig.git.process.Output = run_repo_git(c, repo, stashes_args(), c.output_bytes, what, stop)?
     let out: phig.git.process.Output = require_ok(move out_raw, what)?
     let stashes: Vec<phig.domain.Stash> = phig.git.parse.stashes(out.stdout.view_of()) catch {
         bad => fail parse_failure(what, bad),
@@ -1443,12 +1773,12 @@ priv fn load_stashes(c: phig.git.Client, repo: phig.domain.Repository, stop: () 
     phig.git.Loaded.Stashes { stashes }
 }
 
-pub fn load(c: phig.git.Client, repo: phig.domain.Repository, query: phig.git.Query, stop: () -> bool) -> phig.git.Loaded needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { phig.git.Failure } {
+pub fn load(c: phig.git.Client, repo: phig.domain.Repository, query: phig.git.Query, stop: () -> bool) -> phig.git.Loaded needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.os.Libc } fails { phig.git.Failure } {
     match query {
         phig.git.Query.History { range, skip, limit } => {
             let lim: u64 = clamp_history_limit(limit)
             let what: str = "read history"
-            let out_raw: phig.git.process.Output = run_git(c, root_cwd(repo), history_args(range, skip, lim), c.output_bytes, what, stop)?
+            let out_raw: phig.git.process.Output = run_repo_git(c, repo, history_args(range, skip, lim), c.output_bytes, what, stop)?
             if !out_raw.truncated && out_raw.code != 0 && unborn_history(repo, range) {
                 return phig.git.Loaded.History { commits: [], more: false }
             }
@@ -1479,7 +1809,7 @@ priv fn same_bytes(a: [u8], b: [u8]) -> bool {
     std.bytes.eq(a, b)
 }
 
-pub fn infer_base(c: phig.git.Client, repo: phig.domain.Repository) -> (str, phig.domain.Oid) needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { phig.git.Failure } {
+pub fn infer_base(c: phig.git.Client, repo: phig.domain.Repository) -> (str, phig.domain.Oid) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.os.Libc } fails { phig.git.Failure } {
     let refs: Vec<phig.domain.Ref> = load_refs_inner(c, repo, { => false })?
     for i in 0..refs.len() {
         if !refs[i].is_head { continue }
@@ -1519,8 +1849,8 @@ pub fn infer_base(c: phig.git.Client, repo: phig.domain.Repository) -> (str, phi
     }
 }
 
-pub fn resolve(c: phig.git.Client, repo: phig.domain.Repository, rev: str) -> Option<phig.domain.Oid> needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
-    match (try resolve_oid(c, root_cwd(repo), rev, repo.format)) {
+pub fn resolve(c: phig.git.Client, repo: phig.domain.Repository, rev: str) -> Option<phig.domain.Oid> needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.os.Libc } {
+    match (try resolve_oid(c, repo.root.bytes.view_of(), repo.config_overrides.view_of(), rev, repo.format)) {
         std.Result.Ok { value: id } => Option.Some { value: id },
         std.Result.Err { .. } => Option.None,
     }
