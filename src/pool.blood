@@ -8,13 +8,14 @@ pub const WORKERS: u64 = 3
 /// Newest ticket per slot, plus the pool's closed flag. Shared by the UI thread and every worker,
 /// so a worker can tell cheaply whether its job still matters.
 priv struct Board {
-    priv newest: [std.sync.Atomic<u64>; 6],
+    priv newest: [std.sync.Atomic<u64>; 7],
     priv closed: std.sync.Atomic<bool>,
 }
 
 priv fn Board.new() -> Board {
     Board {
         newest: [
+            std.sync.Atomic.new<u64>(0u64),
             std.sync.Atomic.new<u64>(0u64),
             std.sync.Atomic.new<u64>(0u64),
             std.sync.Atomic.new<u64>(0u64),

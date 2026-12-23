@@ -1,4 +1,4 @@
-/// Fuzzy pickers: commands, changed files, and what to compare with.
+/// Fuzzy pickers: commands, changed files, every file, and what to compare with.
 namespace phig.app
 
 /// More hits than anyone reads; `total` still counts them all.
@@ -10,8 +10,78 @@ pub fn App.open_picker(mut a: App, move kind: PickerKind) {
     a.overlay = .Picker { picker: move p }
 }
 
+/// `f` with a diff open jumps within its changed files; otherwise it finds any file in the
+/// revision on screen.
+pub fn App.find_file(mut a: App) {
+    if a.doc() is .Some(d) {
+        if !doc_is_diff(d) {
+            a.open_any_file()
+            return
+        }
+        if d.has_diff() {
+            a.open_picker(.Files)
+        } else {
+            a.notice = "No changed files here"
+        }
+        return
+    }
+    a.open_any_file()
+}
+
+priv fn doc_is_diff(d: phig.doc.Doc) -> bool {
+    match d.subject {
+        .Commit { .. } => true,
+        .Compare { .. } => true,
+        .Working { .. } => true,
+        _ => false,
+    }
+}
+
+/// Opens the all-files picker at once, asking for the revision's paths if they are not cached.
+priv fn App.open_any_file(mut a: App) {
+    let rev = a.find_rev()
+    let cached = a.finder.rev == rev && a.finder.feed.loaded
+    let pending = a.finder.rev == rev && a.finder.feed.loading
+    if !cached && !pending {
+        a.finder = Finder { rev: rev.clone(), feed: Feed { loading: true } }
+        a.want(.Paths, .Paths { rev })
+    }
+    let p = Picker { kind: .AnyFile }
+    a.fill_picker(mut p)
+    a.overlay = .Picker { picker: move p }
+}
+
+/// The revision whose tree `f` searches: the open document's, else the highlighted list item's.
+priv fn App.find_rev(a: App) -> str {
+    if a.doc() is .Some(d) {
+        let rev = doc_rev(d)
+        if !rev.is_empty() { return rev }
+        return "HEAD"
+    }
+    match a.tab {
+        .Files => a.files.rev.clone(),
+        .History => match a.commit_at(a.list_cursor().at) {
+            .Some(i) => a.history.commits[i].id.hex(),
+            .None => "HEAD",
+        },
+        .Refs => {
+            let at = a.list_cursor().at
+            if at < a.refs.refs.len() { a.refs.refs[at].rev() } else { "HEAD" }
+        }
+        .Stashes => {
+            let at = a.list_cursor().at
+            if at < a.stashes.stashes.len() { a.stashes.stashes[at].id.hex() } else { "HEAD" }
+        }
+        .Changes => "HEAD",
+    }
+}
+
 /// Ranks the picker's candidates for its query.
 pub fn App.fill_picker(a: App, mut p: Picker) {
+    if p.kind is .AnyFile {
+        a.fill_any_file(mut p)
+        return
+    }
     let labels: Vec<str> = []
     let order: Vec<u64> = []
     match p.kind {
@@ -29,6 +99,7 @@ pub fn App.fill_picker(a: App, mut p: Picker) {
             labels.push(a.refs.refs[i].short.display.clone())
             order.push(i)
         }
+        .AnyFile => {}
     }
     p.total = labels.len()
     p.choices.clear()
@@ -39,11 +110,43 @@ pub fn App.fill_picker(a: App, mut p: Picker) {
     }
 }
 
+/// Paths are already indexed in load order, so hits point straight at `Finder.paths`.
+priv fn App.fill_any_file(a: App, mut p: Picker) {
+    let paths = a.finder.paths
+    p.total = paths.len()
+    p.choices.clear()
+    p.cursor = Cursor {}
+    if paths.len() == 0 { return }
+    if p.query.trim().is_empty() {
+        let count = std.num.min(p.total, MAX_CHOICES)
+        for i in 0..count {
+            p.choices.push(Choice { index: i, label: paths[i].display.clone(), detail: "", spans: [] })
+        }
+        return
+    }
+    if a.finder.labels.len() == paths.len() {
+        for hit in phig.fuzzy_rank.rank(p.query, a.finder.labels, MAX_CHOICES) {
+            let index = hit.index
+            let label = a.finder.labels[index].clone()
+            p.choices.push(Choice { index, label, detail: "", spans: hit.spans.clone() })
+        }
+        return
+    }
+    let labels: Vec<str> = Vec.with_capacity(paths.len())
+    for path in paths { labels.push(path.display.clone()) }
+    for hit in phig.fuzzy_rank.rank(p.query, labels, MAX_CHOICES) {
+        let index = hit.index
+        let label = labels[index].clone()
+        p.choices.push(Choice { index, label, detail: "", spans: hit.spans.clone() })
+    }
+}
+
 priv fn App.choice_detail(a: App, kind: PickerKind, index: u64) -> str {
     match kind {
         .Commands => a.bindings.label(a.commands[index].action)
         .Files => match a.doc() { .Some(d) => "+${d.diff.files[index].added} −${d.diff.files[index].removed}", .None => "" }
         .CompareWith => match a.refs.refs[index].kind { .Local => "branch", .Remote => "remote", .Tag => "tag", .Stash => "stash", .Other => "ref" }
+        .AnyFile => ""
     }
 }
 
@@ -74,5 +177,12 @@ pub fn App.choose(mut a: App, move p: Picker) {
             a.focus = .Doc
         }
         .CompareWith => a.compare_from(a.refs.refs[index].rev())
+        .AnyFile => {
+            if index < a.finder.paths.len() {
+                let path = a.finder.paths[index].clone()
+                let rev = a.finder.rev.clone()
+                a.push_doc(.File { rev, path })
+            }
+        }
     }
 }

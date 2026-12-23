@@ -248,7 +248,7 @@ test "help renders exactly at 140x50" {
 
         "      │ ·  Search here                            ·  Compare with…                          ·  Previous change                      │",
 
-        "      │ ·  Next match                             ·  Mark as comparison base                ·  Jump to a changed file               │",
+        "      │ ·  Next match                             ·  Mark as comparison base                ·  Find a file                          │",
 
         "      │ ·  Previous match                         ·  Swap the two sides                     ·  Changed files as a tree              │",
 
@@ -633,9 +633,9 @@ test "picker scrolls a long query to show its end and cursor" {
 }
 
 test "picker prompt placeholders and counts" {
-    let kinds: Vec<phig.app.PickerKind> = [.Commands, .Files, .CompareWith]
-    let wants = ["Type a command", "Type part of a path", "Compare with which branch, tag or commit?"]
-    for i in 0..3 {
+    let kinds: Vec<phig.app.PickerKind> = [.Commands, .Files, .AnyFile, .CompareWith]
+    let wants = ["Type a command", "Type part of a path", "Type part of a path", "Compare with which branch, tag or commit?"]
+    for i in 0..4 {
         let a = with_picker(80, 24, phig.app.Picker {
             kind: kinds[i],
             query: "",
@@ -653,6 +653,40 @@ test "picker prompt placeholders and counts" {
         assert row.contains("1 of 1")
         assert g.cursor_visible && g.cursor_col == 6 && g.cursor_row == 10
     }
+}
+
+test "picker shows one-cell inner padding, path placeholder, loading and failure text" {
+    let a = with_picker(60, 16, phig.app.Picker {
+        kind: .AnyFile,
+        query: "",
+        choices: [],
+        cursor: phig.app.Cursor { at: 0, top: 0 },
+        total: 0,
+    })
+    a.finder.rev = "HEAD"
+    a.finder.feed.loading = true
+    let g = terminal.new_grid(60, 16)
+    let s = scene(move test_theme(false))
+    draw(mut g, a, s)
+    // Prompt row 7, message row 8.
+    assert row_text(g, 7).contains("Type part of a path")
+    assert row_text(g, 8).contains("Loading files…")
+    assert !row_text(g, 8).contains("Nothing matches")
+    let b = with_picker(60, 16, phig.app.Picker {
+        kind: .AnyFile,
+        query: "",
+        choices: [],
+        cursor: phig.app.Cursor { at: 0, top: 0 },
+        total: 0,
+    })
+    b.finder.rev = "HEAD"
+    b.finder.feed.failure = .Some(phig.git.Failure { kind: .Git, what: "read the file list", detail: "fatal: bad rev" })
+    let g2 = terminal.new_grid(60, 16)
+    let s2 = scene(move test_theme(false))
+    draw(mut g2, b, s2)
+    assert row_text(g2, 7).contains("Type part of a path")
+    assert row_text(g2, 8).contains("Could not read the file list")
+    assert row_text(g2, 9).contains("fatal: bad rev")
 }
 
 test "picker empty results name the query and clear hint" {

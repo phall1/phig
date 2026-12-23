@@ -247,6 +247,187 @@ test "choosing a commit accepts it and escape cancels" {
     assert a.exit is .Accepted
 }
 
+test "f on Files finds any file, loads once per revision and chooses the document" {
+    let a = test_app(120, 30)
+    a.show_tab(.Files)
+    let _ = a.take_jobs()
+    a.act(.FilePicker)
+    let jobs = a.take_jobs()
+    assert jobs.len() == 1 && jobs[0].slot == Slot.Paths
+    assert jobs[0].query is .Paths { rev } && rev == "HEAD"
+    assert a.finder.feed.loading && a.finder.paths.is_empty()
+    let waiting = match a.overlay {
+        .Picker { picker } => picker.kind is .AnyFile && picker.choices.is_empty(),
+        _ => false,
+    }
+    assert waiting
+    let ps: Vec<phig.domain.Path> = [
+        phig.domain.Path.of(std.bytes.of_str("src/a.blood").view_of()),
+        phig.domain.Path.of(std.bytes.of_str("README.md").view_of()),
+    ]
+    answer(mut a, .Paths, .Paths { rev: "HEAD", paths: ps })
+    assert a.finder.feed.loaded && a.finder.rev == "HEAD" && a.finder.paths.len() == 2
+    for c in std.bytes.of_str("readme") { a.press(phig.keys.Key { code: c.to_u32() }) }
+    let chosen = match a.overlay {
+        .Picker { picker } => picker.choices.len() == 1 && picker.choices[0].label == "README.md",
+        _ => false,
+    }
+    assert chosen
+    a.press(phig.keys.Key { code: terminal.KEY_ENTER })
+    assert a.overlay is .None
+    assert a.docs.len() == 1 && a.focus is .Doc
+    assert a.docs[0].subject is .File { rev, path } && rev == "HEAD" && path.display == "README.md"
+    let doc_jobs = a.take_jobs()
+    assert doc_jobs.len() == 1 && doc_jobs[0].slot == Slot.Doc
+}
+
+test "the all-files picker reuses cached paths for the same revision" {
+    let a = test_app(120, 30)
+    a.show_tab(.Files)
+    let _ = a.take_jobs()
+    a.act(.FilePicker)
+    let _ = a.take_jobs()
+    let ps: Vec<phig.domain.Path> = [
+        phig.domain.Path.of(std.bytes.of_str("a.txt").view_of()),
+        phig.domain.Path.of(std.bytes.of_str("b.txt").view_of()),
+    ]
+    answer(mut a, .Paths, .Paths { rev: "HEAD", paths: ps })
+    a.press(phig.keys.Key { code: terminal.KEY_ESCAPE })
+    assert a.overlay is .None
+    a.act(.FilePicker)
+    assert a.take_jobs().is_empty()
+    let filled = match a.overlay {
+        .Picker { picker } => picker.kind is .AnyFile && picker.total == 2 && picker.choices.len() == 2,
+        _ => false,
+    }
+    assert filled
+    a.press(phig.keys.Key { code: terminal.KEY_ESCAPE })
+    a.files.rev = "HEAD~1"
+    a.act(.FilePicker)
+    let jobs = a.take_jobs()
+    assert jobs.len() == 1 && jobs[0].slot == Slot.Paths
+    assert jobs[0].query is .Paths { rev } && rev == "HEAD~1"
+    assert a.finder.feed.loading && a.finder.paths.is_empty()
+}
+
+test "an older all-files answer is dropped after the revision changes" {
+    let a = test_app(120, 30)
+    a.show_tab(.Files)
+    let _ = a.take_jobs()
+    a.act(.FilePicker)
+    let old = a.tickets[Slot.Paths.index()]
+    a.press(phig.keys.Key { code: terminal.KEY_ESCAPE })
+    a.files.rev = "HEAD~1"
+    a.act(.FilePicker)
+    let current = a.tickets[Slot.Paths.index()]
+    assert current > old
+    let stale: Vec<phig.domain.Path> = [phig.domain.Path.of(std.bytes.of_str("old.txt").view_of())]
+    a.receive(Done { slot: .Paths, ticket: old, result: .Ok(.Paths { rev: "HEAD", paths: stale }) })
+    assert a.finder.feed.loading && a.finder.paths.is_empty()
+    let still_waiting = match a.overlay {
+        .Picker { picker } => picker.kind is .AnyFile && picker.choices.is_empty(),
+        _ => false,
+    }
+    assert still_waiting
+    let fresh: Vec<phig.domain.Path> = [phig.domain.Path.of(std.bytes.of_str("new.txt").view_of())]
+    answer(mut a, .Paths, .Paths { rev: "HEAD~1", paths: fresh })
+    assert a.finder.feed.loaded && a.finder.paths.len() == 1 && a.finder.paths[0].display == "new.txt"
+    let filled = match a.overlay {
+        .Picker { picker } => picker.kind is .AnyFile && picker.choices.len() == 1 && picker.choices[0].label == "new.txt",
+        _ => false,
+    }
+    assert filled
+}
+
+test "f from history searches the highlighted commit and HEAD for uncommitted changes" {
+    let a = started(120, 30)
+    answer(mut a, .History, .History { commits: test_commits(0, 5), more: false })
+    a.act(.FilePicker)
+    let jobs = a.take_jobs()
+    assert jobs.len() == 1 && jobs[0].slot == Slot.Paths
+    assert jobs[0].query is .Paths { rev } && rev == test_id(0).hex()
+    a.press(phig.keys.Key { code: terminal.KEY_ESCAPE })
+    a.act(.Down)
+    a.act(.FilePicker)
+    let jobs2 = a.take_jobs()
+    assert jobs2.len() == 1 && jobs2[0].slot == Slot.Paths
+    assert jobs2[0].query is .Paths { rev } && rev == test_id(1).hex()
+    a.press(phig.keys.Key { code: terminal.KEY_ESCAPE })
+    let b = started(120, 30)
+    answer(mut b, .History, .History { commits: test_commits(0, 5), more: false })
+    answer(mut b, .Status, .Status { status: dirty(["a.txt"]) })
+    b.act(.Up)
+    assert b.commit_at(b.list_cursor().at) is .None
+    b.act(.FilePicker)
+    let jobs3 = b.take_jobs()
+    assert jobs3.len() == 1 && jobs3[0].slot == Slot.Paths
+    assert jobs3[0].query is .Paths { rev } && rev == "HEAD"
+}
+
+test "f with a diff open still picks changed files" {
+    let a = started(120, 30)
+    answer(mut a, .History, .History { commits: test_commits(0, 5), more: false })
+    a.act(.Open)
+    let _ = a.take_jobs()
+    let path = phig.domain.Path.of(std.bytes.of_str("src/a.blood").view_of())
+    let i = a.docs.len() - 1
+    a.docs[i].diff.files.push(phig.domain.DiffFile {
+        header: 0, end: 1, old_path: .Some(path.clone()), new_path: .Some(path), change: .Modified,
+        binary: false, added: 1, removed: 0, first_hunk: 0, end_hunk: 0
+    })
+    a.act(.FilePicker)
+    assert a.take_jobs().is_empty()
+    let picked = match a.overlay {
+        .Picker { picker } => picker.kind is .Files && picker.choices.len() == 1 && picker.choices[0].label == "src/a.blood",
+        _ => false,
+    }
+    assert picked
+}
+
+test "f on a file document finds files in its revision and empty diffs still mean changed files" {
+    let a = test_app(120, 30)
+    let p = phig.domain.Path.of(std.bytes.of_str("src/a.blood").view_of())
+    a.start(.File { rev: "HEAD", path: p.clone() })
+    let _ = a.take_jobs()
+    a.act(.FilePicker)
+    let jobs = a.take_jobs()
+    assert jobs.len() == 1 && jobs[0].slot == Slot.Paths
+    assert jobs[0].query is .Paths { rev } && rev == "HEAD"
+    a.press(phig.keys.Key { code: terminal.KEY_ESCAPE })
+    let b = started(120, 30)
+    answer(mut b, .History, .History { commits: test_commits(0, 5), more: false })
+    b.act(.Open)
+    let _ = b.take_jobs()
+    b.act(.FilePicker)
+    assert b.notice == "No changed files here"
+    assert b.take_jobs().is_empty()
+    assert b.overlay is .None
+}
+
+test "an all-files failure leaves the picker open and can retry" {
+    let a = test_app(120, 30)
+    a.show_tab(.Files)
+    let _ = a.take_jobs()
+    a.act(.FilePicker)
+    let _ = a.take_jobs()
+    let ticket = a.tickets[Slot.Paths.index()]
+    a.receive(Done {
+        slot: .Paths,
+        ticket,
+        result: .Err(phig.git.Failure { kind: .Git, what: "read the file list", detail: "boom" })
+    })
+    assert a.finder.feed.failure is .Some(f) && f.detail == "boom" && !a.finder.feed.loading && !a.finder.feed.loaded
+    let waiting = match a.overlay {
+        .Picker { picker } => picker.kind is .AnyFile && picker.choices.is_empty(),
+        _ => false,
+    }
+    assert waiting
+    a.press(phig.keys.Key { code: terminal.KEY_ESCAPE })
+    a.act(.FilePicker)
+    let jobs = a.take_jobs()
+    assert jobs.len() == 1 && jobs[0].slot == Slot.Paths && jobs[0].query is .Paths { rev } && rev == "HEAD"
+}
+
 test "any order of actions at any size leaves the cursors in range" (seed: u64) {
     let actions = phig.actions.commands()
     let a = started(20 + seed * 37 % 180, 3 + seed * 11 % 50)
