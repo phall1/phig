@@ -813,3 +813,21 @@ test "open whole file from changes and the uncommitted row reads the working tre
     let jobs2 = b.take_jobs()
     assert jobs2.len() == 1 && jobs2[0].query is .File { rev, .. } && rev.is_empty()
 }
+
+priv fn stash(id: u64, selector: str) -> phig.domain.Stash {
+    phig.domain.Stash { selector: selector.clone(), id: test_id(id), parents: [], time: .None, subject: "work $id" }
+}
+
+test "reloading stashes keeps the same stash by id" {
+    let a = started(120, 30)
+    a.act(.ViewStashes)
+    let _ = a.take_jobs()
+    answer(mut a, .Stashes, .Stashes { stashes: [stash(1, "stash@{0}"), stash(2, "stash@{1}")] })
+    a.act(.Down)
+    assert a.stashes.cursor.at == 1 && a.stashes.stashes[1].id == test_id(2)
+    a.act(.Refresh)
+    let _ = a.take_jobs()
+    answer(mut a, .Stashes, .Stashes { stashes: [stash(2, "stash@{0}"), stash(1, "stash@{1}"), stash(3, "stash@{2}")] })
+    assert a.stashes.cursor.at == 0
+    assert a.stashes.stashes[a.stashes.cursor.at].id == test_id(2)
+}

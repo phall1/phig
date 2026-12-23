@@ -44,8 +44,14 @@ priv fn App.accept_loaded(mut a: App, slot: Slot, move loaded: phig.git.Loaded) 
             a.refill_picker()
         }
         .Stashes { stashes } => {
+            let kept: Option<phig.domain.Oid> = if a.stashes.cursor.at < a.stashes.stashes.len() {
+                .Some(a.stashes.stashes[a.stashes.cursor.at].id)
+            } else { .None }
             a.stashes.stashes = stashes
             a.stashes.feed = loaded_feed()
+            if kept is .Some(id) {
+                if a.stashes.stashes.find_index({ s => s.id == id }) is .Some(i) { a.stashes.cursor.at = i }
+            }
         }
         _ => {}
     }
