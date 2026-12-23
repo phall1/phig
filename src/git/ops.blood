@@ -143,18 +143,15 @@ priv fn history_args(range: phig.domain.Range, skip: u64, limit: u64) -> Vec<std
     args
 }
 
-priv fn commit_combined_args(c: phig.git.Client, target: str) -> Vec<std.bytes.Bytes> {
+priv fn commit_patch_args(c: phig.git.Client, target: str) -> Vec<std.bytes.Bytes> {
     let args: Vec<std.bytes.Bytes> = [
-        arg("log"),
-        arg("-1"),
-        arg("-z"),
-        arg("--decorate=full"),
+        arg("show"),
+        arg("--format="),
         arg("--first-parent"),
     ]
     add_diff_flags(mut args, c, "--patch")
-    args.push(arg(prefixed("--format=", phig.git.parse.COMMIT_FORMAT)))
     args.push(arg("--end-of-options"))
-    args.push(arg(target.clone()))
+    args.push(arg(target))
     args.push(arg("--"))
     args
 }
@@ -875,7 +872,7 @@ pub fn discover(c: phig.git.Client, path: str) -> phig.domain.Repository needs {
         arg("--"),
     ]
     let (version, probe): (str, phig.git.process.Output) =
-        match phig.git.process.run_pair(c, path, git_version_args(), probe_args.view_of(), c.output_bytes, "check the Git version", what) {
+        match phig.git.process.run_pair(c, path, git_version_args(), probe_args.view_of(), c.output_bytes, c.output_bytes, "check the Git version", what, { => false }) {
             Option.Some { value: (ver_out, probe_out) } => (parse_git_version(move ver_out)?, probe_out),
             Option.None => (git_version(c)?, run_git(c, path, probe_args, c.output_bytes, what, { => false })?),
         }
@@ -960,37 +957,25 @@ priv fn commit_target(c: phig.git.Client, repo: phig.domain.Repository, rev: str
     id.hex()
 }
 
-priv fn commit_prefix_end(raw: [u8]) -> Option<u64> {
-    let nuls: u64 = 0
-    for i in 0..raw.len() {
-        if raw[i] == 0u8 {
-            nuls += 1
-            if nuls == 14u64 { return Option.Some { value: i + 1u64 } }
-        }
+/// The commit metadata and its patch against the first parent run as two Git processes at
+/// once. Answers `None` when either does not finish cleanly; the caller then runs them apart so
+/// every failure and limit keeps its single-path wording.
+priv fn load_commit_together(c: phig.git.Client, repo: phig.domain.Repository, target: str, stop: () -> bool) -> Option<phig.git.Loaded> needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let cwd: str = root_cwd(repo)
+    let meta_args: Vec<std.bytes.Bytes> = commit_metadata_args(target)
+    let patch_args: Vec<std.bytes.Bytes> = commit_patch_args(c, target)
+    let (meta_raw, patch_raw): (phig.git.process.Output, phig.git.process.Output) =
+        phig.git.process.run_pair(c, cwd, meta_args.view_of(), patch_args.view_of(), c.output_bytes, max_u64(1u64, c.patch_bytes), "open the commit", "read the commit diff", stop)?
+    if meta_raw.truncated || meta_raw.code != 0 { return Option.None }
+    let commit: phig.domain.Commit = phig.git.parse.commit(meta_raw.stdout.view_of()) catch { phig.git.parse.Bad { .. } => return Option.None }
+    if patch_raw.truncated || patch_raw.code == 0 {
+        let truncated: bool = patch_raw.truncated
+        let diff: phig.domain.Diff = phig.git.patch.parse(patch_raw.stdout, truncated)
+        let parent: Option<phig.domain.Oid> = if commit.parents.len() > 0 { Option.Some { value: commit.parents[0] } } else { Option.None }
+        let detail: phig.domain.CommitDetail = phig.domain.CommitDetail { commit, diff, parent }
+        return Option.Some { value: phig.git.Loaded.Commit { detail } }
     }
     Option.None
-}
-
-/// One `git log -1 -p` carries both the commit metadata and its patch against the first
-/// parent, so a plain commit open needs one Git run instead of two. Answers `None` without
-/// changing the failure or limit path when anything is unusual; the caller runs them apart.
-priv fn load_commit_together(c: phig.git.Client, repo: phig.domain.Repository, target: str, stop: () -> bool) -> Option<phig.git.Loaded> needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
-    let args: Vec<std.bytes.Bytes> = commit_combined_args(c, target)
-    let limit: u64 = if c.patch_bytes > std.u64.MAX - c.output_bytes { std.u64.MAX } else { c.patch_bytes + c.output_bytes }
-    let out: phig.git.process.Output = run_git(c, root_cwd(repo), args, limit, "open the commit", stop) catch { phig.git.Failure { .. } => return Option.None }
-    if out.code != 0 || out.truncated { return Option.None }
-    let raw: [u8] = out.stdout.view_of()
-    let .Some(prefix_end) = commit_prefix_end(raw) else { return Option.None }
-    if prefix_end > c.output_bytes { return Option.None }
-    let commit: phig.domain.Commit = phig.git.parse.commit(raw[0..prefix_end]) catch { phig.git.parse.Bad { .. } => return Option.None }
-    let rest_at: u64 = if prefix_end < raw.len() && raw[prefix_end] == '\n' { prefix_end + 1u64 } else { prefix_end }
-    let patch: [u8] = raw[rest_at..]
-    if patch.len() > c.patch_bytes { return Option.None }
-    if !patch.is_empty() && !std.bytes.starts_with(patch, b"diff --git") { return Option.None }
-    let parent: Option<phig.domain.Oid> = if commit.parents.len() > 0 { Option.Some { value: commit.parents[0] } } else { Option.None }
-    let diff: phig.domain.Diff = phig.git.patch.parse(patch.to_vec(), false)
-    let detail: phig.domain.CommitDetail = phig.domain.CommitDetail { commit, diff, parent }
-    Option.Some { value: phig.git.Loaded.Commit { detail } }
 }
 
 priv fn load_commit(c: phig.git.Client, repo: phig.domain.Repository, rev: str, parent_index: u64, paths: Vec<phig.domain.Path>, stop: () -> bool) -> phig.git.Loaded needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { phig.git.Failure } {

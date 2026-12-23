@@ -140,6 +140,19 @@ test "process.run polls stop while a child runs" {
     }
 }
 
+test "process.run_pair stops both children as soon as the answer is unwanted" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("phig-cancel-pair")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let slow: str = script_in(td, "slow-pair", "#!/bin/sh\nsleep 30\n")?
+        let c: phig.git.Client = phig.git.Client { program: slow.clone() }
+        let polls: u64 = 0
+        let start = std.perf.now_ns()
+        assert run_pair(c, "", [], [], 1024, 1024, "one", "two", { => polls += 1; polls > 3 }) is .None
+        assert std.perf.now_ns() - start < 10_000_000_000
+    }
+}
+
 test "process.run observes deadlines after a child closes both streams" {
     provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("phig-closed")?
