@@ -703,3 +703,31 @@ test "binary detection probes only the first 8000 bytes" {
     let empty: Vec<u8> = []
     assert detect_binary(empty.view_of(), 0u64) is Option.Some { value: false }
 }
+
+test "unborn branch history is empty rather than an error" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("phig-unborn-history")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let repo_dir: str = std.r#test.TempDir.join(td, "repo")?
+        init_repo(repo_dir)
+        let c: phig.git.Client = phig.git.Client {}
+        let repo: phig.domain.Repository = discover(c, repo_dir)?
+        assert repo.head is Option.None
+        let default_range = phig.domain.Range { rev: Option.None, scope: phig.domain.RefScope {}, paths: [] }
+        match (load(c, repo, phig.git.Query.History { range: default_range, skip: 0u64, limit: 10u64 }, { => false })?) {
+            phig.git.Loaded.History { commits, more } => {
+                assert commits.is_empty()
+                assert !more
+            },
+            _ => assert false,
+        }
+        let head_range = phig.domain.Range { rev: Option.Some { value: "HEAD" }, scope: phig.domain.RefScope {}, paths: [] }
+        match (load(c, repo, phig.git.Query.History { range: head_range, skip: 0u64, limit: 10u64 }, { => false })?) {
+            phig.git.Loaded.History { commits, more } => {
+                assert commits.is_empty()
+                assert !more
+            },
+            _ => assert false,
+        }
+    }
+}

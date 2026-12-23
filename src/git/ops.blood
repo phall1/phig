@@ -888,6 +888,20 @@ priv fn discover_separately(c: phig.git.Client, path: str, version: str) -> phig
 // Query loading
 // ---------------------------------------------------------------------------
 
+priv fn unborn_history(repo: phig.domain.Repository, range: phig.domain.Range) -> bool {
+    if repo.head is Option.Some { value: _ } { return false }
+    match range.rev {
+        Option.None => true,
+        Option.Some { value: rev } => {
+            if rev == "HEAD" { return true }
+            match repo.branch {
+                Option.Some { value: name } => rev == name,
+                Option.None => false,
+            }
+        },
+    }
+}
+
 priv fn parse_history_out(out: phig.git.process.Output, limit: u64) -> phig.git.Loaded fails { phig.git.Failure } {
     let commits: Vec<phig.domain.Commit> = phig.git.parse.history(out.stdout.view_of()) catch {
         bad => fail parse_failure("read history", bad),
@@ -1363,6 +1377,9 @@ pub fn load(c: phig.git.Client, repo: phig.domain.Repository, query: phig.git.Qu
             let lim: u64 = clamp_history_limit(limit)
             let what: str = "read history"
             let out_raw: phig.git.process.Output = run_git(c, root_cwd(repo), history_args(range, skip, lim), c.output_bytes, what, stop)?
+            if !out_raw.truncated && out_raw.code != 0 && unborn_history(repo, range) {
+                return phig.git.Loaded.History { commits: [], more: false }
+            }
             let out: phig.git.process.Output = require_ok(move out_raw, what)?
             parse_history_out(out, lim)?
         },
