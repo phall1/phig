@@ -13,10 +13,710 @@ pub const COMMIT_FORMAT: str = "%H%x00%P%x00%an%x00%ae%x00%at%x00%ai%x00%cn%x00%
 pub const REF_FORMAT: str = "%(refname)%00%(refname:short)%00%(objecttype)%00%(objectname)%00%(*objectname)%00%(upstream:short)%00%(contents:subject)%00%(creatordate:unix)%00%(HEAD)%00"
 pub const STASH_FORMAT: str = "%gd%x00%H%x00%P%x00%ct%x00%gs%x00"
 
-pub fn history(bytes: [u8]) -> Vec<phig.domain.Commit> fails { Bad } { [] }
-pub fn commit(bytes: [u8]) -> phig.domain.Commit fails { Bad } { fail Bad { what: "not implemented" } }
-pub fn refs(bytes: [u8]) -> Vec<phig.domain.Ref> fails { Bad } { [] }
-pub fn status(bytes: [u8]) -> phig.domain.Status fails { Bad } { fail Bad { what: "not implemented" } }
-pub fn tree(bytes: [u8]) -> Vec<phig.domain.TreeEntry> fails { Bad } { [] }
-pub fn blame(bytes: [u8]) -> Vec<phig.domain.BlameLine> fails { Bad } { [] }
-pub fn stashes(bytes: [u8]) -> Vec<phig.domain.Stash> fails { Bad } { [] }
+priv const MAX_STRUCTURED_RECORDS: u64 = 65_536
+priv const MAX_PARSER_LINES: u64 = 1_048_576
+
+priv fn bad(op: str, reason: str) -> Bad { Bad { what: "${op}: ${reason}" } }
+
+priv fn is_ascii_space(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 0x0b || c == 0x0c
+}
+
+/// Text for a painted field: printable ASCII and safe UTF-8 unchanged, controls and bad bytes
+/// spelled out. The empty field is the one string that cannot carry anything unsafe.
+priv fn display(bytes: [u8]) -> str {
+    if bytes.len() == 0 { return "" }
+    phig.text.visible(bytes)
+}
+
+priv fn parse_oid(field: [u8], op: str) -> phig.domain.Oid fails { Bad } {
+    let .Some(id) = phig.domain.Oid.parse(field) else { fail bad(op, "invalid object id") }
+    id
+}
+
+priv fn all_zero(field: [u8]) -> bool {
+    for i in 0..field.len() {
+        if field[i] != '0' { return false }
+    }
+    true
+}
+
+/// A missing or all-zero abbreviated object id is Git's way of saying "not present".
+priv fn optional_oid(field: [u8], op: str) -> Option<phig.domain.Oid> fails { Bad } {
+    if field.len() == 0 || all_zero(field) { return .None }
+    .Some(parse_oid(field, op)?)
+}
+
+priv fn parse_u64_ascii(field: [u8], op: str, reason: str) -> u64 fails { Bad } {
+    if field.len() == 0 { fail bad(op, reason) }
+    let value: u64 = 0
+    for i in 0..field.len() {
+        let c = field[i]
+        if c < '0' || c > '9' { fail bad(op, reason) }
+        let digit = (c - '0').to_u64()
+        let room = std.u64.MAX - digit
+        if value > room / 10 { fail bad(op, reason) }
+        value = value * 10 + digit
+    }
+    value
+}
+
+priv fn parse_i64_ascii(field: [u8], op: str, reason: str) -> i64 fails { Bad } {
+    if field.len() == 0 { fail bad(op, reason) }
+    let negative = field[0] == '-'
+    let start: u64 = if field[0] == '-' || field[0] == '+' { 1 } else { 0 }
+    if start >= field.len() { fail bad(op, reason) }
+    let limit: u64 = if negative { 9_223_372_036_854_775_808 } else { 9_223_372_036_854_775_807 }
+    let value: u64 = 0
+    for i in start..field.len() {
+        let c = field[i]
+        if c < '0' || c > '9' { fail bad(op, reason) }
+        let digit = (c - '0').to_u64()
+        let room = limit - digit
+        if value > room / 10 { fail bad(op, reason) }
+        value = value * 10 + digit
+    }
+    if !negative { return value.to_i64() }
+    if value == 9_223_372_036_854_775_808 { std.i64.MIN } else { -(value.to_i64()) }
+}
+
+priv fn optional_i64(field: [u8], op: str, reason: str) -> Option<i64> fails { Bad } {
+    if field.len() == 0 { return .None }
+    .Some(parse_i64_ascii(field, op, reason)?)
+}
+
+/// The zone token of `%ai`/`%ci`: its last whitespace-separated field (`+0200`, `Z`). An ISO
+/// timestamp glued into one token still yields its trailing zone (`-04:00`, `Z`).
+priv fn parse_zone(field: [u8]) -> str {
+    let n = field.len()
+    let end = n
+    while end > 0 && is_ascii_space(field[end - 1]) { end -= 1 }
+    let start = end
+    while start > 0 && !is_ascii_space(field[start - 1]) { start -= 1 }
+    if start >= end { return "" }
+    if start == 0 {
+        if field[end - 1] == 'Z' { return "Z" }
+        if end >= 6 && (field[end - 6] == '+' || field[end - 6] == '-') && field[end - 3] == ':' {
+            return display(field[end - 6..end])
+        }
+    }
+    display(field[start..end])
+}
+
+priv fn parse_parents(field: [u8], op: str) -> Vec<phig.domain.Oid> fails { Bad } {
+    let parents: Vec<phig.domain.Oid> = []
+    let n = field.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && is_ascii_space(field[i]) { i += 1 }
+        if i >= n { break }
+        let start = i
+        while i < n && !is_ascii_space(field[i]) { i += 1 }
+        parents.push(parse_oid(field[start..i], op)?)
+    }
+    parents
+}
+
+priv fn parse_signature(name: [u8], email: [u8], time: [u8], date: [u8], op: str) -> phig.domain.Signature fails { Bad } {
+    phig.domain.Signature {
+        name: display(name),
+        email: display(email),
+        time: parse_i64_ascii(time, op, "invalid signature time")?,
+        zone: parse_zone(date),
+    }
+}
+
+priv fn is_remote_head(decoration: [u8]) -> bool {
+    std.bytes.starts_with(decoration, b"refs/remotes/") && std.bytes.ends_with(decoration, b"/HEAD")
+}
+
+priv fn parse_decorations(field: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = field.len()
+    let start: u64 = 0
+    while start < n {
+        let hit = std.bytes.find(field, start, n, b", ")
+        let end = if hit < n { hit } else { n }
+        if end > start {
+            let item: [u8] = field[start..end]
+            if !is_remote_head(item) { out.push(display(item)) }
+        }
+        if hit >= n { break }
+        start = hit + 2
+    }
+    out
+}
+
+/// Keeps `\n` between body lines, drops CRLF's CR, sanitizes each line and trims trailing blank
+/// lines.
+priv fn parse_body(field: [u8]) -> str {
+    let lines: Vec<str> = []
+    let n = field.len()
+    let start: u64 = 0
+    let pos: u64 = 0
+    while pos <= n {
+        if pos == n || field[pos] == '\n' {
+            let line_end = pos
+            if line_end > start && field[line_end - 1] == '\r' { line_end -= 1 }
+            lines.push(display(field[start..line_end]))
+            start = pos + 1
+            if pos == n { break }
+        }
+        pos += 1
+    }
+    while lines.len() > 0 && lines[lines.len() - 1].len() == 0 {
+        lines.truncate(lines.len() - 1)
+    }
+    std.text.join(lines, "\n")
+}
+
+/// Reads `count` NUL-terminated fields starting at `cursor` into `starts`/`ends` and advances past
+/// each terminator.
+priv fn read_fields(bytes: [u8], mut cursor: u64, count: u64, op: str, mut starts: [u64; 13], mut ends: [u64; 13]) fails { Bad } {
+    let n = bytes.len()
+    for i in 0..count {
+        let end = std.bytes.find_byte(bytes, cursor, n, 0)
+        if end == n { fail bad(op, "truncated record") }
+        starts[i] = cursor
+        ends[i] = end
+        cursor = end + 1
+    }
+}
+
+/// Consumes the record terminator NUL that `-z` adds after the format's own delimiter.
+priv fn take_record_nul(bytes: [u8], mut cursor: u64, op: str) fails { Bad } {
+    if cursor >= bytes.len() { fail bad(op, "record terminator is missing") }
+    if bytes[cursor] != 0 { fail bad(op, "record terminator is missing") }
+    cursor += 1
+}
+
+priv fn parse_commit_fields(bytes: [u8], starts: [u64; 13], ends: [u64; 13], with_body: bool, op: str) -> phig.domain.Commit fails { Bad } {
+    let id = parse_oid(bytes[starts[0]..ends[0]], op)?
+    let parents = parse_parents(bytes[starts[1]..ends[1]], op)?
+    let author = parse_signature(
+        bytes[starts[2]..ends[2]], bytes[starts[3]..ends[3]],
+        bytes[starts[4]..ends[4]], bytes[starts[5]..ends[5]], op)?;
+    let committer = parse_signature(
+        bytes[starts[6]..ends[6]], bytes[starts[7]..ends[7]],
+        bytes[starts[8]..ends[8]], bytes[starts[9]..ends[9]], op)?;
+    let decorations = parse_decorations(bytes[starts[10]..ends[10]])
+    let subject = display(bytes[starts[11]..ends[11]])
+    let body = if with_body { parse_body(bytes[starts[12]..ends[12]]) } else { "" }
+    phig.domain.Commit { id, parents, author, committer, decorations, subject, body }
+}
+
+pub fn history(bytes: [u8]) -> Vec<phig.domain.Commit> fails { Bad } {
+    let commits: Vec<phig.domain.Commit> = []
+    let n = bytes.len()
+    let cursor: u64 = 0
+    while cursor < n {
+        if commits.len() >= MAX_STRUCTURED_RECORDS { fail bad("history", "record count exceeds safety limit") }
+        let starts: [u64; 13] = [0; 13]
+        let ends: [u64; 13] = [0; 13]
+        read_fields(bytes, mut cursor, 12, "history", mut starts, mut ends)?
+        take_record_nul(bytes, mut cursor, "history")?
+        commits.push(parse_commit_fields(bytes, starts, ends, false, "history")?)
+    }
+    commits
+}
+
+pub fn commit(bytes: [u8]) -> phig.domain.Commit fails { Bad } {
+    let n = bytes.len()
+    let cursor: u64 = 0
+    let found: Option<phig.domain.Commit> = .None
+    let count: u64 = 0
+    while cursor < n {
+        if count >= MAX_STRUCTURED_RECORDS { fail bad("commit", "record count exceeds safety limit") }
+        let starts: [u64; 13] = [0; 13]
+        let ends: [u64; 13] = [0; 13]
+        read_fields(bytes, mut cursor, 13, "commit", mut starts, mut ends)?
+        take_record_nul(bytes, mut cursor, "commit")?
+        let parsed = parse_commit_fields(bytes, starts, ends, true, "commit")?
+        if found is .None { found = .Some(parsed) }
+        count += 1
+    }
+    let .Some(result) = found else { fail bad("commit", "empty commit metadata") }
+    result
+}
+
+priv fn ref_kind(full: [u8]) -> phig.domain.RefKind {
+    if std.bytes.starts_with(full, b"refs/heads/") { .Local }
+    else if std.bytes.starts_with(full, b"refs/remotes/") { .Remote }
+    else if std.bytes.starts_with(full, b"refs/tags/") { .Tag }
+    else if std.bytes.starts_with(full, b"refs/stash") { .Stash }
+    else { .Other }
+}
+
+pub fn refs(bytes: [u8]) -> Vec<phig.domain.Ref> fails { Bad } {
+    if std.bytes.count_byte(bytes, '\n') >= MAX_PARSER_LINES { fail bad("refs", "line count exceeds safety limit") }
+    let refs: Vec<phig.domain.Ref> = []
+    let n = bytes.len()
+    let cursor: u64 = 0
+    while cursor < n {
+        if bytes[cursor] == '\n' { cursor += 1; continue }
+        if refs.len() >= MAX_STRUCTURED_RECORDS { fail bad("refs", "record count exceeds safety limit") }
+        let starts: [u64; 13] = [0; 13]
+        let ends: [u64; 13] = [0; 13]
+        read_fields(bytes, mut cursor, 9, "refs", mut starts, mut ends)?
+        if cursor < n && bytes[cursor] == '\n' { cursor += 1 }
+        let full: [u8] = bytes[starts[0]..ends[0]]
+        let target = parse_oid(bytes[starts[3]..ends[3]], "refs")?
+        let peeled = optional_oid(bytes[starts[4]..ends[4]], "refs")?
+        let upstream_field: [u8] = bytes[starts[5]..ends[5]]
+        let upstream: Option<phig.domain.Path> = if upstream_field.len() == 0 { .None } else { .Some(phig.domain.Path.of(upstream_field)) }
+        let subject = display(bytes[starts[6]..ends[6]])
+        let time = optional_i64(bytes[starts[7]..ends[7]], "refs", "invalid ref time")?
+        let is_head = std.bytes.eq(bytes[starts[8]..ends[8]], b"*")
+        if is_remote_head(full) { continue }
+        refs.push(phig.domain.Ref {
+            full: phig.domain.Path.of(full),
+            short: phig.domain.Path.of(bytes[starts[1]..ends[1]]),
+            kind: ref_kind(full),
+            target,
+            peeled,
+            upstream,
+            subject,
+            time,
+            is_head,
+        })
+    }
+    refs
+}
+
+priv fn status_code(c: u8) -> u8 { if c == ' ' { '.' } else { c } }
+
+/// Splits `count` fixed single-space fields and returns the path starting after the last one.
+priv fn status_tokens(record: [u8], count: u64, mut starts: [u64; 11], mut ends: [u64; 11], op: str) -> u64 fails { Bad } {
+    let n = record.len()
+    let cursor: u64 = 0
+    for i in 0..count {
+        let end = std.bytes.find_byte(record, cursor, n, ' ')
+        if end == n { fail bad(op, "status record has too few fields") }
+        starts[i] = cursor
+        ends[i] = end
+        cursor = end + 1
+    }
+    cursor
+}
+
+priv fn parse_status_ordinary(record: [u8], rename: bool) -> phig.domain.StatusEntry fails { Bad } {
+    let token_count: u64 = if rename { 9 } else { 8 }
+    let starts: [u64; 11] = [0; 11]
+    let ends: [u64; 11] = [0; 11]
+    let path_at = status_tokens(record, token_count, mut starts, mut ends, "status")?
+    let xy: [u8] = record[starts[1]..ends[1]]
+    if xy.len() != 2 { fail bad("status", "malformed XY field") }
+    let path: [u8] = record[path_at..record.len()]
+    if path.len() == 0 { fail bad("status", "empty status path") }
+    phig.domain.StatusEntry {
+        index: status_code(xy[0]),
+        worktree: status_code(xy[1]),
+        path: phig.domain.Path.of(path),
+        original: .None,
+        submodule: display(record[starts[2]..ends[2]]),
+        head_mode: .Some(display(record[starts[3]..ends[3]])),
+        index_mode: .Some(display(record[starts[4]..ends[4]])),
+        worktree_mode: .Some(display(record[starts[5]..ends[5]])),
+        head_oid: optional_oid(record[starts[6]..ends[6]], "status")?,
+        index_oid: optional_oid(record[starts[7]..ends[7]], "status")?,
+        conflict: .None,
+    }
+}
+
+priv fn parse_status_unmerged(record: [u8]) -> phig.domain.StatusEntry fails { Bad } {
+    let starts: [u64; 11] = [0; 11]
+    let ends: [u64; 11] = [0; 11]
+    let path_at = status_tokens(record, 10, mut starts, mut ends, "status")?
+    let xy: [u8] = record[starts[1]..ends[1]]
+    if xy.len() != 2 { fail bad("status", "malformed XY field") }
+    let path: [u8] = record[path_at..record.len()]
+    if path.len() == 0 { fail bad("status", "empty status path") }
+    let base_mode = display(record[starts[3]..ends[3]])
+    let ours_mode = display(record[starts[4]..ends[4]])
+    let theirs_mode = display(record[starts[5]..ends[5]])
+    let worktree_mode = display(record[starts[6]..ends[6]])
+    let base_oid = optional_oid(record[starts[7]..ends[7]], "status")?
+    let ours_oid = optional_oid(record[starts[8]..ends[8]], "status")?
+    let theirs_oid = optional_oid(record[starts[9]..ends[9]], "status")?
+    phig.domain.StatusEntry {
+        index: status_code(xy[0]),
+        worktree: status_code(xy[1]),
+        path: phig.domain.Path.of(path),
+        original: .None,
+        submodule: display(record[starts[2]..ends[2]]),
+        head_mode: .Some(base_mode.clone()),
+        index_mode: .Some(ours_mode.clone()),
+        worktree_mode: .Some(worktree_mode.clone()),
+        head_oid: base_oid,
+        index_oid: ours_oid,
+        conflict: .Some(phig.domain.Conflict {
+            base: phig.domain.Stage { mode: base_mode, oid: base_oid },
+            ours: phig.domain.Stage { mode: ours_mode, oid: ours_oid },
+            theirs: phig.domain.Stage { mode: theirs_mode, oid: theirs_oid },
+            worktree_mode,
+        }),
+    }
+}
+
+priv fn parse_status_untracked(record: [u8]) -> phig.domain.StatusEntry fails { Bad } {
+    if record.len() < 3 || record[1] != ' ' { fail bad("status", "malformed untracked record") }
+    let code = record[0]
+    phig.domain.StatusEntry {
+        index: code,
+        worktree: code,
+        path: phig.domain.Path.of(record[2..record.len()]),
+        original: .None,
+        submodule: "",
+        head_mode: .None,
+        index_mode: .None,
+        worktree_mode: .None,
+        head_oid: .None,
+        index_oid: .None,
+        conflict: .None,
+    }
+}
+
+priv fn parse_status_header(header: [u8], mut status: phig.domain.Status) fails { Bad } {
+    if std.bytes.starts_with(header, b"branch.oid ") {
+        let value: [u8] = header[11..]
+        if !std.bytes.eq(value, b"(initial)") { status.oid = .Some(parse_oid(value, "status")?) }
+    } else if std.bytes.starts_with(header, b"branch.head ") {
+        let value: [u8] = header[12..]
+        if !std.bytes.eq(value, b"(detached)") { status.branch = .Some(display(value)) }
+    } else if std.bytes.starts_with(header, b"branch.upstream ") {
+        status.upstream = .Some(display(header[16..]))
+    } else if std.bytes.starts_with(header, b"branch.ab ") {
+        parse_branch_ab(header[10..], mut status)?
+    }
+}
+
+priv fn parse_branch_ab(value: [u8], mut status: phig.domain.Status) fails { Bad } {
+    let n = value.len()
+    let i: u64 = 0
+    while i < n && is_ascii_space(value[i]) { i += 1 }
+    let a0 = i
+    while i < n && !is_ascii_space(value[i]) { i += 1 }
+    let a1 = i
+    while i < n && is_ascii_space(value[i]) { i += 1 }
+    let b0 = i
+    while i < n && !is_ascii_space(value[i]) { i += 1 }
+    let b1 = i
+    while i < n && is_ascii_space(value[i]) { i += 1 }
+    if a0 >= a1 || b0 >= b1 || i != n { fail bad("status", "branch.ab must contain exactly +ahead -behind") }
+    let ahead_token: [u8] = value[a0..a1]
+    let behind_token: [u8] = value[b0..b1]
+    if ahead_token[0] != '+' || behind_token[0] != '-' { fail bad("status", "malformed branch.ab prefixes") }
+    if ahead_token.len() < 2 || behind_token.len() < 2 { fail bad("status", "malformed branch.ab count") }
+    status.ahead = parse_u64_ascii(ahead_token[1..], "status", "invalid ahead count")?
+    status.behind = parse_u64_ascii(behind_token[1..], "status", "invalid behind count")?
+}
+
+priv fn group_rank(e: phig.domain.StatusEntry) -> u8 {
+    match phig.domain.StatusEntry.group(e) {
+        .Conflicted => 0
+        .Staged => 1
+        .Mixed => 2
+        .Unstaged => 3
+        .Untracked => 4
+        .Ignored => 5
+    }
+}
+
+priv fn compare_entries(a: phig.domain.StatusEntry, b: phig.domain.StatusEntry) -> std.Ordering {
+    let ga = group_rank(a)
+    let gb = group_rank(b)
+    if ga < gb { return .Less }
+    if ga > gb { return .Greater }
+    std.bytes.cmp(a.path.bytes.view_of(), b.path.bytes.view_of())
+}
+
+pub fn status(bytes: [u8]) -> phig.domain.Status fails { Bad } {
+    let status = phig.domain.Status {
+        branch: .None, oid: .None, upstream: .None, ahead: 0, behind: 0, entries: [] }
+    let n = bytes.len()
+    let at: u64 = 0
+    let count: u64 = 0
+    while at < n {
+        let end = std.bytes.find_byte(bytes, at, n, 0)
+        if end == n { fail bad("status", "record is missing its terminator") }
+        let record: [u8] = bytes[at..end]
+        at = end + 1
+        if record.len() == 0 { continue }
+        count += 1
+        if count > MAX_STRUCTURED_RECORDS { fail bad("status", "record count exceeds safety limit") }
+        if std.bytes.starts_with(record, b"# ") {
+            parse_status_header(record[2..], mut status)?
+            continue
+        }
+        match record[0] {
+            '1' => status.entries.push(parse_status_ordinary(record, false)?)
+            '2' => {
+                let entry = parse_status_ordinary(record, true)?
+                if at >= n { fail bad("status", "rename record is missing its original path") }
+                let orig_end = std.bytes.find_byte(bytes, at, n, 0)
+                if orig_end == n { fail bad("status", "rename record is missing its original path") }
+                let original: [u8] = bytes[at..orig_end]
+                at = orig_end + 1
+                count += 1
+                if count > MAX_STRUCTURED_RECORDS { fail bad("status", "record count exceeds safety limit") }
+                if original.len() == 0 { fail bad("status", "empty rename original path") }
+                entry.original = .Some(phig.domain.Path.of(original))
+                status.entries.push(entry)
+            }
+            'u' => status.entries.push(parse_status_unmerged(record)?)
+            '?' | '!' => status.entries.push(parse_status_untracked(record)?)
+            _ => fail bad("status", "unknown status record type")
+        }
+    }
+    status.entries.sort_by { a, b => compare_entries(a, b) }
+    status
+}
+
+priv fn parse_tree_record(record: [u8]) -> phig.domain.TreeEntry fails { Bad } {
+    let tab = std.bytes.find_byte(record, 0, record.len(), '\t')
+    if tab == record.len() { fail bad("tree", "record has no path separator") }
+    let meta: [u8] = record[0..tab]
+    let path: [u8] = record[tab + 1..record.len()]
+    if path.len() == 0 { fail bad("tree", "empty tree path") }
+    let starts: [u64; 4] = [0; 4]
+    let ends: [u64; 4] = [0; 4]
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < meta.len() {
+        while i < meta.len() && meta[i] == ' ' { i += 1 }
+        if i >= meta.len() { break }
+        let start = i
+        while i < meta.len() && meta[i] != ' ' { i += 1 }
+        if count >= 4 { fail bad("tree", "tree metadata has wrong field count") }
+        starts[count] = start
+        ends[count] = i
+        count += 1
+    }
+    if count != 4 { fail bad("tree", "tree metadata has wrong field count") }
+    let kind_field: [u8] = meta[starts[1]..ends[1]]
+    let kind: phig.domain.EntryKind = if std.bytes.eq(kind_field, b"blob") { .Blob }
+        else if std.bytes.eq(kind_field, b"tree") { .Tree }
+        else if std.bytes.eq(kind_field, b"commit") { .Commit }
+        else { .Unknown }
+    let size_field: [u8] = meta[starts[3]..ends[3]]
+    let size: Option<u64> = if std.bytes.eq(size_field, b"-") { .None }
+        else { .Some(parse_u64_ascii(size_field, "tree", "invalid tree size")?) }
+    phig.domain.TreeEntry {
+        mode: display(meta[starts[0]..ends[0]]),
+        kind,
+        id: parse_oid(meta[starts[2]..ends[2]], "tree")?,
+        size,
+        path: phig.domain.Path.of(path),
+    }
+}
+
+pub fn tree(bytes: [u8]) -> Vec<phig.domain.TreeEntry> fails { Bad } {
+    let entries: Vec<phig.domain.TreeEntry> = []
+    let n = bytes.len()
+    let at: u64 = 0
+    while at < n {
+        let end = std.bytes.find_byte(bytes, at, n, 0)
+        if end == n { fail bad("tree", "truncated record") }
+        let record: [u8] = bytes[at..end]
+        at = end + 1
+        if record.len() == 0 { continue }
+        if entries.len() >= MAX_STRUCTURED_RECORDS { fail bad("tree", "record count exceeds safety limit") }
+        entries.push(parse_tree_record(record)?)
+    }
+    entries
+}
+
+priv fn own_path(move bytes: Vec<u8>) -> phig.domain.Path {
+    let shown = phig.text.visible(bytes)
+    phig.domain.Path { bytes, display: shown }
+}
+
+priv fn decode_quoted(value: [u8], mut out: std.bytes.Bytes) -> bool {
+    if value.len() == 0 || value[0] != '"' { return false }
+    let n = value.len()
+    let i: u64 = 1
+    while i < n {
+        let c = value[i]
+        if c == '"' { return i + 1 == n }
+        if c != '\\' {
+            out.push_byte(c)
+            i += 1
+            continue
+        }
+        i += 1
+        if i >= n { return false }
+        let esc = value[i]
+        if esc == 'a' { out.push_byte(0x07) }
+        else if esc == 'b' { out.push_byte(0x08) }
+        else if esc == 't' { out.push_byte('\t') }
+        else if esc == 'n' { out.push_byte('\n') }
+        else if esc == 'v' { out.push_byte(0x0b) }
+        else if esc == 'f' { out.push_byte(0x0c) }
+        else if esc == 'r' { out.push_byte('\r') }
+        else if esc == '\\' || esc == '"' { out.push_byte(esc) }
+        else if esc >= '0' && esc <= '7' {
+            let octal = (esc - '0').to_u64()
+            let digits: u64 = 1
+            while digits < 3 && i + 1 < n && value[i + 1] >= '0' && value[i + 1] <= '7' {
+                i += 1
+                octal = octal * 8 + (value[i] - '0').to_u64()
+                digits += 1
+            }
+            let clamped = if octal > 255 { 255 } else { octal }
+            out.push_byte(clamped.to_u8())
+        } else { out.push_byte(esc) }
+        i += 1
+    }
+    false
+}
+
+priv fn decode_git_path(value: [u8]) -> Vec<u8> {
+    if value.len() == 0 || value[0] != '"' { return value.to_vec() }
+    let out = std.bytes.Bytes.with_capacity(value.len())
+    if decode_quoted(value, mut out) { out.into_vec() } else { value.to_vec() }
+}
+
+priv struct BlameMeta {
+    author: str
+    author_mail: str
+    author_time: Option<i64>
+    summary: str
+    filename: phig.domain.Path
+}
+
+priv fn blame_header_fields(header: [u8], op: str) -> (phig.domain.Oid, u64, u64) fails { Bad } {
+    let n = header.len()
+    let first = std.bytes.find_byte(header, 0, n, ' ')
+    if first == n { fail bad(op, "invalid blame group header") }
+    let second = std.bytes.find_byte(header, first + 1, n, ' ')
+    if second == n { fail bad(op, "invalid blame group header") }
+    let third_end = std.bytes.find_byte(header, second + 1, n, ' ')
+    let id = parse_oid(header[0..first], op)?
+    let original = parse_u64_ascii(header[first + 1..second], op, "invalid blame line number")?
+    let final = parse_u64_ascii(header[second + 1..third_end], op, "invalid blame line number")?
+    (id, original, final)
+}
+
+priv fn blame_previous(value: [u8], op: str) -> Option<(phig.domain.Oid, phig.domain.Path)> fails { Bad } {
+    let cut = std.bytes.find_byte(value, 0, value.len(), ' ')
+    if cut == value.len() { return .None }
+    let id = parse_oid(value[0..cut], op)?
+    let path = own_path(decode_git_path(value[cut + 1..value.len()]))
+    .Some((id, path))
+}
+
+priv struct BlameGroup {
+    author: str = ""
+    author_mail: str = ""
+    author_time: Option<i64> = .None
+    summary: str = ""
+    filename: Option<phig.domain.Path> = .None
+    saw_meta: bool = false
+    boundary: bool = false
+    previous: Option<(phig.domain.Oid, phig.domain.Path)> = .None
+    content: Vec<u8> = []
+}
+
+/// Consumes one blame metadata or content line; true once the source line is read.
+priv fn apply_blame_line(mut g: BlameGroup, line: [u8]) -> bool fails { Bad } {
+    if line.len() > 0 && line[0] == '\t' {
+        g.content = line[1..line.len()].to_vec()
+        return true
+    }
+    if std.bytes.starts_with(line, b"author ") {
+        g.author = display(line[7..line.len()])
+        g.saw_meta = true
+    } else if std.bytes.starts_with(line, b"author-mail ") {
+        g.author_mail = display(line[12..line.len()])
+        g.saw_meta = true
+    } else if std.bytes.starts_with(line, b"author-time ") {
+        g.author_time = optional_i64(line[12..line.len()], "blame", "invalid author time")?
+        g.saw_meta = true
+    } else if std.bytes.starts_with(line, b"summary ") {
+        g.summary = display(line[8..line.len()])
+        g.saw_meta = true
+    } else if std.bytes.starts_with(line, b"filename ") {
+        g.filename = .Some(own_path(decode_git_path(line[9..line.len()])))
+        g.saw_meta = true
+    } else if std.bytes.eq(line, b"boundary") {
+        g.boundary = true
+    } else if std.bytes.starts_with(line, b"previous ") {
+        g.previous = blame_previous(line[9..line.len()], "blame")?
+    }
+    false
+}
+
+priv fn read_blame_group(bytes: [u8], mut pos: u64) -> (BlameGroup, u64) fails { Bad } {
+    let group = BlameGroup {}
+    let n = bytes.len()
+    while pos < n {
+        let line_end = std.bytes.find_byte(bytes, pos, n, '\n')
+        let line: [u8] = bytes[pos..line_end]
+        pos = if line_end < n { line_end + 1 } else { n }
+        if apply_blame_line(mut group, line)? { return (group, pos) }
+    }
+    fail bad("blame", "group ended before source line")
+}
+
+priv fn fill_cached_blame(mut g: BlameGroup, id: phig.domain.Oid, known: bool, meta: Map<phig.domain.Oid, BlameMeta>) fails { Bad } {
+    if g.saw_meta || !known { return }
+    let info = meta.get_view(id) ?? { fail bad("blame", "missing cached commit") }
+    g.author = info.author.clone()
+    g.author_mail = info.author_mail.clone()
+    g.author_time = info.author_time
+    g.summary = info.summary.clone()
+    g.filename = .Some(info.filename.clone())
+}
+
+pub fn blame(bytes: [u8]) -> Vec<phig.domain.BlameLine> fails { Bad } {
+    if std.bytes.count_byte(bytes, '\n') >= MAX_PARSER_LINES { fail bad("blame", "line count exceeds safety limit") }
+    let lines: Vec<phig.domain.BlameLine> = []
+    let meta: Map<phig.domain.Oid, BlameMeta> = Map.new()
+    let n = bytes.len()
+    let pos: u64 = 0
+    while pos < n {
+        let header_end = std.bytes.find_byte(bytes, pos, n, '\n')
+        let header: [u8] = bytes[pos..header_end]
+        pos = if header_end < n { header_end + 1 } else { n }
+        if header.len() == 0 { continue }
+        let (id, original_line, final_line) = blame_header_fields(header, "blame")?
+        let known = meta.contains(id)
+        let (group, next) = read_blame_group(bytes, mut pos)?
+        pos = next
+        fill_cached_blame(mut group, id, known, meta)?
+        let file = match move group.filename { .Some(p) => p, .None => phig.domain.Path.of(b"") }
+        if group.saw_meta && !known {
+            meta.insert(move id, BlameMeta {
+                author: group.author.clone(), author_mail: group.author_mail.clone(),
+                author_time: group.author_time, summary: group.summary.clone(), filename: file.clone(),
+            })
+        }
+        lines.push(phig.domain.BlameLine {
+            final_line, original_line, id, author: group.author, author_mail: group.author_mail,
+            author_time: group.author_time, summary: group.summary, filename: file,
+            content: group.content, boundary: group.boundary, previous: group.previous,
+        })
+    }
+    lines
+}
+
+pub fn stashes(bytes: [u8]) -> Vec<phig.domain.Stash> fails { Bad } {
+    let entries: Vec<phig.domain.Stash> = []
+    let n = bytes.len()
+    let cursor: u64 = 0
+    while cursor < n {
+        if entries.len() >= MAX_STRUCTURED_RECORDS { fail bad("stash", "record count exceeds safety limit") }
+        let starts: [u64; 13] = [0; 13]
+        let ends: [u64; 13] = [0; 13]
+        read_fields(bytes, mut cursor, 5, "stash", mut starts, mut ends)?
+        take_record_nul(bytes, mut cursor, "stash")?
+        entries.push(phig.domain.Stash {
+            selector: display(bytes[starts[0]..ends[0]]),
+            id: parse_oid(bytes[starts[1]..ends[1]], "stash")?,
+            parents: parse_parents(bytes[starts[2]..ends[2]], "stash")?,
+            time: optional_i64(bytes[starts[3]..ends[3]], "stash", "invalid stash time")?,
+            subject: display(bytes[starts[4]..ends[4]]),
+        })
+    }
+    entries
+}
