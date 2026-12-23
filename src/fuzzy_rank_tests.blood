@@ -1,0 +1,118 @@
+/// Tests for case-insensitive fuzzy label ranking and highlight spans.
+namespace phig.fuzzy_rank
+
+priv fn indices(hits: [Hit]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for h in hits { out.push(h.index) }
+    out
+}
+
+priv fn assert_spans_valid(label: str, spans: [(u64, u64)]) {
+    let prev_end: u64 = 0u64
+    for i in 0..spans.len {
+        let r: (u64, u64) = spans[i]
+        assert r.0 < r.1
+        assert r.1 <= label.len
+        if i > 0u64 { assert r.0 > prev_end }
+        assert std.text.is_char_boundary(label, r.0)
+        assert std.text.is_char_boundary(label, r.1)
+        prev_end = r.1
+    }
+}
+
+test "empty and whitespace queries return labels in order without spans" {
+    let labels: Vec<str> = ["beta", "alpha", "gamma"]
+    let all: Vec<Hit> = rank("   ", labels.view_of(), 0u64)
+    assert indices(all.view_of()) == [0u64, 1u64, 2u64]
+    for h in all.view_of() { assert h.spans.len() == 0u64 }
+    let two: Vec<Hit> = rank("", labels.view_of(), 2u64)
+    assert indices(two.view_of()) == [0u64, 1u64]
+    let none_labels: [str] = []
+    assert rank("x", none_labels, 10u64).len() == 0u64
+}
+
+test "abbreviations find their labels and highlight matched runs" {
+    let labels: Vec<str> = ["other", "Toggle preview"]
+    let hits: Vec<Hit> = rank("tglpr", labels.view_of(), 0u64)
+    assert indices(hits.view_of()) == [1u64]
+    assert hits[0u64].spans == [(0u64, 1u64), (3u64, 5u64), (7u64, 9u64)]
+    assert_spans_valid(labels[1u64], hits[0u64].spans.view_of())
+
+    let paths: Vec<str> = ["src/main.rs", "lib.rs"]
+    let h2: Vec<Hit> = rank("smrs", paths.view_of(), 0u64)
+    assert indices(h2.view_of()) == [0u64]
+    assert h2[0u64].spans == [(0u64, 1u64), (4u64, 5u64), (9u64, 11u64)]
+    assert_spans_valid(paths[0u64], h2[0u64].spans.view_of())
+}
+
+test "case and surrounding query spaces are ignored" {
+    let labels: Vec<str> = ["Toggle preview", "preview toggle"]
+    let hits: Vec<Hit> = rank("  TOGGLE  ", labels.view_of(), 0u64)
+    assert indices(hits.view_of()) == [0u64, 1u64]
+    assert hits[0u64].spans == [(0u64, 6u64)]
+    assert hits[1u64].spans == [(8u64, 14u64)]
+    let single: [str] = ["src/main.rs"]
+    assert indices(rank("SmRs", single, 0u64).view_of()) == [0u64]
+}
+
+test "every space separated word must match in any order" {
+    let labels: Vec<str> = ["foo bar", "bar foo", "foo baz", "bar only", "foobar"]
+    let hits: Vec<Hit> = rank("foo bar", labels.view_of(), 0u64)
+    assert indices(hits.view_of()) == [0u64, 1u64, 4u64]
+    let only: Vec<Hit> = rank("  foo   bar  ", labels.view_of(), 0u64)
+    assert indices(only.view_of()) == [0u64, 1u64, 4u64]
+    assert rank("foo qux", labels.view_of(), 0u64).len() == 0u64
+}
+
+test "exact then prefix then contiguous boundary then interior then scattered" {
+    let labels: Vec<str> = ["xsrc.rs", "src", "srcs", "sourcery.rs", "lib/src.rs", "src/main.rs"]
+    let hits: Vec<Hit> = rank("src", labels.view_of(), 0u64)
+    assert indices(hits.view_of()) == [1u64, 2u64, 5u64, 4u64, 0u64, 3u64]
+    assert hits[0u64].spans == [(0u64, 3u64)]
+    assert hits[1u64].spans == [(0u64, 3u64)]
+    assert hits[2u64].spans == [(0u64, 3u64)]
+    assert hits[3u64].spans == [(4u64, 7u64)]
+    assert hits[4u64].spans == [(1u64, 4u64)]
+    assert hits[5u64].spans == [(0u64, 1u64), (3u64, 5u64)]
+    assert_spans_valid(labels[4u64], hits[3u64].spans.view_of())
+    assert_spans_valid(labels[3u64], hits[5u64].spans.view_of())
+}
+
+test "word and path boundaries outrank interior contiguous matches" {
+    let labels: Vec<str> = ["fooshow", "View show", "show something", "SHOW"]
+    let hits: Vec<Hit> = rank("show", labels.view_of(), 0u64)
+    assert indices(hits.view_of()) == [3u64, 2u64, 1u64, 0u64]
+    assert hits[2u64].spans == [(5u64, 9u64)]
+    assert hits[3u64].spans == [(3u64, 7u64)]
+    let alternate: Vec<str> = ["xshowy", "xshowy show"]
+    assert indices(rank("show", alternate.view_of(), 0u64).view_of()) == [1u64, 0u64]
+}
+
+test "ties preserve input order and limit cuts the ranked list" {
+    let labels: Vec<str> = ["alpha", "alphabet", "alpine"]
+    assert indices(rank("alp", labels.view_of(), 0u64).view_of()) == [0u64, 1u64, 2u64]
+    assert indices(rank("alp", labels.view_of(), 2u64).view_of()) == [0u64, 1u64]
+    let interior: Vec<str> = ["xfoo", "yfoo"]
+    assert indices(rank("foo", interior.view_of(), 0u64).view_of()) == [0u64, 1u64]
+    let cases: Vec<str> = ["xFOO", "xfoo"]
+    assert indices(rank("foo", cases.view_of(), 0u64).view_of()) == [0u64, 1u64]
+}
+
+test "spans merge adjacent and overlapping matches and stay on char boundaries" {
+    let labels: Vec<str> = ["foobar"]
+    let hits: Vec<Hit> = rank("foo bar", labels.view_of(), 0u64)
+    assert indices(hits.view_of()) == [0u64]
+    assert hits[0u64].spans == [(0u64, 6u64)]
+
+    let uni: Vec<str> = ["café", "Éclair", "Kelvin", "\u{212a}elvin"]
+    let h1: Vec<Hit> = rank("é", uni.view_of(), 0u64)
+    assert indices(h1.view_of()) == [1u64, 0u64]
+    assert h1[0u64].spans == [(0u64, 2u64)]
+    assert h1[1u64].spans == [(3u64, 5u64)]
+    assert_spans_valid(uni[0u64], h1[1u64].spans.view_of())
+    let h2: Vec<Hit> = rank("k", uni.view_of(), 0u64)
+    assert indices(h2.view_of()) == [2u64, 3u64]
+    assert h2[0u64].spans == [(0u64, 1u64)]
+    assert h2[1u64].spans == [(0u64, 3u64)]
+    assert_spans_valid(uni[3u64], h2[1u64].spans.view_of())
+}
