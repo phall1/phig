@@ -45,14 +45,15 @@ pub fn Oid.parse(hex: [u8]) -> Option<Oid> {
 pub fn Oid.short(id: Oid, digits: u64) -> str {
     let all: u64 = id.len.to_u64() * 2
     let n = std.num.min(digits, all)
-    let out = std.bytes.Bytes.with_capacity(n)
+    if n == 0 { return "" }
+    let out: str = if n <= 23 { "" } else { std.text.with_capacity(n) }
     let digit: [u8; 16] = b"0123456789abcdef"
     for i in 0..n {
         let b: u8 = id.raw[i / 2]
         let nibble: u8 = if i % 2 == 0 { b >> 4 } else { b & 15 }
         out.push_byte(digit[nibble.to_u64()])
     }
-    out.to_str() ?? ""
+    out
 }
 
 pub fn Oid.hex(id: Oid) -> str { id.short(64) }
