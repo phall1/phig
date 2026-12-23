@@ -1,7 +1,659 @@
 /// Git's unified patch text as an indexed `Diff`.
 namespace phig.git.patch
 
+priv const U32_MAX_U64: u64 = 4_294_967_295
+priv const U32_MAX: u32 = 4_294_967_295
+
+/// A file section being read: paths and extended headers can arrive after `diff --git`.
+priv struct FileState {
+    header: u32
+    old_raw: Option<Vec<u8>>
+    new_raw: Option<Vec<u8>>
+    new_file: bool
+    deleted_file: bool
+    renamed: bool
+    copied: bool
+    old_type: Option<u32>
+    new_type: Option<u32>
+    binary: bool
+    added: u32
+    removed: u32
+    first_hunk: u32
+}
+
+priv fn FileState.new(header: u32, first_hunk: u32) -> FileState {
+    FileState {
+        header: header,
+        old_raw: .None,
+        new_raw: .None,
+        new_file: false,
+        deleted_file: false,
+        renamed: false,
+        copied: false,
+        old_type: .None,
+        new_type: .None,
+        binary: false,
+        added: 0,
+        removed: 0,
+        first_hunk: first_hunk,
+    }
+}
+
+priv struct Scan {
+    lines: Vec<phig.domain.DiffLine>
+    files: Vec<phig.domain.DiffFile>
+    hunks: Vec<phig.domain.Hunk>
+    has_file: bool
+    combined: bool
+    cur: FileState
+    old_left: u32
+    new_left: u32
+    old_next: u32
+    new_next: u32
+}
+
+priv struct Parsed {
+    lines: Vec<phig.domain.DiffLine>
+    files: Vec<phig.domain.DiffFile>
+    hunks: Vec<phig.domain.Hunk>
+}
+
 /// Never fails: text that is not a patch becomes `Metadata` lines. Reads binary, rename, copy,
 /// mode-only, new, deleted, quoted-path and no-newline forms; a patch cut at the byte limit keeps
 /// its whole lines.
-pub fn parse(move text: Vec<u8>, truncated: bool) -> phig.domain.Diff { phig.domain.Diff.empty() }
+pub fn parse(move text: Vec<u8>, truncated: bool) -> phig.domain.Diff {
+    let data: Vec<u8> = text
+    if truncated {
+        let before: [u8] = data.view_of()
+        let n = before.len()
+        if n > 0 && before[n - 1] != '\n' {
+            let keep: u64 = match std.bytes.rfind_byte(before, '\n') {
+                .Some(pos) => pos + 1,
+                .None => 0,
+            }
+            std.Vec.truncate(mut data, keep)
+        }
+    }
+    let parsed = scan(data.view_of())
+    phig.domain.Diff {
+        text: data,
+        lines: parsed.lines,
+        files: parsed.files,
+        hunks: parsed.hunks,
+        truncated: truncated,
+    }
+}
+
+priv fn scan(src: [u8]) -> Parsed {
+    let n = src.len()
+    let newlines = std.bytes.count_byte(src, '\n')
+    let extra: u64 = if n > 0 && src[n - 1] != '\n' { 1 } else { 0 }
+    let line_cap = newlines + extra
+    let small_cap: u64 = if line_cap > 0 { 8 } else { 0 }
+    let st: Scan = Scan {
+        lines: Vec.with_capacity<phig.domain.DiffLine>(line_cap),
+        files: Vec.with_capacity<phig.domain.DiffFile>(small_cap),
+        hunks: Vec.with_capacity<phig.domain.Hunk>(small_cap),
+        has_file: false,
+        combined: false,
+        cur: FileState.new(0, 0),
+        old_left: 0,
+        new_left: 0,
+        old_next: 0,
+        new_next: 0,
+    }
+    let pos: u64 = 0
+    let index: u64 = 0
+    while pos < n {
+        let nl: u64 = std.bytes.find_byte(src, pos, n, '\n')
+        let line: [u8] = src[pos..nl]
+        let semantic = trim_cr(line)
+        st.step(semantic, pos, nl, index)
+        pos = if nl < n { nl + 1 } else { n }
+        index += 1
+    }
+    if st.has_file {
+        st.close_file(index)
+    }
+    Parsed { lines: st.lines, files: st.files, hunks: st.hunks }
+}
+
+@inline
+priv fn trim_cr(line: [u8]) -> [u8] from { line } {
+    let n = line.len()
+    if n > 0 && line[n - 1] == '\r' { line[0..n - 1] } else { line }
+}
+
+@inline
+priv fn clamp_u32(n: u64) -> u32 {
+    if n > U32_MAX_U64 { U32_MAX } else { n.to_u32() }
+}
+
+@inline
+priv fn inc_u32(n: u32) -> u32 {
+    if n >= U32_MAX { U32_MAX } else { n + 1 }
+}
+
+@inline
+priv fn Scan.hunk_active(st: Scan) -> bool {
+    st.old_left > 0 || st.new_left > 0
+}
+
+@inline
+priv fn Scan.emit(mut st: Scan, kind: phig.domain.LineKind, start: u64, end: u64, old_no: u32, new_no: u32) {
+    st.lines.push(phig.domain.DiffLine {
+        kind: kind,
+        start: clamp_u32(start),
+        end: clamp_u32(end),
+        old_no: old_no,
+        new_no: new_no,
+    })
+}
+
+priv fn Scan.step(mut st: Scan, line: [u8], start: u64, end: u64, line_idx: u64) {
+    if line.len() >= 11 && line[0] == 'd' && std.bytes.starts_with(line, b"diff --git ") {
+        st.open_file(line, line_idx)
+        st.emit(.FileHeader, start, end, 0, 0)
+        return
+    }
+    if st.combined {
+        st.emit(.Metadata, start, end, 0, 0)
+        return
+    }
+    if st.hunk_active() && st.take_hunk_line(line, start, end) {
+        return
+    }
+    if line.len() > 0 && line[0] == 'd'
+        && (std.bytes.starts_with(line, b"diff --cc ") || std.bytes.starts_with(line, b"diff --combined ")) {
+        st.combined = true
+        st.old_left = 0
+        st.new_left = 0
+        st.emit(.Metadata, start, end, 0, 0)
+        return
+    }
+    if !st.has_file {
+        st.emit(.Metadata, start, end, 0, 0)
+        return
+    }
+    st.classify(line, start, end, line_idx)
+}
+
+/// Returns true when the line belongs to the active hunk (or is its no-newline note).
+priv fn Scan.take_hunk_line(mut st: Scan, line: [u8], start: u64, end: u64) -> bool {
+    if line.len() > 0 && line[0] == '\\' {
+        st.emit(.Metadata, start, end, 0, 0)
+        return true
+    }
+    if line.len() > 0 && line[0] == '-' && st.old_left > 0 {
+        let no = st.old_next
+        st.old_next = inc_u32(st.old_next)
+        st.old_left -= 1
+        st.cur.removed = inc_u32(st.cur.removed)
+        st.emit(.Removed, start, end, no, 0)
+        return true
+    }
+    if line.len() > 0 && line[0] == '+' && st.new_left > 0 {
+        let no = st.new_next
+        st.new_next = inc_u32(st.new_next)
+        st.new_left -= 1
+        st.cur.added = inc_u32(st.cur.added)
+        st.emit(.Added, start, end, 0, no)
+        return true
+    }
+    if (line.len() == 0 || line[0] == ' ') && st.old_left > 0 && st.new_left > 0 {
+        let old_no = st.old_next
+        let new_no = st.new_next
+        st.old_next = inc_u32(st.old_next)
+        st.new_next = inc_u32(st.new_next)
+        st.old_left -= 1
+        st.new_left -= 1
+        st.emit(.Context, start, end, old_no, new_no)
+        return true
+    }
+    st.old_left = 0
+    st.new_left = 0
+    false
+}
+
+priv fn Scan.open_file(mut st: Scan, line: [u8], line_idx: u64) {
+    st.old_left = 0
+    st.new_left = 0
+    st.combined = false
+    if st.has_file {
+        st.close_file(line_idx)
+    }
+    let (old_raw, new_raw) = split_git_paths(line[11..])
+    let hunk_at = clamp_u32(st.hunks.len())
+    st.cur = FileState.new(clamp_u32(line_idx), hunk_at)
+    st.cur.old_raw = old_raw
+    st.cur.new_raw = new_raw
+    st.has_file = true
+}
+
+priv fn Scan.close_file(mut st: Scan, end_line: u64) {
+    let end_hunk = clamp_u32(st.hunks.len())
+    let done = finish_file(move st.cur, clamp_u32(end_line), end_hunk)
+    st.files.push(done)
+    st.cur = FileState.new(0, 0)
+}
+
+priv fn finish_file(move st: FileState, end: u32, end_hunk: u32) -> phig.domain.DiffFile {
+    let change = change_of(st)
+    let header = st.header
+    let binary = st.binary
+    let added = st.added
+    let removed = st.removed
+    let first_hunk = st.first_hunk
+    let old_path: Option<phig.domain.Path> = if change is .Added { .None } else { path_option(move st.old_raw) }
+    let new_path: Option<phig.domain.Path> = if change is .Deleted { .None } else { path_option(move st.new_raw) }
+    phig.domain.DiffFile {
+        header: header,
+        end: end,
+        old_path: old_path,
+        new_path: new_path,
+        change: change,
+        binary: binary,
+        added: added,
+        removed: removed,
+        first_hunk: first_hunk,
+        end_hunk: end_hunk,
+    }
+}
+
+priv fn change_of(st: FileState) -> phig.domain.Change {
+    if st.new_file { return .Added }
+    if st.deleted_file { return .Deleted }
+    if st.renamed { return .Renamed }
+    if st.copied { return .Copied }
+    if st.old_type is .Some(a) && st.new_type is .Some(b) && a != b { return .TypeChanged }
+    .Modified
+}
+
+priv fn path_option(move raw: Option<Vec<u8>>) -> Option<phig.domain.Path> {
+    match move raw {
+        .Some(bytes) => .Some(path_of(move bytes)),
+        .None => .None,
+    }
+}
+
+priv fn path_of(move bytes: Vec<u8>) -> phig.domain.Path {
+    let display: str = phig.text.visible(bytes.view_of())
+    phig.domain.Path { bytes: bytes, display: display }
+}
+
+priv fn Scan.classify(mut st: Scan, line: [u8], start: u64, end: u64, line_idx: u64) {
+    let n = line.len()
+    if n == 0 {
+        st.emit(.Metadata, start, end, 0, 0)
+        return
+    }
+    let first = line[0]
+    if first == '@' && std.bytes.starts_with(line, b"@@ ") {
+        st.start_hunk(line, line_idx)
+        st.emit(.HunkHeader, start, end, 0, 0)
+        return
+    }
+    if first == 'i' && std.bytes.starts_with(line, b"index ") {
+        st.emit(.FileHeader, start, end, 0, 0)
+        return
+    }
+    if first == '-' && std.bytes.starts_with(line, b"--- ") {
+        st.take_old_path(line)
+        st.emit(.FileHeader, start, end, 0, 0)
+        return
+    }
+    if first == '+' && std.bytes.starts_with(line, b"+++ ") {
+        st.take_new_path(line)
+        st.emit(.FileHeader, start, end, 0, 0)
+        return
+    }
+    st.take_meta(line)
+    st.emit(.Metadata, start, end, 0, 0)
+}
+
+priv fn Scan.start_hunk(mut st: Scan, line: [u8], line_idx: u64) {
+    st.old_left = 0
+    st.new_left = 0
+    let .Some((old_start, old_lines, new_start, new_lines)) = parse_hunk_header(line) else { return }
+    st.hunks.push(phig.domain.Hunk {
+        header: clamp_u32(line_idx),
+        file: clamp_u32(st.files.len()),
+        old_start: old_start,
+        old_lines: old_lines,
+        new_start: new_start,
+        new_lines: new_lines,
+    })
+    st.old_left = old_lines
+    st.new_left = new_lines
+    st.old_next = if old_lines > 0 && old_start == 0 { 1 } else { old_start }
+    st.new_next = if new_lines > 0 && new_start == 0 { 1 } else { new_start }
+}
+
+priv fn parse_hunk_header(line: [u8]) -> Option<(u32, u32, u32, u32)> {
+    if !std.bytes.starts_with(line, b"@@ ") { return .None }
+    let at = skip_ws(line, 3)
+    if at >= line.len() || line[at] != '-' { return .None }
+    let .Some((old_start, after_old)) = parse_dec_u32(line, at + 1) else { return .None }
+    let .Some((old_lines, after_count)) = parse_hunk_count(line, after_old) else { return .None }
+    let at_new = skip_ws(line, after_count)
+    if at_new >= line.len() || line[at_new] != '+' { return .None }
+    let .Some((new_start, after_new)) = parse_dec_u32(line, at_new + 1) else { return .None }
+    let .Some((new_lines, _)) = parse_hunk_count(line, after_new) else { return .None }
+    .Some((old_start, old_lines, new_start, new_lines))
+}
+
+priv fn skip_ws(src: [u8], at: u64) -> u64 {
+    let p = at
+    while p < src.len() && (src[p] == ' ' || src[p] == '\t') { p += 1 }
+    p
+}
+
+priv fn parse_dec_u32(src: [u8], at: u64) -> Option<(u32, u64)> {
+    if at >= src.len() || src[at] < '0' || src[at] > '9' { return .None }
+    let p = at
+    let acc: u64 = 0
+    while p < src.len() && src[p] >= '0' && src[p] <= '9' {
+        let d = (src[p] - '0').to_u64()
+        if acc < U32_MAX_U64 {
+            let next = acc * 10 + d
+            acc = if next > U32_MAX_U64 { U32_MAX_U64 } else { next }
+        }
+        p += 1
+    }
+    .Some((acc.to_u32(), p))
+}
+
+priv fn parse_hunk_count(src: [u8], at: u64) -> Option<(u32, u64)> {
+    if at < src.len() && src[at] == ',' {
+        parse_dec_u32(src, at + 1)
+    } else {
+        .Some((1, at))
+    }
+}
+
+priv fn Scan.take_meta(mut st: Scan, line: [u8]) {
+    let n = line.len()
+    if n == 0 { return }
+    if st.take_mode(line) { return }
+    let first = line[0]
+    if first == 'r' {
+        st.take_rename(line)
+    } else if first == 'c' {
+        st.take_copy(line)
+    } else if first == 'B' {
+        st.take_binary(line)
+    } else if first == 'G' && std.bytes.starts_with(line, b"GIT binary patch") {
+        st.cur.binary = true
+    }
+}
+
+priv fn Scan.take_mode(mut st: Scan, line: [u8]) -> bool {
+    let first = line[0]
+    if first == 'o' && std.bytes.starts_with(line, b"old mode ") {
+        st.cur.old_type = mode_type(line[9..])
+        return true
+    }
+    if first == 'n' {
+        if std.bytes.starts_with(line, b"new mode ") {
+            st.cur.new_type = mode_type(line[9..])
+            return true
+        }
+        if std.bytes.starts_with(line, b"new file mode ") {
+            st.cur.new_file = true
+            return true
+        }
+        return false
+    }
+    if first == 'd' && std.bytes.starts_with(line, b"deleted file mode ") {
+        st.cur.deleted_file = true
+        return true
+    }
+    false
+}
+
+priv fn Scan.take_binary(mut st: Scan, line: [u8]) {
+    if !is_binary_line(line) { return }
+    st.cur.binary = true
+    if std.bytes.starts_with(line, b"Binary files /dev/null and ") {
+        st.cur.old_raw = .None
+        st.cur.new_file = true
+    }
+    if std.bytes.ends_with(line, b" and /dev/null differ") {
+        st.cur.new_raw = .None
+        st.cur.deleted_file = true
+    }
+}
+
+priv fn Scan.take_rename(mut st: Scan, line: [u8]) {
+    if std.bytes.starts_with(line, b"rename from ") {
+        st.cur.renamed = true
+        let .Some(raw) = decode_named_path(line[12..]) else { return }
+        st.cur.old_raw = .Some(raw)
+        return
+    }
+    if std.bytes.starts_with(line, b"rename to ") {
+        st.cur.renamed = true
+        let .Some(raw) = decode_named_path(line[10..]) else { return }
+        st.cur.new_raw = .Some(raw)
+    }
+}
+
+priv fn Scan.take_copy(mut st: Scan, line: [u8]) {
+    if std.bytes.starts_with(line, b"copy from ") {
+        st.cur.copied = true
+        let .Some(raw) = decode_named_path(line[10..]) else { return }
+        st.cur.old_raw = .Some(raw)
+        return
+    }
+    if std.bytes.starts_with(line, b"copy to ") {
+        st.cur.copied = true
+        let .Some(raw) = decode_named_path(line[8..]) else { return }
+        st.cur.new_raw = .Some(raw)
+    }
+}
+
+priv fn is_binary_line(line: [u8]) -> bool {
+    std.bytes.starts_with(line, b"Binary files ") && std.bytes.ends_with(line, b" differ")
+}
+
+/// Octal Git mode -> its file type bits (`100644` and `100755` share regular-file type).
+priv fn mode_type(rest: [u8]) -> Option<u32> {
+    let value: u32 = 0
+    let digits: u64 = 0
+    for i in 0..rest.len() {
+        let b = rest[i]
+        if b < '0' || b > '7' || digits >= 7 { break }
+        value = value * 8 + (b - '0').to_u32()
+        digits += 1
+    }
+    if digits == 0 { return .None }
+    .Some(value & 0o170000u32)
+}
+
+priv fn Scan.take_old_path(mut st: Scan, line: [u8]) {
+    let .Some(raw) = decode_path_field(line[4..], true) else {
+        st.cur.old_raw = .None
+        return
+    }
+    if std.bytes.eq(raw.view_of(), b"/dev/null") {
+        st.cur.old_raw = .None
+        st.cur.new_file = true
+    } else {
+        st.cur.old_raw = .Some(raw)
+    }
+}
+
+priv fn Scan.take_new_path(mut st: Scan, line: [u8]) {
+    let .Some(raw) = decode_path_field(line[4..], false) else {
+        st.cur.new_raw = .None
+        return
+    }
+    if std.bytes.eq(raw.view_of(), b"/dev/null") {
+        st.cur.new_raw = .None
+        st.cur.deleted_file = true
+    } else {
+        st.cur.new_raw = .Some(raw)
+    }
+}
+
+priv fn decode_path_field(raw: [u8], old_side: bool) -> Option<Vec<u8>> {
+    if raw.len() == 0 { return .None }
+    if raw[0] == '"' {
+        let decoded = decode_quoted(raw, 0)
+        if decoded is .Some((bytes, _)) {
+            return copy_decoded(move bytes, old_side)
+        }
+    }
+    copy_path(raw, true, old_side)
+}
+
+priv fn decode_named_path(raw: [u8]) -> Option<Vec<u8>> {
+    if raw.len() == 0 { return .None }
+    if raw[0] == '"' {
+        let decoded = decode_quoted(raw, 0)
+        if decoded is .Some((bytes, _)) {
+            return .Some(bytes)
+        }
+    }
+    copy_path(raw, false, false)
+}
+
+/// Decodes Git's C-quoted token starting at `start` (`"`), returning bytes and the index past `"`.
+priv fn decode_quoted(src: [u8], start: u64) -> Option<(Vec<u8>, u64)> {
+    if start >= src.len() || src[start] != '"' { return .None }
+    let out: Vec<u8> = Vec.with_capacity(src.len() - start)
+    let i: u64 = start + 1
+    while i < src.len() {
+        let b = src[i]
+        if b == '"' { return .Some((out, i + 1)) }
+        if b != '\\' {
+            out.push_byte(b)
+            i += 1
+            continue
+        }
+        if i + 1 >= src.len() { return .None }
+        let esc = src[i + 1]
+        if esc >= '0' && esc <= '7' {
+            let value: u16 = (esc - '0').to_u16()
+            let next: u64 = i + 2
+            let step: u64 = 1
+            let count: u64 = 1
+            // Up to two more octal digits, matching Git's three-digit escapes.
+            while count < 3 && next + step - 1 < src.len() {
+                let more = src[next + step - 1]
+                if more < '0' || more > '7' { break }
+                value = if value > 511 { value } else { value * 8 + (more - '0').to_u16() }
+                step += 1
+                count += 1
+            }
+            out.push_byte(if value > 255 { 255u8 } else { value.to_u8() })
+            i = next + step - 1
+            continue
+        }
+        let decoded: u8 = if esc == 'a' { 7 } else if esc == 'b' { 8 } else if esc == 't' { '\t' } else if esc == 'n' { '\n' } else if esc == 'v' { 11 } else if esc == 'f' { 12 } else if esc == 'r' { '\r' } else { esc }
+        out.push_byte(decoded)
+        i += 2
+    }
+    .None
+}
+
+priv fn copy_decoded(move raw: Vec<u8>, old_side: bool) -> Option<Vec<u8>> {
+    let n = raw.len()
+    let start = skip_side_prefix(raw.view_of(), old_side)
+    if start == 0 { return .Some(raw) }
+    let out: Vec<u8> = Vec.with_capacity(n - start)
+    out.push_bytes(raw[start..n])
+    .Some(out)
+}
+
+/// Copies a path token: strips one delimiter tab, then its side prefix when requested.
+priv fn copy_path(raw: [u8], strip_prefix: bool, old_side: bool) -> Option<Vec<u8>> {
+    let end = raw.len()
+    if end > 0 && raw[end - 1] == '\t' { end -= 1 }
+    if end == 0 { return .None }
+    let start: u64 = if strip_prefix { skip_side_prefix(raw[0..end], old_side) } else { 0 }
+    let out: Vec<u8> = Vec.with_capacity(end - start)
+    out.push_bytes(raw[start..end])
+    .Some(out)
+}
+
+priv fn skip_side_prefix(raw: [u8], old_side: bool) -> u64 {
+    if raw.len() >= 2 {
+        if old_side && raw[0] == 'a' && raw[1] == '/' { return 2 }
+        if !old_side && raw[0] == 'b' && raw[1] == '/' { return 2 }
+    }
+    0
+}
+
+priv fn same_path_halves(old_raw: [u8], new_raw: [u8]) -> bool {
+    let o = skip_side_prefix(old_raw, true)
+    let n = skip_side_prefix(new_raw, false)
+    std.bytes.eq(old_raw[o..], new_raw[n..])
+}
+
+priv fn split_git_paths(rest: [u8]) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+    if rest.len() == 0 { return (.None, .None) }
+    if rest[0] == '"' {
+        let decoded = decode_quoted(rest, 0)
+        if decoded is .Some((first, used)) {
+            let at = if used < rest.len() && (rest[used] == ' ' || rest[used] == '\t') { used + 1 } else { used }
+            return (copy_decoded(move first, true), decode_git_second(rest, at))
+        }
+    }
+    if first_space_quote(rest) is .Some(at) {
+        let decoded = decode_quoted(rest, at + 1)
+        if decoded is .Some((bytes, _)) {
+            return (copy_path(rest[0..at], true, true), copy_decoded(move bytes, false))
+        }
+    }
+    split_plain_git_paths(rest)
+}
+
+priv fn decode_git_second(rest: [u8], at: u64) -> Option<Vec<u8>> {
+    if at >= rest.len() { return .None }
+    if rest[at] == '"' {
+        let decoded = decode_quoted(rest, at)
+        if decoded is .Some((bytes, _)) {
+            return copy_decoded(move bytes, false)
+        }
+    }
+    copy_path(rest[at..], true, false)
+}
+
+priv fn first_space_quote(rest: [u8]) -> Option<u64> {
+    let n = rest.len()
+    let i: u64 = 0
+    while i + 1 < n {
+        if rest[i] == ' ' && rest[i + 1] == '"' { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn split_plain_git_paths(rest: [u8]) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+    let n = rest.len()
+    let first: Option<u64> = .None
+    let chosen: Option<u64> = .None
+    let i: u64 = 0
+    while i < n {
+        if rest[i] == ' ' {
+            if i + 2 < n && rest[i + 1] == 'b' && rest[i + 2] == '/' && first is .None {
+                first = .Some(i)
+            }
+            if same_path_halves(rest[0..i], rest[i + 1..n]) {
+                chosen = .Some(i)
+                break
+            }
+        }
+        i += 1
+    }
+    if chosen is .None { chosen = first }
+    if chosen is .None {
+        let sp: u64 = std.bytes.find_byte(rest, 0, n, ' ')
+        if sp < n { chosen = .Some(sp) }
+    }
+    let .Some(pos) = chosen else { return (copy_path(rest, true, true), .None) }
+    let old = copy_path(rest[0..pos], true, true)
+    let new = copy_path(rest[pos + 1..n], true, false)
+    (old, new)
+}
