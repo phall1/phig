@@ -264,6 +264,31 @@ test "HEAD moving in another terminal reloads the history" {
     assert jobs.len() == 1 && jobs[0].slot == Slot.History
 }
 
+test "opening an empty list explains there is nothing to open" {
+    let a = started(120, 30)
+    answer(mut a, .History, .History { commits: [], more: false })
+    a.act(.Open)
+    assert a.docs.is_empty() && a.notice == "Nothing to open here"
+    a.notice = ""
+    a.act(.ViewStashes)
+    a.act(.Open)
+    assert a.docs.is_empty() && a.notice == "Nothing to open here"
+}
+
+test "compare-only actions explain their own requirement without a document" {
+    let a = started(120, 30)
+    a.act(.SwapCompare)
+    assert a.notice == "Nothing to swap: c starts a comparison"
+    a.act(.CompareMode)
+    assert a.notice == "Open a comparison first: c"
+    a.act(.OtherSide)
+    assert a.notice == "Only working changes have sides"
+    a.act(.NextParent)
+    assert a.notice == "Only merges have another parent"
+    a.act(.NextHunk)
+    assert a.notice == "Open a commit first: Enter"
+}
+
 test "q goes back from a document and quits from the list" {
     let a = started(120, 30)
     answer(mut a, .History, .History { commits: test_commits(0, 9), more: false })
