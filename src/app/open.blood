@@ -259,7 +259,10 @@ priv fn App.open_in_list(mut a: App) {
         return
     }
     let at = a.list_cursor().at
-    if at >= a.list_rows() { return }
+    if at >= a.list_rows() {
+        a.notice = "Nothing to open here"
+        return
+    }
     if a.tab is .Refs {
         a.open_ref(at)
         return

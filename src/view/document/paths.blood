@@ -308,7 +308,7 @@ priv fn draw_signature(
     let email = "<${safe(sig.email)}>"
     at = put_piece(mut g, t, slot_at(slot, at), email, t.muted, query)
     at = advance_clamped(at, 2, slot.right)
-    let age = "${safe_age(now, sig.time)} ago"
+    let age = ago_text(now, sig.time)
     at = put_piece(mut g, t, slot_at(slot, at), age, t.muted, query)
     at = advance_clamped(at, 2, slot.right)
     let date = format_absolute(sig.time, sig.zone)

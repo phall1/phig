@@ -296,6 +296,24 @@ test "refs use compact distinguishable forms collapse matching remotes and end w
     assert !row_text(g4, 0, 120).contains("origin/HEAD")
 }
 
+test "refs collapse several matching remotes and many tags in one pass" {
+    let decos: Vec<str> = [
+        "HEAD -> refs/heads/main",
+        "refs/remotes/origin/main",
+        "refs/remotes/upstream/main",
+        "refs/heads/a/b/c",
+        "refs/remotes/origin/a/b/c",
+        "refs/remotes/upstream/x",
+    ]
+    for i in 0..2000u64 { decos.push("tag: refs/tags/t${i}") }
+    let labels = build_refs(decos.view_of(), false)
+    assert labels.len() == 2003
+    assert labels[0].text == "main* ⇄ origin, upstream"
+    assert labels[1].text == "a/b/c ⇄ origin"
+    assert labels[2].text == "upstream/x"
+    assert labels[3].text == "#t0" && labels[2002].text == "#t1999"
+}
+
 test "search matches subject author id and refs ascii case-insensitively with found style" {
     let c1 = mk(1, [], "Fix the parser")
     c1.decorations = strs(["HEAD -> refs/heads/main"])

@@ -25,6 +25,7 @@ pub fn Doc.fill(mut d: Doc, move loaded: phig.git.Loaded) {
     if !apply_loaded(mut d, move loaded) { return }
     d.loading = false
     d.failure = .None
+    d.cols_cache = number_cols_scan(d)
     let folds = compute_folds(d, old_folds)
     d.folded = folds
     if had_rows {
@@ -89,12 +90,13 @@ priv fn relayout(mut d: Doc, width: u64, look: Look, move anchor: Option<Anchor>
     d.look = look
     ensure_folds(mut d)
     ensure_source_spans(mut d)
+    d.cols_cache = number_cols_scan(d)
     let fresh = build_rows(d)
     d.rows = fresh
     if d.rows.is_empty() {
         d.cursor = 0
         d.top = 0
-        if apply_pending { clear_goto(mut d) }
+        if apply_pending && !d.loading { clear_goto(mut d) }
         return
     }
     let target = match anchor {
@@ -107,7 +109,7 @@ priv fn relayout(mut d: Doc, width: u64, look: Look, move anchor: Option<Anchor>
     } else if d.top > d.cursor {
         d.top = d.cursor
     }
-    if apply_pending { apply_goto(mut d) }
+    if apply_pending && !d.loading { apply_goto(mut d) }
     finish_position(mut d)
 }
 

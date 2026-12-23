@@ -188,6 +188,45 @@ test "a search past the loaded history keeps loading until it hits" {
     assert a.history.cursor.at == 140 && a.search.waiting == 0
 }
 
+test "a forward search wrap after loading older pages stays on the match and says back at the top" {
+    let a = started(120, 20)
+    let commits = test_commits(0, 100)
+    commits[20].subject = "unique needle"
+    answer(mut a, .History, .History { commits, more: true })
+    a.act(.Search)
+    for c in std.bytes.of_str("needle") { a.press(phig.keys.Key { code: c.to_u32() }) }
+    a.press(phig.keys.Key { code: terminal.KEY_ENTER })
+    assert a.history.cursor.at == 20
+    a.act(.NextMatch)
+    assert a.search.waiting == 1 && a.take_jobs().len() == 1
+    answer(mut a, .History, .History { commits: test_commits(100, 30), more: false })
+    assert a.search.waiting == 0 && !a.search.missed
+    assert a.history.cursor.at == 20
+    assert a.notice == "Back at the top"
+}
+
+test "a previous match pages through older history to the oldest match" {
+    let a = started(120, 20)
+    let commits = test_commits(0, 100)
+    commits[5].subject = "needle early"
+    commits[50].subject = "needle newer"
+    answer(mut a, .History, .History { commits, more: true })
+    a.act(.Search)
+    for c in std.bytes.of_str("needle") { a.press(phig.keys.Key { code: c.to_u32() }) }
+    a.press(phig.keys.Key { code: terminal.KEY_ENTER })
+    assert a.history.cursor.at == 5
+    a.act(.PreviousMatch)
+    assert a.search.waiting == -1
+    let jobs = a.take_jobs()
+    assert jobs.len() == 1 && jobs[0].query is .History { skip, .. } && skip == 100
+    let page = test_commits(100, 30)
+    page[20].subject = "needle oldest"
+    answer(mut a, .History, .History { commits: page, more: false })
+    assert a.search.waiting == 0 && !a.search.missed
+    assert a.history.cursor.at == 120
+    assert a.notice == "Back at the bottom"
+}
+
 test "opening a branch shows its history and escape restores the old one at once" {
     let a = started(120, 30)
     answer(mut a, .History, .History { commits: test_commits(0, 9), more: false })
@@ -202,6 +241,28 @@ test "opening a branch shows its history and escape restores the old one at once
     assert a.tab is .Refs
     a.act(.ViewHistory)
     assert a.history.commits.len() == 9 && a.history.cursor.at == 1
+}
+
+test "history reload after the selected commit disappears follows the new row and refreshes its document" {
+    let a = started(160, 40)
+    answer(mut a, .History, .History { commits: test_commits(0, 5), more: false })
+    a.act(.Down)
+    a.act(.Open)
+    let _ = a.take_jobs()
+    answer(mut a, .Doc, .Commit { detail: phig.domain.CommitDetail { commit: test_commit(1, "change 1"), diff: phig.domain.Diff.empty(), parent: .None } })
+    assert a.docs.len() == 1 && a.docs[0].subject is .Commit { rev, .. } && rev == test_id(1).hex()
+    a.load_history()
+    let _ = a.take_jobs()
+    let rewritten: Vec<phig.domain.Commit> = []
+    rewritten.push(test_commit(0, "new third"))
+    rewritten.push(test_commit(99, "rewritten second"))
+    rewritten.push(test_commit(2, "first"))
+    answer(mut a, .History, .History { commits: rewritten, more: false })
+    assert a.history.cursor.at == 1
+    let jobs = a.take_jobs()
+    assert jobs.len() == 1 && jobs[0].slot == Slot.Doc
+    assert jobs[0].query is .Commit { rev, .. } && rev == test_id(99).hex()
+    assert a.next is .Some(next) && next.subject is .Commit { rev, .. } && rev == test_id(99).hex()
 }
 
 test "marking then comparing uses the mark as the base" {
@@ -223,6 +284,31 @@ test "HEAD moving in another terminal reloads the history" {
     answer(mut a, .Status, .Status { status: s })
     let jobs = a.take_jobs()
     assert jobs.len() == 1 && jobs[0].slot == Slot.History
+}
+
+test "opening an empty list explains there is nothing to open" {
+    let a = started(120, 30)
+    answer(mut a, .History, .History { commits: [], more: false })
+    a.act(.Open)
+    assert a.docs.is_empty() && a.notice == "Nothing to open here"
+    a.notice = ""
+    a.act(.ViewStashes)
+    a.act(.Open)
+    assert a.docs.is_empty() && a.notice == "Nothing to open here"
+}
+
+test "compare-only actions explain their own requirement without a document" {
+    let a = started(120, 30)
+    a.act(.SwapCompare)
+    assert a.notice == "Nothing to swap: c starts a comparison"
+    a.act(.CompareMode)
+    assert a.notice == "Open a comparison first: c"
+    a.act(.OtherSide)
+    assert a.notice == "Only working changes have sides"
+    a.act(.NextParent)
+    assert a.notice == "Only merges have another parent"
+    a.act(.NextHunk)
+    assert a.notice == "Open a commit first: Enter"
 }
 
 test "q goes back from a document and quits from the list" {

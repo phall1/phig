@@ -867,6 +867,21 @@ test "goto_path and goto_line apply after the next layout and then clear" {
     assert d.row_text(d.cursor) == "let y = 2;" || d.row_text(d.cursor) == "let y = 3;"
 }
 
+test "goto fields wait for loading content instead of clearing on the first layout" {
+    let d = Doc.open(.File { rev: "HEAD", path: path("notes.txt") })
+    d.goto_line = 2
+    d.layout(80, Look {})
+    assert d.goto_line == 2
+    let blob = phig.domain.Blob {
+        id: oid(9), path: .Some(path("notes.txt")), bytes: b"alpha\nbeta\ngamma\n".to_vec(), size: 17, binary: .Some(false), truncated: false
+    }
+    d.fill(.File { blob })
+    d.layout(80, Look {})
+    assert d.goto_line == 0
+    assert d.rows[d.cursor].kind == .Source && d.rows[d.cursor].a == 1
+    assert d.row_text(d.cursor) == "beta"
+}
+
 test "file and blame documents put source and blame rows after the title and support goto_line" {
     let fdoc = Doc.open(.File { rev: "HEAD", path: path("notes.txt") })
     let blob = phig.domain.Blob {

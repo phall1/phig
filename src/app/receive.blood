@@ -85,7 +85,7 @@ priv fn App.accept_doc(mut a: App, move loaded: phig.git.Loaded) {
 priv fn App.accept_history(mut a: App, move commits: Vec<phig.domain.Commit>, more: bool) {
     let first = !a.history.feed.loaded
     let from = a.history_rows()
-    if a.history.skip == 0 {
+    let kept_ok: bool = if a.history.skip == 0 {
         let kept = a.kept_commit()
         a.history.commits = commits
         a.history.graph.clear()
@@ -94,24 +94,32 @@ priv fn App.accept_history(mut a: App, move commits: Vec<phig.domain.Commit>, mo
     } else {
         a.history.graph.push(commits)
         a.history.commits.append_move(move commits)
+        true
     }
     a.history.more = more
     a.history.feed = loaded_feed()
     a.resume_search(from)
+    if !kept_ok && a.is_linked() && a.tree is .None {
+        let rows = a.history_rows()
+        if rows > 0 && a.history.cursor.at >= rows { a.history.cursor.at = rows - 1 }
+        if !a.follow() { a.close_docs() }
+    }
 }
 
 priv fn App.kept_commit(a: App) -> Option<phig.domain.Oid> {
     match a.commit_at(a.history.cursor.at) { .Some(i) => .Some(a.history.commits[i].id), .None => .None }
 }
 
-/// The cursor follows its commit; a first load starts on the newest one.
-priv fn App.rest_on(mut a: App, kept: Option<phig.domain.Oid>, first: bool) {
+/// The cursor follows its commit; a first load starts on the newest one. False when the open
+/// commit disappeared from the reloaded history, so the cursor now names another row.
+priv fn App.rest_on(mut a: App, kept: Option<phig.domain.Oid>, first: bool) -> bool {
     let offset: u64 = if a.work() > 0 { 1 } else { 0 }
     if kept is .Some(id) {
-        if a.history.commits.find_index({ c => c.id == id }) is .Some(i) { a.history.cursor.at = i + offset }
-        return
+        if a.history.commits.find_index({ c => c.id == id }) is .Some(i) { a.history.cursor.at = i + offset; return true }
+        return false
     }
     if first { a.history.cursor.at = offset }
+    true
 }
 
 /// The uncommitted-changes row may appear or vanish above the cursor, which stays on its commit.

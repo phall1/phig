@@ -59,11 +59,11 @@ pub fn App.search_edited(mut a: App, draft: str, before: Cursor) {
 }
 
 pub fn App.search_accepted(mut a: App) {
-    if a.search.missed && !a.in_doc() && a.tab is .History && a.history.more { a.seek_older() }
+    if a.search.missed && !a.in_doc() && a.tab is .History && a.history.more { a.seek_older(1) }
 }
 
-priv fn App.seek_older(mut a: App) {
-    a.search.waiting = 1
+priv fn App.seek_older(mut a: App, dir: i64) {
+    a.search.waiting = dir
     a.search.missed = false
     a.notice = "Searching older commits…"
     a.load_more()
@@ -81,8 +81,8 @@ pub fn App.next_match(mut a: App, dir: i64) {
     let from = if dir > 0 { if here + 1 >= rows { 0 } else { here + 1 } } else if here == 0 { rows - 1 } else { here - 1 }
     let hit = a.find(query, from, dir)
     let wrapped = match hit { .Some(row) => (dir > 0 && row <= here) || (dir < 0 && row >= here), .None => true }
-    if wrapped && dir > 0 && !a.in_doc() && a.tab is .History && a.history.more {
-        a.seek_older()
+    if wrapped && !a.in_doc() && a.tab is .History && a.history.more {
+        a.seek_older(dir)
         return
     }
     a.search.missed = hit is .None
@@ -97,11 +97,17 @@ pub fn App.next_match(mut a: App, dir: i64) {
 /// Continues a search that ran off the loaded history; `from` is the first new row.
 pub fn App.resume_search(mut a: App, from: u64) {
     if a.search.waiting == 0 || a.search.query.is_empty() { return }
+    if a.search.waiting > 0 { a.resume_forward(from); return }
+    a.resume_backward()
+}
+
+priv fn App.resume_forward(mut a: App, from: u64) {
     let query = a.search.query.clone()
     let rows = a.list_rows()
     for row in from..rows {
         if phig.text.contains_fold(a.list_text(row), query) {
             a.search.waiting = 0
+            a.search.missed = false
             a.notice = ""
             a.go_to(row)
             return
@@ -112,6 +118,38 @@ pub fn App.resume_search(mut a: App, from: u64) {
         return
     }
     a.search.waiting = 0
-    a.search.missed = true
-    a.notice = "No match for “$query”"
+    let first: Option<u64> = if rows > 0 { a.find(query.clone(), 0, 1) } else { .None }
+    match first {
+        .Some(row) => {
+            a.search.missed = false
+            a.go_to(row)
+            a.notice = "Back at the top"
+        },
+        .None => {
+            a.search.missed = true
+            a.notice = "No match for “$query”"
+        },
+    }
+}
+
+priv fn App.resume_backward(mut a: App) {
+    if a.history.more {
+        a.load_more()
+        return
+    }
+    a.search.waiting = 0
+    let query = a.search.query.clone()
+    let rows = a.list_rows()
+    let last: Option<u64> = if rows > 0 { a.find(query.clone(), rows - 1, -1) } else { .None }
+    match last {
+        .Some(row) => {
+            a.search.missed = false
+            a.go_to(row)
+            a.notice = "Back at the bottom"
+        },
+        .None => {
+            a.search.missed = true
+            a.notice = "No match for “$query”"
+        },
+    }
 }

@@ -89,7 +89,9 @@ pub fn Doc.gutter_cols(d: Doc) -> u64 {
     }
 }
 
-priv fn number_cols(d: Doc) -> u64 {
+priv fn number_cols(d: Doc) -> u64 { if d.cols_cache != 0 { d.cols_cache } else { number_cols_scan(d) } }
+
+priv fn number_cols_scan(d: Doc) -> u64 {
     match d.subject {
         .File { .. } => line_number_width(d.source.len()),
         .Blame { .. } => {

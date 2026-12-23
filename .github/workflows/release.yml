@@ -74,7 +74,8 @@ jobs:
           blood=$(scripts/toolchain.sh)
           stage="$RUNNER_TEMP/stage"
           mkdir -p "$stage" dist "$RUNNER_TEMP/completions" "$RUNNER_TEMP/man"
-          "$blood" build phig.main -o "$stage/phig"
+          # Blood targets AVX2 by default; a release has to start on every x86-64.
+          BLOOD_CPU=generic "$blood" build phig.main -o "$stage/phig"
           "$stage/phig" version
           cp README.md LICENSE-MIT LICENSE-APACHE "$stage/"
           name=phig-cli-x86_64-unknown-linux-gnu
@@ -184,7 +185,7 @@ jobs:
           mkdir -p dist "$RUNNER_TEMP/stage-arm64" "$RUNNER_TEMP/stage-x64"
           "$blood" --db "$RUNNER_TEMP/db-arm64" build --target aarch64-apple-darwin \
             phig.main -o "$RUNNER_TEMP/stage-arm64/phig"
-          BLOOD_OBJ_CACHE=0 "$blood" --db "$RUNNER_TEMP/db-x64" build \
+          BLOOD_CPU=generic BLOOD_OBJ_CACHE=0 "$blood" --db "$RUNNER_TEMP/db-x64" build \
             --target x86_64-apple-darwin phig.main -o "$RUNNER_TEMP/stage-x64/phig"
           for spec in "aarch64-apple-darwin:stage-arm64" "x86_64-apple-darwin:stage-x64"; do
             triple=${spec%%:*}

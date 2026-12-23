@@ -77,6 +77,8 @@ pub struct Doc {
     pub top: u64 = 0
     /// What `rows` was laid out for.
     pub width: u64 = 0
+    /// Cached `number_cols_scan` result; 0 until computed from the content.
+    pub cols_cache: u64 = 0
     pub look: Look = Look {}
     /// 1-based line to put the cursor on when the content arrives; 0 for none.
     pub goto_line: u64 = 0

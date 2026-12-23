@@ -49,7 +49,13 @@ priv fn App.run(mut a: App, action: phig.actions.Action) {
 /// Actions that only mean something with a patch open.
 priv fn App.run_in_diff(mut a: App, action: phig.actions.Action) {
     if a.docs.is_empty() {
-        a.notice = "Open a commit first: Enter"
+        a.notice = match action {
+            .NextParent => "Only merges have another parent",
+            .SwapCompare => "Nothing to swap: c starts a comparison",
+            .CompareMode => "Open a comparison first: c",
+            .OtherSide => "Only working changes have sides",
+            _ => "Open a commit first: Enter",
+        }
         return
     }
     let i = a.docs.len() - 1

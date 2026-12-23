@@ -62,6 +62,11 @@ priv fn format_absolute(time: i64, zone: str) -> str {
     "${WEEKDAYS[wd]} ${pad2(day.to_u64())} $mon ${year} ${pad2(hour)}:${pad2(minute)} ${zone_text(zone)}"
 }
 
+priv fn ago_text(now: i64, time: i64) -> str {
+    let age = safe_age(now, time)
+    if age == "now" { age } else { "$age ago" }
+}
+
 priv fn safe_age(now: i64, time: i64) -> str {
     let floor = std.i64.saturating_sub(now, 1_000_000_000_000)
     let t = if time < floor { floor } else { time }
