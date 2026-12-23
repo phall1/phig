@@ -1,0 +1,165 @@
+/// Filling a document, laying out its rows and folding files.
+namespace phig.doc
+
+// ---------------------------------------------------------------------------------------------
+// Goto and fill
+
+/// The metadata lines this document shows, in row order: each is a `META_*` value, the `a` of
+/// its `Meta` row.
+pub fn Doc.meta_rows(d: Doc) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for row in d.rows {
+        if row.kind is .Meta { out.push(row.a) }
+    }
+    out
+}
+
+/// Takes the content. A reload of the same subject keeps the cursor, folds and scroll.
+pub fn Doc.fill(mut d: Doc, move loaded: phig.git.Loaded) {
+    let had_rows = !d.rows.is_empty()
+    let old_width = d.width
+    let old_look = d.look
+    let anchor: Option<Anchor> = if had_rows { capture_anchor(d) } else { Option.None }
+    let offset = if had_rows { d.cursor.saturating_sub(d.top) } else { 0 }
+    let old_folds = fold_state_map(d)
+    if !apply_loaded(mut d, move loaded) { return }
+    d.loading = false
+    d.failure = .None
+    let folds = compute_folds(d, old_folds)
+    d.folded = folds
+    if had_rows {
+        relayout(mut d, old_width, old_look, move anchor, offset, false)
+    } else {
+        d.width = 0
+    }
+}
+
+/// The message without the blank lines Git ends it with, or the visible CR of CRLF line ends.
+priv fn readable_body(body: str) -> str { std.text.trim_end(body.replace("\\r\n", "\n")) }
+
+priv fn apply_loaded(mut d: Doc, move loaded: phig.git.Loaded) -> bool {
+    match move loaded {
+        .Commit { detail } => {
+            let phig.domain.CommitDetail { commit, diff, parent } = move detail
+            commit.body = readable_body(commit.body)
+            d.commit = .Some(commit)
+            d.parent = parent
+            d.diff = diff
+            true
+        }
+        .Compare { comparison, diff } => {
+            d.comparison = .Some(comparison)
+            d.diff = diff
+            true
+        }
+        .Working { diff } => {
+            d.diff = diff
+            true
+        }
+        .File { blob } => {
+            d.blob = .Some(blob)
+            let spans = source_spans(d)
+            d.source = spans
+            true
+        }
+        .Blame { lines } => {
+            d.blame = lines
+            true
+        }
+        _ => false
+    }
+}
+
+/// Rebuilds `rows` when the width, look or content changed, keeping the cursor on the same thing.
+pub fn Doc.layout(mut d: Doc, width: u64, look: Look) {
+    if width != 0 && d.width == width && d.look == look && !d.rows.is_empty()
+        && d.goto_line == 0 && d.goto_path.is_none() {
+        return
+    }
+    let anchor: Option<Anchor> = if d.rows.is_empty() { Option.None } else { capture_anchor(d) }
+    let offset = d.cursor.saturating_sub(d.top)
+    relayout(mut d, width, look, move anchor, offset, true)
+}
+
+/// Marks the rows as needing a rebuild.
+pub fn Doc.touch(mut d: Doc) { d.width = 0 }
+
+priv fn relayout(mut d: Doc, width: u64, look: Look, move anchor: Option<Anchor>, offset: u64, apply_pending: bool) {
+    d.width = width
+    d.look = look
+    ensure_folds(mut d)
+    ensure_source_spans(mut d)
+    let fresh = build_rows(d)
+    d.rows = fresh
+    if d.rows.is_empty() {
+        d.cursor = 0
+        d.top = 0
+        if apply_pending { clear_goto(mut d) }
+        return
+    }
+    let target = match anchor {
+        .Some(a) => resolve_anchor(d, a)
+        .None => normalize_restable(d, std.num.min(d.cursor, d.rows.len() - 1), 1)
+    }
+    d.cursor = target
+    if anchor_present(anchor) {
+        d.top = target.saturating_sub(offset)
+    } else if d.top > d.cursor {
+        d.top = d.cursor
+    }
+    if apply_pending { apply_goto(mut d) }
+    finish_position(mut d)
+}
+
+priv fn anchor_present(anchor: Option<Anchor>) -> bool {
+    match anchor { .Some(_) => true, .None => false }
+}
+
+priv fn clear_goto(mut d: Doc) {
+    d.goto_line = 0
+    d.goto_path = .None
+}
+
+priv fn finish_position(mut d: Doc) {
+    if d.rows.is_empty() {
+        d.cursor = 0
+        d.top = 0
+        return
+    }
+    let len = d.rows.len()
+    if d.cursor >= len { d.cursor = len - 1 }
+    d.cursor = normalize_restable(d, d.cursor, 1)
+    if d.top > d.cursor { d.top = d.cursor }
+    if d.top >= len { d.top = len - 1 }
+}
+
+pub fn Doc.fold(mut d: Doc, file: u32, folded: bool) {
+    ensure_folds(mut d)
+    if file.to_u64() >= d.folded.len() { return }
+    let built = !d.rows.is_empty()
+    let anchor: Option<Anchor> = if built { capture_anchor(d) } else { Option.None }
+    let offset = d.cursor.saturating_sub(d.top)
+    let w = d.width
+    let l = d.look
+    d.folded[file.to_u64()] = folded
+    if built {
+        relayout(mut d, w, l, move anchor, offset, false)
+    } else {
+        d.width = 0
+    }
+}
+
+pub fn Doc.fold_all(mut d: Doc, folded: bool) {
+    ensure_folds(mut d)
+    let built = !d.rows.is_empty()
+    let anchor: Option<Anchor> = if built { capture_anchor(d) } else { Option.None }
+    let offset = d.cursor.saturating_sub(d.top)
+    let w = d.width
+    let l = d.look
+    for elem in mut d.folded { elem = folded }
+    if built {
+        relayout(mut d, w, l, move anchor, offset, false)
+    } else {
+        d.width = 0
+    }
+}

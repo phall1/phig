@@ -1,0 +1,293 @@
+/// Fallback rows when an anchor's exact row is gone.
+namespace phig.doc
+
+priv fn find_hidden_for_context(d: Doc, anchor: Anchor) -> Option<u64> {
+    let raw = anchor.raw_a
+    if raw == NONE || raw.to_u64() >= d.diff.lines.len() { return .None }
+    if !(d.diff.lines[raw.to_u64()].kind is .Context) { return .None }
+    let fi = match file_index_for_anchor(d, anchor) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let f = d.diff.files[fi.to_u64()]
+    let lines_len = d.diff.lines.len()
+    let end = std.num.min(f.end.to_u64(), lines_len)
+    let header = f.header.to_u64()
+    if raw.to_u64() <= header || raw.to_u64() >= end { return .None }
+    let run: u64 = 0
+    let target_ord: Option<u64> = .None
+    let i = header + 1
+    while i < end {
+        if d.diff.lines[i].kind is .Context {
+            let start = i
+            while i < end && d.diff.lines[i].kind is .Context { i += 1 }
+            if raw.to_u64() >= start && raw.to_u64() < i {
+                target_ord = .Some(run)
+                break
+            }
+            run += 1
+        } else {
+            i += 1
+        }
+    }
+    let ord = match target_ord { .Some(v) => v, .None => return .None }
+    find_hidden_row(d, fi, ord)
+}
+
+priv fn find_hidden_row(d: Doc, fi: u32, ord: u64) -> Option<u64> {
+    let cur_file: u32 = NONE
+    let seen: u64 = 0
+    for i in 0..d.rows.len() {
+        let row = d.rows[i]
+        if row.kind is .File { cur_file = row.a }
+        if row.kind is .Hidden && cur_file == fi {
+            if seen == ord { return .Some(i) }
+            seen += 1
+        }
+    }
+    .None
+}
+
+priv fn file_index_for_anchor(d: Doc, anchor: Anchor) -> Option<u32> {
+    if d.diff.files.is_empty() { return .None }
+    if anchor.path.is_some() {
+        for fi in 0..d.diff.files.len() {
+            if path_matches_file(d, anchor, fi.to_u32()) { return .Some(fi.to_u32()) }
+        }
+        return .None
+    }
+    if anchor.file_index.to_u64() < d.diff.files.len() { .Some(anchor.file_index) } else { .None }
+}
+
+priv fn find_predecessor(d: Doc, anchor: Anchor) -> u64 {
+    if d.rows.is_empty() { return 0 }
+    match anchor.kind {
+        .Title => return first_restable(d),
+        .Meta => return predecessor_meta(d, anchor, anchor.meta_id),
+        .Body => return predecessor_before_body(d),
+        .Stat => return first_restable(d),
+        .FileStat => return predecessor_file_stat(d, anchor),
+        .Source => return predecessor_source(d, anchor),
+        .Blame => return predecessor_blame(d, anchor),
+        .File | .Hunk | .Note | .Line | .Pair | .Hidden => {}
+        .Blank => return first_restable(d),
+    }
+    let fi = file_index_for_anchor(d, anchor)
+    match fi {
+        .Some(file_idx) => {
+            match find_file_row(d, file_idx) {
+                .Some(banner) => predecessor_in_file(d, anchor, banner),
+                .None => predecessor_other_file(d, anchor)
+            }
+        }
+        .None => predecessor_other_file(d, anchor)
+    }
+}
+
+priv fn predecessor_meta(d: Doc, anchor: Anchor, id: u32) -> u64 {
+    let best: Option<u64> = .None
+    for i in 0..d.rows.len() {
+        if d.rows[i].kind is .Meta && d.rows[i].a < id { best = .Some(i) }
+        if d.rows[i].kind is .Title && best.is_none() { best = .Some(i) }
+    }
+    match best {
+        .Some(i) => if restable(d.rows[i]) { i } else { first_restable(d) }
+        .None => first_restable(d)
+    }
+}
+
+priv fn predecessor_before_body(d: Doc) -> u64 {
+    let best: Option<u64> = .None
+    for i in 0..d.rows.len() {
+        if d.rows[i].kind is .Meta || d.rows[i].kind is .Title { best = .Some(i) }
+    }
+    match best { .Some(i) => i, .None => first_restable(d) }
+}
+
+priv fn predecessor_file_stat(d: Doc, anchor: Anchor) -> u64 {
+    let last_stat: Option<u64> = .None
+    let last_earlier: Option<u64> = .None
+    for i in 0..d.rows.len() {
+        let row = d.rows[i]
+        if row.kind is .Stat { last_stat = .Some(i) }
+        if row.kind is .FileStat && row.a < anchor.file_index { last_earlier = .Some(i) }
+    }
+    match last_earlier {
+        .Some(i) => i,
+        .None => match last_stat { .Some(i) => i, .None => first_restable(d) }
+    }
+}
+
+priv fn predecessor_source(d: Doc, anchor: Anchor) -> u64 {
+    let best: Option<u64> = .None
+    for i in 0..d.rows.len() {
+        if d.rows[i].kind is .Source && d.rows[i].a.to_u64() <= anchor.source_line {
+            best = .Some(i)
+        }
+    }
+    match best { .Some(i) => i, .None => first_restable(d) }
+}
+
+priv fn predecessor_blame(d: Doc, anchor: Anchor) -> u64 {
+    let best: Option<u64> = .None
+    for i in 0..d.rows.len() {
+        if d.rows[i].kind is .Blame {
+            let line_no = if d.rows[i].a.to_u64() < d.blame.len() {
+                let fl = d.blame[d.rows[i].a.to_u64()].final_line
+                if fl > 0 { fl } else { d.rows[i].a.to_u64() + 1 }
+            } else { d.rows[i].a.to_u64() + 1 }
+            if line_no <= anchor.blame_line || d.rows[i].a <= anchor.a { best = .Some(i) }
+        }
+    }
+    match best { .Some(i) => i, .None => first_restable(d) }
+}
+
+priv fn find_file_row(d: Doc, fi: u32) -> Option<u64> {
+    for i in 0..d.rows.len() {
+        if d.rows[i].kind is .File && d.rows[i].a == fi { return .Some(i) }
+    }
+    .None
+}
+
+priv fn predecessor_in_file(d: Doc, anchor: Anchor, banner: u64) -> u64 {
+    if anchor.kind is .File { return banner }
+    let end = file_block_end(d, banner)
+    let has_content = for i in (banner + 1)..end {
+        if restable(d.rows[i]) { break true }
+    } else { false }
+    if !has_content { return banner }
+    if anchor.kind is .Line || anchor.kind is .Pair {
+        if anchor.line_no > 0 {
+            let best: Option<u64> = .Some(banner)
+            let i = banner + 1
+            while i < end {
+                let row = d.rows[i]
+                if restable(row) {
+                    if row.kind is .Line || row.kind is .Pair {
+                        if row_line_not_after_number(d, row, anchor) { best = .Some(i) } else { break }
+                    } else if row.kind is .Hunk {
+                        if hunk_not_after_number(d, row, anchor) { best = .Some(i) } else { break }
+                    } else if row.kind is .Note {
+                        if anchor.raw_a != NONE && row.a > anchor.raw_a { break }
+                        best = .Some(i)
+                    } else if row.kind is .Hidden {
+                        best = .Some(i)
+                    }
+                }
+                i += 1
+            }
+            return best ?? banner
+        }
+        return banner
+    }
+    if anchor.raw_a != NONE {
+        let best: Option<u64> = .Some(banner)
+        for i in (banner + 1)..end {
+            let row = d.rows[i]
+            if !restable(row) { continue }
+            let pos = row_raw_position(d, row)
+            if pos != NONE && pos <= anchor.raw_a { best = .Some(i) }
+            if pos != NONE && pos > anchor.raw_a { break }
+        }
+        return best ?? banner
+    }
+    banner
+}
+
+priv fn file_block_end(d: Doc, banner: u64) -> u64 {
+    let i = banner + 1
+    while i < d.rows.len() {
+        if d.rows[i].kind is .File { return i }
+        i += 1
+    }
+    d.rows.len()
+}
+
+priv fn row_line_not_after_number(d: Doc, row: Row, anchor: Anchor) -> bool {
+    if row.kind is .Line {
+        return line_no_not_after(d, row.a, anchor)
+    }
+    if row.kind is .Pair {
+        let any = false
+        if row.a != NONE {
+            if line_no_not_after(d, row.a, anchor) { any = true }
+            else if line_no_after(d, row.a, anchor) { return false }
+        }
+        if row.b != NONE && row.b != row.a {
+            if line_no_not_after(d, row.b, anchor) { any = true }
+            else if line_no_after(d, row.b, anchor) { return false }
+        }
+        return any
+    }
+    false
+}
+
+priv fn line_identity_no(d: Doc, raw: u32, old_side: bool) -> Option<u32> {
+    if raw.to_u64() >= d.diff.lines.len() { return .None }
+    let line = d.diff.lines[raw.to_u64()]
+    if old_side {
+        if line.kind is .Removed || line.kind is .Context { .Some(line.old_no) } else { .None }
+    } else {
+        if line.kind is .Removed { .None } else { .Some(line.new_no) }
+    }
+}
+
+priv fn line_no_not_after(d: Doc, raw: u32, anchor: Anchor) -> bool {
+    match line_identity_no(d, raw, anchor.line_old) {
+        .Some(no) => no <= anchor.line_no,
+        .None => true
+    }
+}
+
+priv fn line_no_after(d: Doc, raw: u32, anchor: Anchor) -> bool {
+    match line_identity_no(d, raw, anchor.line_old) {
+        .Some(no) => no > anchor.line_no,
+        .None => false
+    }
+}
+
+priv fn hunk_not_after_number(d: Doc, row: Row, anchor: Anchor) -> bool {
+    if row.a.to_u64() >= d.diff.hunks.len() { return false }
+    let h = d.diff.hunks[row.a.to_u64()]
+    let no = if anchor.line_old { h.old_start } else { h.new_start }
+    no <= anchor.line_no
+}
+
+priv fn row_raw_position(d: Doc, row: Row) -> u32 {
+    match row.kind {
+        .Note => row.a,
+        .Line => row.a,
+        .Pair => if row.a != NONE { row.a } else { row.b },
+        .Hunk => {
+            if row.a.to_u64() < d.diff.hunks.len() { d.diff.hunks[row.a.to_u64()].header } else { NONE }
+        }
+        .File => {
+            if row.a.to_u64() < d.diff.files.len() { d.diff.files[row.a.to_u64()].header } else { NONE }
+        }
+        _ => NONE
+    }
+}
+
+priv fn predecessor_other_file(d: Doc, anchor: Anchor) -> u64 {
+    let header_candidate: Option<u64> = .None
+    let file_candidate: Option<u64> = .None
+    let cur_file: u32 = NONE
+    let seen_file = false
+    for i in 0..d.rows.len() {
+        let row = d.rows[i]
+        if row.kind is .File {
+            seen_file = true
+            cur_file = row.a
+        }
+        if !restable(row) { continue }
+        if !seen_file {
+            header_candidate = .Some(i)
+        } else if cur_file != NONE && cur_file < anchor.file_index {
+            file_candidate = .Some(i)
+        }
+    }
+    match file_candidate {
+        .Some(i) => i,
+        .None => match header_candidate { .Some(i) => i, .None => first_restable(d) }
+    }
+}

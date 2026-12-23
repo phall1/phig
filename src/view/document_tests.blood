@@ -541,8 +541,9 @@ test "body: normal lines keep URLs and issue numbers, trailers are muted, and wr
     d2.cursor = 99
     let g2 = terminal.new_grid(12, 3)
     draw(mut g2, d2, a, s, phig.layout.Rect { x: 0, y: 0, w: 12, h: 3 }, true)
-    assert std.text.trim_end(row_span(g2, 2, 10, 0)) == "alpha beta"
-    assert std.text.trim_end(row_span(g2, 2, 10, 1)) == " gamma"
+    assert row_span(g2, 2, 6, 0) == "alpha "
+    assert std.text.trim_end(row_span(g2, 2, 10, 0)) == "alpha"
+    assert row_span(g2, 2, 10, 1) == "beta gamma"
 }
 
 test "stat: file count and added/removed totals, singular and ASCII minus" {

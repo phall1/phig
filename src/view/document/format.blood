@@ -1,0 +1,69 @@
+/// Formatting timestamps and other small display values.
+namespace phig.view.document
+
+priv fn pad2(n: u64) -> str {
+    if n < 10 { "0${n}" } else { "${n}" }
+}
+
+/// Howard Hinnant's civil-date conversion from days since 1970-01-01.
+priv fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = std.i64.saturating_add(days, 719_468)
+    let era = if z >= 0 { z / 146_097 } else { std.i64.saturating_sub(z, 146_096) / 146_097 }
+    let doe = std.i64.saturating_sub(z, std.i64.saturating_mul(era, 146_097))
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365
+    let y0 = std.i64.saturating_add(yoe, std.i64.saturating_mul(era, 400))
+    let doy = std.i64.saturating_sub(doe, 365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = mp + if mp < 10 { 3 } else { -9 }
+    let y = if m <= 2 { std.i64.saturating_add(y0, 1) } else { y0 }
+    (y, m, d)
+}
+
+priv fn digit_at(zone: str, i: u64) -> Option<u64> {
+    if i >= zone.len() { return .None }
+    let b = zone.byte(i)
+    if b >= '0' && b <= '9' { .Some((b - '0').to_u64()) } else { .None }
+}
+
+priv fn zone_offset_seconds(zone: str) -> i64 {
+    if zone.len() < 5 { return 0 }
+    let sign_b = zone.byte(0)
+    if sign_b != '+' && sign_b != '-' { return 0 }
+    let Some(h1) = digit_at(zone, 1) else { return 0 }
+    let Some(h2) = digit_at(zone, 2) else { return 0 }
+    let Some(m1) = digit_at(zone, 3) else { return 0 }
+    let Some(m2) = digit_at(zone, 4) else { return 0 }
+    let hours = h1 * 10 + h2
+    let mins = m1 * 10 + m2
+    let secs = (hours * 3600 + mins * 60).to_i64()
+    if sign_b == '-' { -secs } else { secs }
+}
+
+priv fn zone_text(zone: str) -> str {
+    if zone.len() == 5 && (zone.byte(0) == '+' || zone.byte(0) == '-') {
+        let ok = digit_at(zone, 1) is .Some(_) && digit_at(zone, 2) is .Some(_)
+            && digit_at(zone, 3) is .Some(_) && digit_at(zone, 4) is .Some(_)
+        if ok { return safe(zone) }
+    }
+    "+0000"
+}
+
+priv fn format_absolute(time: i64, zone: str) -> str {
+    let offset = zone_offset_seconds(zone)
+    let local = std.i64.saturating_add(time, offset)
+    let days = std.i64.div_floor(local, 86_400)
+    let secs = std.i64.rem_floor(local, 86_400)
+    let (year, month, day) = civil_from_days(days)
+    let wd = std.i64.rem_floor(std.i64.saturating_add(days, 3), 7).to_u64()
+    let hour = (secs / 3600).to_u64()
+    let minute = ((secs % 3600) / 60).to_u64()
+    let mon = MONTHS[(month - 1).to_u64()]
+    "${WEEKDAYS[wd]} ${pad2(day.to_u64())} $mon ${year} ${pad2(hour)}:${pad2(minute)} ${zone_text(zone)}"
+}
+
+priv fn safe_age(now: i64, time: i64) -> str {
+    let floor = std.i64.saturating_sub(now, 1_000_000_000_000)
+    let t = if time < floor { floor } else { time }
+    phig.text.age(now, t)
+}

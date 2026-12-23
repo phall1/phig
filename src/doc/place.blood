@@ -1,0 +1,179 @@
+/// What file, hunk and line the cursor stands on.
+namespace phig.doc
+
+// ---------------------------------------------------------------------------------------------
+// File and hunk lookup and place
+
+/// The file and hunk the cursor is in.
+pub fn Doc.file_at(d: Doc, row: u64) -> Option<u32> {
+    if row >= d.rows.len() { return .None }
+    let r = d.rows[row]
+    match r.kind {
+        .File | .FileStat => {
+            if r.a.to_u64() < d.diff.files.len() { .Some(r.a) } else { .None }
+        }
+        .Note | .Hunk | .Line | .Pair | .Hidden => {
+            let i = row
+            loop {
+                let at = d.rows[i]
+                match at.kind {
+                    .File => {
+                        if at.a.to_u64() < d.diff.files.len() { return .Some(at.a) }
+                        return .None
+                    }
+                    .Blank | .Title | .Meta | .Body | .Stat | .Source | .Blame => return .None
+                    _ => {}
+                }
+                if i == 0 { return .None }
+                i -= 1
+            }
+        }
+        _ => .None
+    }
+}
+
+pub fn Doc.hunk_at(d: Doc, row: u64) -> Option<u32> {
+    if row >= d.rows.len() { return .None }
+    let r = d.rows[row]
+    if r.kind is .Hunk && r.a.to_u64() < d.diff.hunks.len() { return .Some(r.a) }
+    match r.kind {
+        .Note | .Line | .Pair | .Hidden => {}
+        _ => return .None
+    }
+    let i = row
+    loop {
+        let at = d.rows[i]
+        match at.kind {
+            .Hunk => {
+                if at.a.to_u64() < d.diff.hunks.len() { return .Some(at.a) }
+                return .None
+            }
+            .Note | .Line | .Pair | .Hidden => {}
+            _ => return .None
+        }
+        if i == 0 { return .None }
+        i -= 1
+    }
+}
+
+/// The file position under the cursor.
+pub fn Doc.place(d: Doc) -> Option<Place> {
+    if d.rows.is_empty() { return .None }
+    let idx = std.num.min(d.cursor, d.rows.len() - 1)
+    if place_row(d, idx) is .Some(p) { return .Some(p) }
+    place_only(d)
+}
+
+/// Off any file's rows there is still no doubt when the document has just one file.
+priv fn place_only(d: Doc) -> Option<Place> {
+    match d.subject {
+        .File { path, .. } | .Blame { path, .. } => .Some(Place { path: path.clone(), line: 1, old: false })
+        .Commit { .. } | .Compare { .. } | .Working { .. } => if d.diff.files.len() == 1 { place_file_row(d, 0) } else { .None }
+    }
+}
+
+priv fn place_row(d: Doc, idx: u64) -> Option<Place> {
+    let r = d.rows[idx]
+    match r.kind {
+        .Line => place_line(d, idx, r.a, false)
+        .Pair => {
+            if r.b != NONE {
+                place_pair_side(d, idx, r.b, false)
+            } else if r.a != NONE {
+                place_pair_side(d, idx, r.a, true)
+            } else {
+                .None
+            }
+        }
+        .File | .FileStat => place_file_row(d, r.a),
+        .Hunk => place_hunk(d, r.a),
+        .Source => place_source(d, r.a),
+        .Blame => place_blame(d, r.a),
+        _ => .None
+    }
+}
+
+priv fn place_pair_side(d: Doc, row_idx: u64, raw: u32, old_side: bool) -> Option<Place> {
+    if raw.to_u64() >= d.diff.lines.len() { return .None }
+    if old_side || d.diff.lines[raw.to_u64()].kind is .Removed {
+        return place_diff_line(d, row_idx, raw, true)
+    }
+    place_diff_line(d, row_idx, raw, false)
+}
+
+priv fn place_line(d: Doc, row_idx: u64, raw: u32, old_side: bool) -> Option<Place> {
+    if raw.to_u64() >= d.diff.lines.len() { return .None }
+    if d.diff.lines[raw.to_u64()].kind is .Removed {
+        return place_diff_line(d, row_idx, raw, true)
+    }
+    place_diff_line(d, row_idx, raw, false)
+}
+
+priv fn place_diff_line(d: Doc, row_idx: u64, raw: u32, old_side: bool) -> Option<Place> {
+    let fi = Doc.file_at(d, row_idx) ?? return .None
+    if fi.to_u64() >= d.diff.files.len() { return .None }
+    let line = d.diff.lines[raw.to_u64()]
+    let f = d.diff.files[fi.to_u64()]
+    if old_side {
+        let path = old_side_path(f) ?? return .None
+        .Some(Place { path, line: line.old_no.to_u64(), old: true })
+    } else {
+        let path = new_side_path(f) ?? return .None
+        .Some(Place { path, line: line.new_no.to_u64(), old: false })
+    }
+}
+
+priv fn place_file_row(d: Doc, fi: u32) -> Option<Place> {
+    if fi.to_u64() >= d.diff.files.len() { return .None }
+    let f = d.diff.files[fi.to_u64()]
+    let path = new_side_path(f) ?? old_side_path(f) ?? return .None
+    let line: u64 = 0
+    if f.first_hunk < f.end_hunk && f.first_hunk.to_u64() < d.diff.hunks.len() {
+        line = d.diff.hunks[f.first_hunk.to_u64()].new_start.to_u64()
+    }
+    .Some(Place { path, line, old: false })
+}
+
+priv fn place_hunk(d: Doc, hi: u32) -> Option<Place> {
+    if hi.to_u64() >= d.diff.hunks.len() { return .None }
+    let hunk = d.diff.hunks[hi.to_u64()]
+    if hunk.file.to_u64() >= d.diff.files.len() { return .None }
+    let f = d.diff.files[hunk.file.to_u64()]
+    let path = new_side_path(f) ?? old_side_path(f) ?? return .None
+    .Some(Place { path, line: hunk.new_start.to_u64(), old: false })
+}
+
+priv fn place_source(d: Doc, line_idx: u32) -> Option<Place> {
+    match d.subject {
+        .File { path, .. } => .Some(Place { path: path.clone(), line: line_idx.to_u64() + 1, old: false })
+        _ => .None
+    }
+}
+
+priv fn place_blame(d: Doc, line_idx: u32) -> Option<Place> {
+    match d.subject {
+        .Blame { path, .. } => {
+            let line = line_idx.to_u64() + 1
+            if line_idx.to_u64() < d.blame.len() {
+                let final_line = d.blame[line_idx.to_u64()].final_line
+                if final_line > 0 { line = final_line }
+            }
+            .Some(Place { path: path.clone(), line, old: false })
+        }
+        _ => .None
+    }
+}
+
+priv fn new_side_path(f: phig.domain.DiffFile) -> Option<phig.domain.Path> {
+    match f.new_path {
+        .Some(p) => .Some(p.clone())
+        .None => match f.old_path { .Some(p) => .Some(p.clone()), .None => .None }
+    }
+}
+
+priv fn old_side_path(f: phig.domain.DiffFile) -> Option<phig.domain.Path> {
+    match f.old_path {
+        .Some(p) => .Some(p.clone())
+        .None => match f.new_path { .Some(p) => .Some(p.clone()), .None => .None }
+    }
+}

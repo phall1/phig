@@ -1,0 +1,234 @@
+/// Document titles, metadata rows and commit bodies.
+namespace phig.view.document
+
+priv fn draw_meta_id(
+    mut g: terminal.Grid,
+    d: phig.doc.Doc,
+    t: phig.theme.Theme,
+    slot: Slot,
+    query: str,
+) {
+    if d.commit is .Some(c) {
+        let at = put_piece(mut g, t, slot, c.id.hex(), t.id, query)
+        let gap = advance_clamped(at, 1, slot.right)
+        let _ = draw_decorations(mut g, t, slot_at(slot, gap), c.decorations, query)
+    }
+}
+
+priv fn draw_meta_sides(
+    mut g: terminal.Grid,
+    t: phig.theme.Theme,
+    slot: Slot,
+    cmp: phig.domain.Comparison,
+    query: str,
+) {
+    let at = put_piece(mut g, t, slot, "base ", t.muted, query)
+    let at2 = put_piece(mut g, t, slot_at(slot, at), cmp.base.short(8), t.id, query)
+    let at3 = advance_clamped(at2, 2, slot.right)
+    let at4 = put_piece(mut g, t, slot_at(slot, at3), "head ", t.muted, query)
+    let _ = put_piece(mut g, t, slot_at(slot, at4), cmp.head.short(8), t.id, query)
+}
+
+priv fn draw_meta_ahead(
+    mut g: terminal.Grid,
+    t: phig.theme.Theme,
+    slot: Slot,
+    cmp: phig.domain.Comparison,
+    query: str,
+) {
+    let at = put_piece(mut g, t, slot, "${cmp.ahead} ahead", t.added, query)
+    let at2 = put_piece(mut g, t, slot_at(slot, at), ", ", t.muted, query)
+    let at3 = put_piece(mut g, t, slot_at(slot, at2), "${cmp.behind} behind", t.removed, query)
+    if cmp.merge_base is .Some(mb) {
+        let at4 = advance_clamped(at3, 2, slot.right)
+        let at5 = put_piece(mut g, t, slot_at(slot, at4), "merge base ", t.muted, query)
+        let _ = put_piece(mut g, t, slot_at(slot, at5), mb.short(8), t.id, query)
+    }
+}
+
+priv fn draw_meta_path(
+    mut g: terminal.Grid,
+    d: phig.doc.Doc,
+    t: phig.theme.Theme,
+    slot: Slot,
+    query: str,
+) {
+    let at = At { x: slot.x, y: slot.y, cols: slot.right - slot.x }
+    match d.subject {
+        .Working { path, side: _ } => {
+            if path is .Some(p) {
+                let _ = draw_path(mut g, t, at, p.display, on(t.strong, slot.bg), query)
+            }
+        }
+        .File { rev, path } => {
+            let end = draw_path(mut g, t, at, path.display, on(t.strong, slot.bg), query)
+            if end < slot.right && rev.len() > 0 {
+                let _ = put_piece(mut g, t, slot_at(slot, end), " at ${phig.text.rev_name(rev)}", t.muted, query)
+            }
+        }
+        .Blame { rev, path } => {
+            let end = draw_path(mut g, t, at, path.display, on(t.strong, slot.bg), query)
+            if end < slot.right && rev.len() > 0 {
+                let _ = put_piece(mut g, t, slot_at(slot, end), " at ${phig.text.rev_name(rev)}", t.muted, query)
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn draw_meta(
+    mut g: terminal.Grid,
+    d: phig.doc.Doc,
+    t: phig.theme.Theme,
+    now: i64,
+    slot: Slot,
+    row: phig.doc.Row,
+    query: str,
+) {
+    if row.a == phig.doc.META_ID {
+        draw_meta_id(mut g, d, t, slot, query)
+    } else if row.a == phig.doc.META_AUTHOR {
+        if d.commit is .Some(c) {
+            let _ = draw_signature(mut g, t, slot, c.author, now, "", query)
+        }
+    } else if row.a == phig.doc.META_COMMITTER {
+        if d.commit is .Some(c) {
+            let _ = draw_signature(mut g, t, slot, c.committer, now, "committed by ", query)
+        }
+    } else if row.a == phig.doc.META_PARENTS {
+        if d.commit is .Some(c) {
+            let _ = draw_parents(mut g, t, slot, d, c, query)
+        }
+    } else if row.a == phig.doc.META_SIDES {
+        if d.comparison is .Some(cmp) {
+            draw_meta_sides(mut g, t, slot, cmp, query)
+        }
+    } else if row.a == phig.doc.META_AHEAD {
+        if d.comparison is .Some(cmp) {
+            draw_meta_ahead(mut g, t, slot, cmp, query)
+        }
+    } else if row.a == phig.doc.META_PATH {
+        draw_meta_path(mut g, d, t, slot, query)
+    }
+}
+
+priv fn draw_compare_title(
+    mut g: terminal.Grid,
+    t: phig.theme.Theme,
+    slot: Slot,
+    query: str,
+    base: str,
+    head: str,
+    mode: phig.domain.CompareMode,
+) {
+    let after_base = put_piece(mut g, t, slot, phig.text.rev_name(base), t.strong, query)
+    let arrow = advance_clamped(after_base, 1, slot.right)
+    let head_x = advance_clamped(put_arrow(mut g, t, arrow, slot.y, slot.right, on(t.muted, slot.bg)), 1, slot.right)
+    let end = put_fitted(mut g, t, head_x, slot.y, slot.right - head_x, phig.text.rev_name(head), on(t.strong, slot.bg), query)
+    let how = match mode { .MergeBase => "since they split (merge-base)", .Exact => "exactly" }
+    let tail = advance_clamped(end, 2, slot.right)
+    let _ = put_fitted(mut g, t, tail, slot.y, slot.right - tail, how, on(t.muted, slot.bg), query)
+}
+
+priv fn draw_path_title(
+    mut g: terminal.Grid,
+    t: phig.theme.Theme,
+    slot: Slot,
+    query: str,
+    path: str,
+    rev: str,
+) {
+    let at = At { x: slot.x, y: slot.y, cols: slot.right - slot.x }
+    let end = draw_path(mut g, t, at, path, on(t.strong, slot.bg), query)
+    if end < slot.right && rev.len() > 0 {
+        let _ = put_piece(mut g, t, slot_at(slot, end), " at ${phig.text.rev_name(rev)}", t.muted, query)
+    }
+}
+
+priv fn draw_work_title(
+    mut g: terminal.Grid,
+    t: phig.theme.Theme,
+    slot: Slot,
+    query: str,
+    path: Option<phig.domain.Path>,
+    side: phig.git.Side,
+) {
+    let label = match side {
+        .Unstaged => "Unstaged changes"
+        .Staged => "Staged changes"
+        .All => "Uncommitted changes"
+    }
+    let at = put_piece(mut g, t, slot, label, t.strong, query)
+    if path is .Some(p) {
+        let start = advance_clamped(at, 2, slot.right)
+        let sub = At { x: start, y: slot.y, cols: slot.right - start }
+        let _ = draw_path(mut g, t, sub, p.display, on(t.strong, slot.bg), query)
+    }
+}
+
+priv fn draw_title(
+    mut g: terminal.Grid,
+    d: phig.doc.Doc,
+    t: phig.theme.Theme,
+    slot: Slot,
+    query: str,
+) {
+    match d.subject {
+        .Commit { rev, parent: _, title } => {
+            let at = slot.x
+            if title.len() > 0 {
+                at = put_fitted(mut g, t, at, slot.y, slot.right - at, safe(title), on(t.muted, slot.bg), query)
+                at = advance_clamped(at, 1, slot.right)
+            }
+            if d.commit is .Some(c) {
+                let _ = put_fitted(mut g, t, at, slot.y, slot.right - at, safe(c.subject), on(t.strong, slot.bg), query)
+            } else {
+                let _ = put_fitted(mut g, t, at, slot.y, slot.right - at, phig.text.rev_name(rev), on(t.strong, slot.bg), query)
+            }
+        }
+        .Compare { base, head, mode } => {
+            draw_compare_title(mut g, t, slot, query, base, head, mode)
+        }
+        .Working { path, side } => draw_work_title(mut g, t, slot, query, path, side),
+        .File { rev, path } => draw_path_title(mut g, t, slot, query, path.display, rev),
+        .Blame { rev, path } => draw_path_title(mut g, t, slot, query, path.display, rev),
+    }
+}
+
+priv fn is_trailer(raw: [u8]) -> bool {
+    if raw.len() < 4 { return false }
+    let first = raw[0]
+    if !((first >= 'A' && first <= 'Z') || (first >= 'a' && first <= 'z')) { return false }
+    let i: u64 = 1
+    while i < raw.len() {
+        let b = raw[i]
+        let key = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-'
+        if !key { break }
+        i += 1
+    }
+    if i == 0 || i + 1 >= raw.len() { return false }
+    raw[i] == ':' && raw[i + 1] == ' '
+}
+
+priv fn draw_body(
+    mut g: terminal.Grid,
+    d: phig.doc.Doc,
+    t: phig.theme.Theme,
+    slot: Slot,
+    row: phig.doc.Row,
+    query: str,
+) {
+    if d.commit is .Some(c) {
+        let bytes: [u8] = c.body
+        let a = row.a.to_u64()
+        let b = row.b.to_u64()
+        if a <= b && b <= bytes.len() {
+            let raw = bytes[a..b]
+            let text = phig.text.visible(raw)
+            let style = if is_trailer(raw) { on(t.muted, slot.bg) } else { on(t.text, slot.bg) }
+            let (begin, end) = segment_range(text, slot.right - slot.x, row.seg, d.look.wrap)
+            let run = Run { x: slot.x, y: slot.y, max_cols: slot.right - slot.x, begin, end }
+            let _ = paint_plain(mut g, t, run, text, style, query)
+        }
+    }
+}
