@@ -34,6 +34,9 @@ pub struct Graph {
     pub next_color: u32 = 0
     /// Per colour, the ref name its branch tip carries, shown again when the tip is off screen.
     pub names: Vec<str> = []
+    /// The widest row and the widest author name so far, in columns, for laying out the list.
+    pub max_len: u64 = 0
+    pub max_author: u64 = 0
 }
 
 @derive(Copy, Eq)
@@ -45,6 +48,8 @@ pub fn Graph.clear(mut g: Graph) {
     g.open.clear()
     g.next_color = 0
     g.names.clear()
+    g.max_len = 0
+    g.max_author = 0
 }
 
 /// Adds one row per commit, continuing from the open lanes left by earlier pages.
@@ -327,6 +332,8 @@ priv fn push_one(mut g: Graph, commit: phig.domain.Commit) {
         node: node_index.to_u32()
         color: node_color
     })
+    g.max_len = std.num.max(g.max_len, lanes * 2)
+    g.max_author = std.num.max(g.max_author, std.text.str_width(commit.author.name))
 }
 
 priv fn trim_open(mut g: Graph) {

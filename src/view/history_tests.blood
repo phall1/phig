@@ -156,13 +156,13 @@ test "exact rows at 60 80 and 120 columns" {
             assert row_text(g, 1, width) == line_to("  ● Add tests", "3h", width)
             assert row_text(g, 2, width) == line_to("  ◌ #v1.2 Initial commit", "3h", width)
         } else if width == 80 {
-            assert row_text(g, 0, width) == line_to(first, "Ada 3h 01010101", width)
-            assert row_text(g, 1, width) == line_to("  ● Add tests", "Ada 3h 02020202", width)
-            assert row_text(g, 2, width) == line_to("  ◌ #v1.2 Initial commit", "Ada 3h 03030303", width)
+            assert row_text(g, 0, width) == line_to(first, "Ada   3h 01010101", width)
+            assert row_text(g, 1, width) == line_to("  ● Add tests", "Ada   3h 02020202", width)
+            assert row_text(g, 2, width) == line_to("  ◌ #v1.2 Initial commit", "Ada   3h 03030303", width)
         } else {
-            assert row_text(g, 0, width) == line_to(first, "Ada 3h 01010101", width)
-            assert row_text(g, 1, width) == line_to("  ● Add tests", "Ada 3h 02020202", width)
-            assert row_text(g, 2, width) == line_to("  ◌ #v1.2 Initial commit", "Ada 3h 03030303", width)
+            assert row_text(g, 0, width) == line_to(first, "Ada   3h 01010101", width)
+            assert row_text(g, 1, width) == line_to("  ● Add tests", "Ada   3h 02020202", width)
+            assert row_text(g, 2, width) == line_to("  ◌ #v1.2 Initial commit", "Ada   3h 03030303", width)
         }
     }
 }
@@ -259,7 +259,7 @@ test "refs use compact distinguishable forms collapse matching remotes and end w
     let sc = scene(.Relative, false, 1_700_000_000 + 3 * 3600, 0)
     let g = terminal.new_grid(120, 3)
     phig.view.history.draw(mut g, a, sc, phig.layout.Rect { x: 0, y: 0, w: 120, h: 3 }, true)
-    let expected = line_to("> ◌ main* ⇄ origin #v1.2 feature/x +2 subject", "Ada 3h 01010101", 120)
+    let expected = line_to("> ◌ main* ⇄ origin #v1.2 feature/x +2 subject", "Ada   3h 01010101", 120)
     assert row_text(g, 0, 120) == expected
     assert terminal.cell_style(g, 4, 0).fg == sc.theme.ref_head.fg
     assert terminal.attr_has(terminal.cell_style(g, 4, 0).attr, terminal.ATTR_BOLD)
@@ -284,7 +284,7 @@ test "refs use compact distinguishable forms collapse matching remotes and end w
     let asc = scene(.Relative, true, 1_700_000_000 + 3 * 3600, 0)
     let g3 = terminal.new_grid(80, 3)
     phig.view.history.draw(mut g3, aa, asc, phig.layout.Rect { x: 0, y: 0, w: 80, h: 3 }, true)
-    assert row_text(g3, 0, 80) == line_to("> . main* <-> origin subject", "Ada 3h 01010101", 80)
+    assert row_text(g3, 0, 80) == line_to("> . main* <-> origin subject", "Ada   3h 01010101", 80)
 
     // Detached HEAD, remote HEAD omission, and other namespaces keep their clear forms.
     let co = mk(1, [], "other")
@@ -333,9 +333,9 @@ test "search matches subject author id and refs ascii case-insensitively with fo
     a.search.query = "ada"
     let g2 = terminal.new_grid(80, 4)
     phig.view.history.draw(mut g2, a, sc, phig.layout.Rect { x: 0, y: 0, w: 80, h: 4 }, true)
-    // Author column is right-aligned in width 3 and starts at column 65.
-    assert terminal.cell_text(g2, 65, 0) == "A"
-    assert terminal.cell_style(g2, 65, 0).fg == sc.theme.found.fg
+    // Author column is right-aligned in width 3 and starts at column 63.
+    assert terminal.cell_text(g2, 63, 0) == "A"
+    assert terminal.cell_style(g2, 63, 0).fg == sc.theme.found.fg
     a.search.query = "0101"
     let g3 = terminal.new_grid(80, 4)
     phig.view.history.draw(mut g3, a, sc, phig.layout.Rect { x: 0, y: 0, w: 80, h: 4 }, true)
@@ -358,18 +358,18 @@ test "wide and CJK subjects and authors never misalign metadata columns" {
     let g = terminal.new_grid(80, 4)
     phig.view.history.draw(mut g, a, sc, phig.layout.Rect { x: 0, y: 0, w: 80, h: 4 }, true)
     // The author column is four cells wide: 界界 fills it on row 0, Ada is right-aligned on row 1.
+    assert terminal.cell_text(g, 62, 0) == "界"
     assert terminal.cell_text(g, 64, 0) == "界"
-    assert terminal.cell_text(g, 66, 0) == "界"
-    assert terminal.cell_text(g, 64, 1) == " "
-    assert terminal.cell_text(g, 65, 1) == "A"
+    assert terminal.cell_text(g, 62, 1) == " "
+    assert terminal.cell_text(g, 63, 1) == "A"
     // Age and id still start on the exact same cells on both rows.
     assert terminal.cell_text(g, 69, 0) == "3" && terminal.cell_text(g, 69, 1) == "3"
     assert terminal.cell_text(g, 72, 0) == "0" && terminal.cell_text(g, 72, 1) == "0"
     assert terminal.cell_text(g, 79, 0) == "1" && terminal.cell_text(g, 79, 1) == "2"
     // The subject is clipped with an ellipsis before the gap ahead of the author column.
-    assert terminal.cell_text(g, 62, 0) == "…"
-    assert terminal.cell_text(g, 63, 0) == " "
-    assert row_text(g, 1, 80) == line_to("  ◌ short", " Ada 3h 02020202", 80)
+    assert terminal.cell_text(g, 60, 0) == "…"
+    assert terminal.cell_text(g, 61, 0) == " "
+    assert row_text(g, 1, 80) == line_to("  ◌ short", " Ada   3h 02020202", 80)
 }
 
 test "uncommitted changes row leads with a hollow node and file count" {
@@ -623,8 +623,8 @@ test "draw starts at the cursor top and keeps the planned grid aligned" {
     let sc = scene(.Relative, false, 1_700_000_000 + 3 * 3600, 0)
     let g = terminal.new_grid(80, 2)
     phig.view.history.draw(mut g, a, sc, phig.layout.Rect { x: 0, y: 0, w: 80, h: 2 }, true)
-    assert row_text(g, 0, 80) == line_to("  ● Three", "Ada 3h 03030303", 80)
-    assert row_text(g, 1, 80) == line_to("> ◌ Four", "Ada 3h 04040404", 80)
+    assert row_text(g, 0, 80) == line_to("  ● Three", "Ada   3h 03030303", 80)
+    assert row_text(g, 1, 80) == line_to("> ◌ Four", "Ada   3h 04040404", 80)
     assert terminal.cell_style(g, 79, 1).bg == sc.theme.cursor_bg
 }
 
@@ -675,4 +675,18 @@ test "empty history still shows the uncommitted changes row" {
     assert row.starts_with(">")
     assert row.contains("Uncommitted changes") && row.contains("1 file")
     assert terminal.cell_style(g, 0, 0).bg == sc.theme.cursor_bg
+}
+
+test "columns hold still as older pages arrive, and widen only for a longer author" {
+    let a = app([mk(1, [2], "new")])
+    let sc = scene(.Relative, false, 1_700_000_000 + 60, 0)
+    let age = max_age_width(a, sc)
+    let old = mk(2, [], "old")
+    old.author = sig("Ada Lovelace", 1_700_000_000 - 340 * 86_400)
+    let g = a.history.graph
+    g.push([old.clone()])
+    a.history.graph = g
+    a.history.commits.push(old)
+    assert max_age_width(a, sc) == age && phig.view.paint.width(date_text(a.history.commits[1], sc)) == age
+    assert max_author_width(a) == 12
 }

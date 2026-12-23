@@ -149,56 +149,16 @@ priv fn meta_fits(w: u64, text_x: u64, aw: u64, ag: u64, iw: u64) -> bool {
     w >= text_x && w - text_x >= used
 }
 
-priv fn graph_column_width(a: phig.app.App, w: u64) -> u64 {
-    let budget = graph_budget(w)
-    let max_row: u64 = 0
-    let rows = a.history.graph.rows
-    let ready = std.num.min(rows.len(), a.history.commits.len())
-    for i in 0..ready { max_row = std.num.max(max_row, rows[i].len.to_u64()) }
-    std.num.min(max_row, budget)
-}
+priv fn graph_column_width(a: phig.app.App, w: u64) -> u64 { std.num.min(a.history.graph.max_len, graph_budget(w)) }
 
-priv fn max_author_width(a: phig.app.App) -> u64 {
-    let width: u64 = 0
-    for commit in a.history.commits {
-        width = std.num.max(width, phig.view.paint.width(commit.author.name))
-    }
-    std.num.min(width, AUTHOR_MAX)
-}
+priv fn max_author_width(a: phig.app.App) -> u64 { std.num.min(a.history.graph.max_author, AUTHOR_MAX) }
 
-priv fn digits_count(v0: u64) -> u64 {
-    let v = v0
-    let digits: u64 = 1
-    while v >= 10 { v /= 10; digits += 1 }
-    digits
-}
-
-/// Display width of [[phig.text.age]] without building the age string.
-priv fn age_width(now: i64, then: i64) -> u64 {
-    let s: u64 = if now > then { (now - then).to_u64() } else { 0 }
-    if s < 60 { return 3 }
-    if s < 3600 { return digits_count(s / 60) + 1 }
-    if s < 86400 { return digits_count(s / 3600) + 1 }
-    let days = s / 86400
-    if days < 14 { return digits_count(days) + 1 }
-    if days < 60 { return digits_count(days / 7) + 1 }
-    if days < 365 { return digits_count(days / 30) + 2 }
-    digits_count(days / 365) + 1
-}
-
-priv fn date_width(commit: phig.domain.Commit, s: phig.view.paint.Scene) -> u64 {
-    if s.dates is .Relative { return age_width(s.now, commit.author.time) }
-    phig.view.paint.width(date_text(commit, s))
-}
-
+/// The column every date of the chosen kind fits, so it holds still while scrolling and as pages
+/// arrive. The longest ages are like `11mo`.
 priv fn max_age_width(a: phig.app.App, s: phig.view.paint.Scene) -> u64 {
-    let width: u64 = 0
-    for commit in a.history.commits {
-        width = std.num.max(width, date_width(commit, s))
-    }
+    let date: u64 = match s.dates { .Relative => 4, .Unix => 10, .Local | .Iso => 16 }
     let work = a.work()
-    if work > 0 { width = std.num.max(width, phig.view.paint.width(count_label(work))) }
-    width
+    if work > 0 { std.num.max(date, phig.view.paint.width(count_label(work))) } else { date }
 }
 
 priv fn choose_widths(w: u64, text_x: u64, author_w: u64, age_w: u64) -> (u64, u64, u64) {
