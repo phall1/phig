@@ -1,0 +1,284 @@
+/// Per-frame syntax state for diffs, source files and blames.
+namespace phig.view.document
+
+/// Per-frame syntax cursors: `old` and `new` walk a hunk side by side, `src` walks a file or
+/// blame. Each keeps one reusable span buffer so a frame does not allocate per token.
+struct SideState {
+    lexer: syntax.Lexer
+    spans: Vec<syntax.Span>
+    lang: str
+    group: u64
+    last: u64
+    cached: u64
+}
+
+struct Highlighter {
+    old: SideState
+    new: SideState
+    src: SideState
+}
+
+priv fn side_state() -> SideState {
+    SideState {
+        lexer: syntax.start("")
+        spans: Vec.with_capacity<syntax.Span>(64)
+        lang: ""
+        group: NO_ROW
+        last: NO_ROW
+        cached: NO_ROW
+    }
+}
+
+priv fn highlighter() -> Highlighter {
+    Highlighter { old: side_state(), new: side_state(), src: side_state() }
+}
+priv fn diff_line_kind(d: phig.doc.Doc, idx: u64) -> phig.domain.LineKind {
+    if idx < d.diff.lines.len() { d.diff.lines[idx].kind } else { .Metadata }
+}
+
+priv fn printable_ascii(raw: [u8]) -> bool {
+    for i in 0..raw.len() {
+        let b = raw[i]
+        if b < 32 || b >= 127 { return false }
+    }
+    true
+}
+
+/// `phig.text.visible_tabs` with a one-copy fast path for plain printable ASCII lines.
+priv fn display_tabs(raw: [u8]) -> str {
+    if raw.len() == 0 { return "" }
+    if !printable_ascii(raw) { return phig.text.visible_tabs(raw, 4) }
+    std.bytes.to_str_ascii(raw) catch { std.Malformed { .. } => phig.text.visible_tabs(raw, 4) }
+}
+
+priv fn diff_display_bytes(d: phig.doc.Doc, idx: u64) -> [u8] {
+    if idx >= d.diff.lines.len() { return d.diff.text[0..0] }
+    let bytes = phig.domain.Diff.line_text(d.diff, idx)
+    let line = d.diff.lines[idx]
+    if line.kind is .Added || line.kind is .Removed || line.kind is .Context {
+        if bytes.len() > 0 { return bytes[1..] }
+        return d.diff.text[0..0]
+    }
+    bytes
+}
+
+priv fn diff_display_text(d: phig.doc.Doc, idx: u64) -> str {
+    display_tabs(diff_display_bytes(d, idx))
+}
+
+priv fn fill_ascii(mut out: str, raw: [u8]) {
+    std.text.clear(mut out)
+    for i in 0..raw.len() {
+        let b = raw[i]
+        if b < 128 { out.push_byte(b) } else { out.push_scalar(b.to_u32()) }
+    }
+}
+
+priv fn source_line_text(d: phig.doc.Doc, idx: u64) -> str {
+    if idx >= d.source.len() { return "" }
+    if d.blob is .Some(blob) {
+        let span = d.source[idx]
+        let bytes: [u8] = blob.bytes
+        let start = span.start.to_u64()
+        let end = span.end.to_u64()
+        if start <= end && end <= bytes.len() {
+            return display_tabs(bytes[start..end])
+        }
+    }
+    ""
+}
+
+priv fn blame_line_text(d: phig.doc.Doc, idx: u64) -> str {
+    if idx >= d.blame.len() { return "" }
+    let bytes: [u8] = d.blame[idx].content
+    display_tabs(bytes)
+}
+
+priv fn hunk_of(d: phig.domain.Diff, line_idx: u64) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = d.hunks.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if d.hunks[mid].header.to_u64() < line_idx { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 { return .None }
+    .Some(lo - 1)
+}
+
+priv fn hunk_lang(d: phig.doc.Doc, hunk_idx: u64) -> str {
+    if hunk_idx >= d.diff.hunks.len() { return "" }
+    let file_idx = d.diff.hunks[hunk_idx].file.to_u64()
+    if file_idx >= d.diff.files.len() { return "" }
+    if d.diff.files[file_idx].path() is .Some(p) {
+        return phig.highlight.language(p.display)
+    }
+    ""
+}
+
+priv fn subject_lang(d: phig.doc.Doc) -> str {
+    match d.subject {
+        .File { path, rev: _ } => phig.highlight.language(path.display)
+        .Blame { path, rev: _ } => phig.highlight.language(path.display)
+        _ => ""
+    }
+}
+
+priv fn advance_side(mut st: SideState, text: str, idx: u64, keep: bool) {
+    syntax.lex_line(mut st.lexer, text, mut st.spans)
+    st.last = idx
+    st.cached = if keep { idx } else { NO_ROW }
+}
+
+priv fn feed_diff_line(mut st: SideState, d: phig.doc.Doc, idx: u64, is_old: bool, mut scratch: str) {
+    let kind = diff_line_kind(d, idx)
+    let relevant = if is_old { kind is .Removed || kind is .Context } else { kind is .Added || kind is .Context }
+    if !relevant { return }
+    let raw = diff_display_bytes(d, idx)
+    if printable_ascii(raw) {
+        fill_ascii(mut scratch, raw)
+        advance_side(mut st, scratch, idx, false)
+    } else {
+        advance_side(mut st, phig.text.visible_tabs(raw, 4), idx, false)
+    }
+}
+
+priv fn init_diff_before(mut st: SideState, d: phig.doc.Doc, hunk_idx: u64, is_old: bool, idx: u64, lang: str) {
+    st.lexer = syntax.start(lang)
+    st.lang = lang.clone()
+    st.group = hunk_idx
+    st.spans.clear()
+    st.cached = NO_ROW
+    if hunk_idx >= d.diff.hunks.len() {
+        st.last = NO_ROW
+        return
+    }
+    let start = d.diff.hunks[hunk_idx].header.to_u64() + 1
+    let from = if idx <= start { idx } else if idx - start > LOOKBACK { idx - LOOKBACK } else { start }
+    if idx > from {
+        let scratch = std.text.with_capacity(128)
+        for i in from..idx { feed_diff_line(mut st, d, i, is_old, mut scratch) }
+    }
+    st.last = if idx > 0 { idx - 1 } else { NO_ROW }
+}
+
+priv fn ensure_diff_before(mut st: SideState, d: phig.doc.Doc, hunk_idx: u64, is_old: bool, idx: u64, lang: str) {
+    let same = st.group == hunk_idx && st.lang == lang
+    if !same || st.last == NO_ROW || idx <= st.last || idx - st.last > LOOKBACK + 1 {
+        init_diff_before(mut st, d, hunk_idx, is_old, idx, lang)
+        return
+    }
+    if idx > st.last + 1 {
+        let scratch = std.text.with_capacity(128)
+        for i in st.last + 1..idx { feed_diff_line(mut st, d, i, is_old, mut scratch) }
+    }
+    st.last = if idx > 0 { idx - 1 } else { NO_ROW }
+}
+
+priv fn lex_diff_side(mut hl: Highlighter, d: phig.doc.Doc, is_old: bool, idx: u64, text: str) -> bool {
+    let hopt = hunk_of(d.diff, idx)
+    if hopt is .None { return false }
+    let .Some(h) = hopt else { return false }
+    let lang = hunk_lang(d, h)
+    if lang.len() == 0 { return false }
+    if is_old {
+        if hl.old.cached != idx {
+            ensure_diff_before(mut hl.old, d, h, true, idx, lang)
+            advance_side(mut hl.old, text, idx, true)
+        }
+    } else {
+        if hl.new.cached != idx {
+            ensure_diff_before(mut hl.new, d, h, false, idx, lang)
+            advance_side(mut hl.new, text, idx, true)
+        }
+    }
+    true
+}
+
+priv fn run_bounds(d: phig.doc.Doc, idx: u64, kind: phig.domain.LineKind) -> Option<(u64, u64)> {
+    if idx >= d.diff.lines.len() || d.diff.lines[idx].kind != kind { return .None }
+    let start = idx
+    let back: u64 = 0
+    while start > 0 && d.diff.lines[start - 1].kind == kind {
+        if back >= PAIR_RUN_CAP { return .None }
+        start -= 1
+        back += 1
+    }
+    let count: u64 = 0
+    let j = start
+    while j < d.diff.lines.len() && d.diff.lines[j].kind == kind {
+        if count >= PAIR_RUN_CAP { return .None }
+        count += 1
+        j += 1
+    }
+    .Some((start, count))
+}
+
+priv fn paired_removed(d: phig.doc.Doc, idx: u64) -> Option<(u64, u64)> {
+    let Some((rstart, rlen)) = run_bounds(d, idx, .Removed) else { return .None }
+    let added_start = rstart + rlen
+    if added_start >= d.diff.lines.len() || !(d.diff.lines[added_start].kind is .Added) { return .None }
+    let Some((astart, alen)) = run_bounds(d, added_start, .Added) else { return .None }
+    if alen != rlen { return .None }
+    let off = idx - rstart
+    .Some((rstart + off, astart + off))
+}
+
+priv fn paired_added(d: phig.doc.Doc, idx: u64) -> Option<(u64, u64)> {
+    let Some((astart, alen)) = run_bounds(d, idx, .Added) else { return .None }
+    if astart == 0 || !(d.diff.lines[astart - 1].kind is .Removed) { return .None }
+    let Some((rstart, rlen)) = run_bounds(d, astart - 1, .Removed) else { return .None }
+    if rlen != alen { return .None }
+    let off = idx - astart
+    .Some((rstart + off, astart + off))
+}
+
+priv fn paired_run(d: phig.doc.Doc, idx: u64) -> Option<(u64, u64)> {
+    if idx >= d.diff.lines.len() { return .None }
+    let kind = d.diff.lines[idx].kind
+    if kind is .Removed { return paired_removed(d, idx) }
+    if kind is .Added { return paired_added(d, idx) }
+    .None
+}
+
+priv fn marks_for_line(d: phig.doc.Doc, idx: u64) -> Vec<(u64, u64)> {
+    let kind = diff_line_kind(d, idx)
+    if kind is .Removed || kind is .Added {
+        let paired = paired_run(d, idx)
+        if paired is .Some(pair) {
+            let old_text = diff_display_text(d, pair.0)
+            let new_text = diff_display_text(d, pair.1)
+            let (old_marks, new_marks) = phig.words.changed(old_text, new_text)
+            if kind is .Removed { return old_marks }
+            return new_marks
+        }
+    }
+    []
+}
+
+priv fn ensure_source_line(mut st: SideState, d: phig.doc.Doc, idx: u64, lang: str, is_blame: bool) {
+    if st.cached == idx { return }
+    let group = if is_blame { BLAME_REGION } else { SOURCE_REGION }
+    let same = st.group == group && st.lang == lang
+    let needs_init = !same || st.last == NO_ROW || idx <= st.last || idx - st.last > LOOKBACK + 1
+    if needs_init {
+        st.lexer = syntax.start(lang)
+        st.lang = lang.clone()
+        st.group = group
+        st.spans.clear()
+        st.cached = NO_ROW
+        let from = if idx > LOOKBACK { idx - LOOKBACK } else { 0 }
+        for i in from..idx {
+            let text = if is_blame { blame_line_text(d, i) } else { source_line_text(d, i) }
+            advance_side(mut st, text, i, false)
+        }
+        st.last = if idx > 0 { idx - 1 } else { NO_ROW }
+    } else {
+        for i in st.last + 1..idx {
+            let text = if is_blame { blame_line_text(d, i) } else { source_line_text(d, i) }
+            advance_side(mut st, text, i, false)
+        }
+        st.last = if idx > 0 { idx - 1 } else { NO_ROW }
+    }
+    let text = if is_blame { blame_line_text(d, idx) } else { source_line_text(d, idx) }
+    advance_side(mut st, text, idx, true)
+}

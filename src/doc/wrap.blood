@@ -1,0 +1,50 @@
+/// Wrapping display text into row segments.
+namespace phig.doc
+
+priv fn wrap_count(width: u64, cols: u64, wrap: bool) -> u64 {
+    if !wrap || cols == 0 || width <= cols { return 1 }
+    (width - 1) / cols + 1
+}
+
+/// Wraps `bytes` without allocating and appends the continuation count.
+priv fn display_wrap_count(bytes: [u8], cols: u64, wrap: bool) -> u64 {
+    wrap_count(display_width(bytes), cols, wrap)
+}
+
+/// Byte range of displayed-text segment `seg` when `text` is hard-wrapped at `cols` display
+/// columns. Segment 0 is the text shown on the base row; 1, 2, ... are its continuation rows.
+/// Segments split between grapheme clusters, never inside one. With `cols == 0` the whole text is
+/// segment 0; a segment past the end is empty at `text.len()`.
+pub fn wrap_span(text: str, cols: u64, seg: u64) -> (u64, u64) {
+    let n = text.len()
+    if seg > 0 && n == 0 { return (0, 0) }
+    if cols == 0 { return if seg == 0 { (0, n) } else { (n, n) } }
+    if printable_ascii(text) {
+        let start = seg.saturating_mul(cols)
+        if start >= n { return (n, n) }
+        return (start, std.num.min(start.saturating_add(cols), n))
+    }
+    wrap_span_unicode(text, cols, seg)
+}
+
+priv fn wrap_span_unicode(text: str, cols: u64, seg: u64) -> (u64, u64) {
+    let n = text.len()
+    let i: u64 = 0
+    let seg_index: u64 = 0
+    let seg_start: u64 = 0
+    let used: u64 = 0
+    while i < n {
+        let next = std.text.next_grapheme(text, i)
+        let g: view str = text[i..next]
+        let w = std.text.grapheme_width(g)
+        if used > 0 && used + w > cols {
+            if seg_index == seg { return (seg_start, i) }
+            seg_index += 1
+            seg_start = i
+            used = 0
+        }
+        used += w
+        i = next
+    }
+    if seg_index == seg { (seg_start, n) } else { (n, n) }
+}

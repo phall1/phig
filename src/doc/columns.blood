@@ -1,0 +1,114 @@
+/// Column geometry and row predicates shared by layout and painting.
+namespace phig.doc
+
+/// Whether every byte is printable ASCII (the common case, width == byte length).
+priv fn printable_ascii(bytes: [u8]) -> bool {
+    for b in bytes {
+        if b < 32u8 || b >= 127u8 { return false }
+    }
+    true
+}
+
+/// Display columns of `bytes` as `phig.text.visible_tabs` shows them, without allocating on ASCII.
+priv fn display_width(bytes: [u8]) -> u64 {
+    if printable_ascii(bytes) { return bytes.len() }
+    let shown = phig.text.visible_tabs(bytes, TAB)
+    std.text.str_width(shown)
+}
+
+/// Bytes to skip before the code of a patch line: its sign when it has one.
+priv fn sign_len(kind: phig.domain.LineKind, bytes: [u8]) -> u64 {
+    if bytes.len() == 0 { return 0 }
+    match kind {
+        .Added => if bytes[0] == '+' { 1 } else { 0 }
+        .Removed => if bytes[0] == '-' { 1 } else { 0 }
+        .Context => if bytes[0] == ' ' { 1 } else { 0 }
+        _ => 0
+    }
+}
+
+priv fn line_kind_code(kind: phig.domain.LineKind) -> u8 {
+    match kind {
+        .Context => KIND_CONTEXT
+        .Added => KIND_ADDED
+        .Removed => KIND_REMOVED
+        _ => KIND_OTHER
+    }
+}
+
+priv fn line_number_width(max: u64) -> u64 {
+    let digits: u64 = 1
+    let v = max
+    while v >= 10 { v /= 10; digits += 1 }
+    std.num.max(digits, 3u64)
+}
+
+priv fn split_active(d: Doc) -> bool {
+    d.look.split && d.width >= SPLIT_MIN_COLS
+}
+
+/// Whether a row may hold the cursor: not a separator or wrapped continuation.
+priv fn restable(r: Row) -> bool {
+    match r.kind {
+        .Blank => false
+        _ => r.seg == 0
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Text columns and wrapping (the renderer's contract)
+
+/// Display columns available for code text. Unified patches have one text column; split
+/// patches have one per side, and File and Blame documents have one. Zero when the document is
+/// narrower than its gutter.
+pub fn Doc.text_cols(d: Doc) -> u64 {
+    let gutter = d.gutter_cols()
+    match d.subject {
+        .File { .. } | .Blame { .. } => d.width.saturating_sub(gutter),
+        .Commit { .. } | .Compare { .. } | .Working { .. } => {
+            if split_active(d) { (d.width.saturating_sub(1) / 2).saturating_sub(gutter) } else { d.width.saturating_sub(gutter) }
+        }
+    }
+}
+
+/// Columns taken by line-number gutters, signs and dividers before code text begins.
+/// Unified: two right-aligned numbers (at least 3 digits) each followed by a space, then a sign
+/// column and a space. Split: what one side takes, a number, space, sign and space; one divider
+/// column stands between the sides. File: one number column and two columns. Blame: an attribution column
+/// (30 columns, narrowing to 18 below 80 columns), one number column and two columns.
+pub fn Doc.gutter_cols(d: Doc) -> u64 {
+    match d.subject {
+        .File { .. } => number_cols(d) + 2,
+        .Blame { .. } => {
+            let attr: u64 = if d.width < BLAME_NARROW_UNDER { BLAME_NARROW } else { BLAME_WIDE }
+            attr + number_cols(d) + 2
+        }
+        .Commit { .. } | .Compare { .. } | .Working { .. } => {
+            let nw = number_cols(d)
+            if split_active(d) { nw + 3 } else { 2 * (nw + 1) + 2 }
+        }
+    }
+}
+
+priv fn number_cols(d: Doc) -> u64 {
+    match d.subject {
+        .File { .. } => line_number_width(d.source.len()),
+        .Blame { .. } => {
+            let max: u64 = 0
+            for line in d.blame { max = std.num.max(max, line.final_line) }
+            line_number_width(max)
+        }
+        .Commit { .. } | .Compare { .. } | .Working { .. } => {
+            let max: u64 = 0
+            for line in d.diff.lines {
+                max = std.num.max(max, line.old_no.to_u64())
+                max = std.num.max(max, line.new_no.to_u64())
+            }
+            for hunk in d.diff.hunks {
+                max = std.num.max(max, hunk.old_start.to_u64())
+                max = std.num.max(max, hunk.new_start.to_u64())
+            }
+            line_number_width(max)
+        }
+    }
+}

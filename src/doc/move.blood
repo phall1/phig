@@ -1,0 +1,395 @@
+/// Moving the cursor and scrolling the view.
+namespace phig.doc
+
+// ---------------------------------------------------------------------------------------------
+// Cursor movement
+
+priv fn normalize_restable(d: Doc, row: u64, dir: i64) -> u64 {
+    let len = d.rows.len()
+    if len == 0 { return 0 }
+    let at = std.num.min(row, len - 1)
+    if restable(d.rows[at]) { return at }
+    if dir >= 0 {
+        let i = at
+        while i < len {
+            if restable(d.rows[i]) { return i }
+            i += 1
+        }
+        let j = at
+        while j > 0 {
+            j -= 1
+            if restable(d.rows[j]) { return j }
+        }
+    } else {
+        let i = at
+        while i > 0 {
+            i -= 1
+            if restable(d.rows[i]) { return i }
+        }
+        let j = at
+        while j + 1 < len {
+            j += 1
+            if restable(d.rows[j]) { return j }
+        }
+    }
+    0
+}
+
+priv fn first_restable(d: Doc) -> u64 {
+    for i in 0..d.rows.len() {
+        if restable(d.rows[i]) { return i }
+    }
+    0
+}
+
+priv fn last_restable(d: Doc) -> u64 {
+    if d.rows.is_empty() { return 0 }
+    let i = d.rows.len()
+    while i > 0 {
+        i -= 1
+        if restable(d.rows[i]) { return i }
+    }
+    0
+}
+
+/// Moves `steps` restable rows in `dir`, stopping at the edge.
+priv fn step_restable(d: Doc, from: u64, dir: i64, steps: u64) -> u64 {
+    let len = d.rows.len()
+    if len == 0 || steps == 0 { return from }
+    let left = steps
+    let at = from
+    let landed = from
+    if dir >= 0 {
+        while left > 0 {
+            let next = at + 1
+            let found = false
+            while next < len {
+                if restable(d.rows[next]) { found = true; break }
+                next += 1
+            }
+            if !found { break }
+            landed = next
+            at = next
+            left -= 1
+        }
+    } else {
+        while left > 0 {
+            if at == 0 { break }
+            let next = at - 1
+            let found = false
+            while true {
+                if restable(d.rows[next]) { found = true; break }
+                if next == 0 { break }
+                next -= 1
+            }
+            if !found { break }
+            landed = next
+            at = next
+            left -= 1
+        }
+    }
+    landed
+}
+
+/// Moves the cursor by rows, skipping rows it cannot rest on, and keeps it on screen.
+pub fn Doc.move_by(mut d: Doc, delta: i64, height: u64) {
+    if d.rows.is_empty() { d.cursor = 0; d.top = 0; return }
+    clamp_view(mut d, height)
+    let sign: i64 = if delta < 0 { -1 } else { 1 }
+    let from = normalize_restable(d, d.cursor, sign)
+    if delta == 0 {
+        d.cursor = from
+        keep_visible_with_margin(mut d, height)
+        return
+    }
+    let steps = std.i64.unsigned_abs(delta)
+    d.cursor = step_restable(d, from, sign, steps)
+    keep_visible_with_margin(mut d, height)
+}
+
+priv fn max_top(len: u64, height: u64) -> u64 {
+    if height == 0 || len <= height { 0 } else { len - height }
+}
+
+/// Keeps `top` on a full page and the cursor inside the view for the given height.
+priv fn clamp_view(mut d: Doc, height: u64) {
+    if d.rows.is_empty() || height == 0 { return }
+    let len = d.rows.len()
+    let last = max_top(len, height)
+    if d.top > last { d.top = last }
+    if d.cursor < d.top { d.top = d.cursor }
+    if d.cursor >= d.top.saturating_add(height) { d.top = d.cursor + 1 - height }
+    if d.top > last { d.top = last }
+    if d.top > d.cursor { d.top = d.cursor }
+}
+
+priv fn keep_visible_with_margin(mut d: Doc, height: u64) {
+    if d.rows.is_empty() { d.cursor = 0; d.top = 0; return }
+    let len = d.rows.len()
+    if height == 0 {
+        if d.top > d.cursor { d.top = d.cursor }
+        return
+    }
+    let margin = std.num.min(3u64, height / 4)
+    let top = d.top
+    if d.cursor < top.saturating_add(margin) { top = d.cursor.saturating_sub(margin) }
+    let bottom_limit = top.saturating_add(height).saturating_sub(margin)
+    if d.cursor >= bottom_limit { top = d.cursor + margin + 1 - height }
+    let last = max_top(len, height)
+    if top > last { top = last }
+    if top > d.cursor { top = d.cursor }
+    if d.cursor >= top.saturating_add(height) { top = d.cursor + 1 - height }
+    if top > last { top = last }
+    d.top = top
+}
+
+/// Moves the cursor and the view together by whole or half pages.
+/// A magnitude of 1 is one whole page (`height - 2` rows); larger magnitudes count half-pages.
+pub fn Doc.page(mut d: Doc, delta: i64, height: u64) {
+    if d.rows.is_empty() { d.cursor = 0; d.top = 0; return }
+    clamp_view(mut d, height)
+    if delta == 0 || height == 0 { keep_visible_with_margin(mut d, height); return }
+    let len = d.rows.len()
+    let base = height.saturating_sub(2)
+    let mag = std.i64.unsigned_abs(delta)
+    let rows_to_move = if mag == 1 { base } else { base.saturating_mul(mag) / 2 }
+    rows_to_move = std.num.min(rows_to_move, len)
+    let sign: i64 = if delta < 0 { -1 } else { 1 }
+    let last = max_top(len, height)
+    let top = d.top
+    let cursor = d.cursor
+    if delta > 0 {
+        top = std.num.min(top.saturating_add(rows_to_move), last)
+        cursor = std.num.min(cursor.saturating_add(rows_to_move), len - 1)
+    } else {
+        top = top.saturating_sub(rows_to_move)
+        cursor = cursor.saturating_sub(rows_to_move)
+    }
+    d.top = top
+    d.cursor = normalize_restable(d, cursor, sign)
+    if d.cursor < d.top { d.top = d.cursor }
+    if d.cursor >= d.top.saturating_add(height) { d.top = d.cursor + 1 - height }
+    if d.top > last { d.top = last }
+    if d.top > d.cursor { d.top = d.cursor }
+}
+
+/// Scrolls the view without the cursor leaving it, as a wheel does.
+pub fn Doc.scroll(mut d: Doc, delta: i64, height: u64) {
+    if d.rows.is_empty() { d.cursor = 0; d.top = 0; return }
+    clamp_view(mut d, height)
+    if height == 0 {
+        if d.top > d.cursor { d.top = d.cursor }
+        return
+    }
+    let last = max_top(d.rows.len(), height)
+    let top = d.top
+    if delta > 0 {
+        top = std.num.min(top.saturating_add(std.i64.unsigned_abs(delta)), last)
+    } else if delta < 0 {
+        top = top.saturating_sub(std.i64.unsigned_abs(delta))
+    }
+    d.top = top
+    let end = std.num.min(top.saturating_add(height), d.rows.len())
+    if d.cursor < d.top {
+        drag_cursor_down(mut d, end)
+    } else if d.cursor >= end {
+        drag_cursor_up(mut d, end, height)
+    }
+    clamp_view(mut d, height)
+}
+
+priv fn drag_cursor_down(mut d: Doc, end: u64) {
+    let target = d.top
+    let found = false
+    while target < end {
+        if restable(d.rows[target]) { found = true; break }
+        target += 1
+    }
+    if found {
+        d.cursor = target
+        return
+    }
+    let fallback = normalize_restable(d, d.top, 1)
+    d.cursor = fallback
+    if d.cursor < d.top { d.top = d.cursor }
+}
+
+priv fn drag_cursor_up(mut d: Doc, end: u64, height: u64) {
+    let target = end
+    let found = false
+    while target > d.top {
+        target -= 1
+        if restable(d.rows[target]) { found = true; break }
+    }
+    if found {
+        d.cursor = target
+        return
+    }
+    let fallback = normalize_restable(d, end - 1, -1)
+    d.cursor = fallback
+    if d.cursor < d.top { d.top = d.cursor }
+    if d.cursor >= d.top.saturating_add(height) { d.top = d.cursor + 1 - height }
+}
+
+pub fn Doc.to_start(mut d: Doc) {
+    if d.rows.is_empty() { d.cursor = 0; d.top = 0; return }
+    d.cursor = first_restable(d)
+    d.top = 0
+}
+
+pub fn Doc.to_end(mut d: Doc, height: u64) {
+    if d.rows.is_empty() { d.cursor = 0; d.top = 0; return }
+    clamp_view(mut d, height)
+    d.cursor = last_restable(d)
+    if height == 0 {
+        d.top = 0
+        return
+    }
+    let last = max_top(d.rows.len(), height)
+    d.top = std.num.min(last, d.cursor)
+}
+
+priv fn base_row_of(d: Doc, row: u64) -> u64 {
+    let target = d.rows[row]
+    let i = row
+    while i > 0 {
+        let previous = d.rows[i - 1]
+        if previous.kind == target.kind && previous.a == target.a && previous.b == target.b {
+            i -= 1
+        } else {
+            break
+        }
+    }
+    i
+}
+
+/// Puts the cursor on `row` and scrolls it into view.
+pub fn Doc.go(mut d: Doc, row: u64, height: u64) {
+    if d.rows.is_empty() { d.cursor = 0; d.top = 0; return }
+    clamp_view(mut d, height)
+    let len = d.rows.len()
+    let wanted = std.num.min(row, len - 1)
+    let target = normalize_restable(d, wanted, 1)
+    let wanted_row = d.rows[wanted]
+    if wanted_row.seg > 0 {
+        let base = base_row_of(d, wanted)
+        if restable(d.rows[base]) { target = base }
+    }
+    d.cursor = target
+    if height == 0 {
+        if d.top > d.cursor { d.top = d.cursor }
+        return
+    }
+    let last = max_top(len, height)
+    if d.cursor < d.top { d.top = d.cursor }
+    if d.cursor >= d.top.saturating_add(height) { d.top = d.cursor + 1 - height }
+    if d.top > last { d.top = last }
+    if d.top > d.cursor { d.top = d.cursor }
+}
+
+/// The next (`dir` 1) or previous (-1) file banner, or hunk. False when there is none.
+pub fn Doc.seek_file(mut d: Doc, dir: i64, height: u64) -> bool {
+    clamp_view(mut d, height)
+    let target = match find_file_target(d, dir) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    d.cursor = target
+    let last = max_top(d.rows.len(), height)
+    if height == 0 {
+        d.top = target
+        return true
+    }
+    let desired = target
+    d.top = std.num.min(desired, last)
+    if d.top > d.cursor { d.top = d.cursor }
+    true
+}
+
+pub fn Doc.seek_hunk(mut d: Doc, dir: i64, height: u64) -> bool {
+    clamp_view(mut d, height)
+    let target = match find_hunk_target(d, dir) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    d.cursor = target
+    if height == 0 {
+        d.top = target
+        return true
+    }
+    let last = max_top(d.rows.len(), height)
+    let above = height / 4
+    let desired = target.saturating_sub(above)
+    d.top = std.num.min(desired, last)
+    if d.top > d.cursor { d.top = d.cursor }
+    true
+}
+
+priv fn find_file_target(d: Doc, dir: i64) -> Option<u64> {
+    let first: Option<u64> = .None
+    let last: Option<u64> = .None
+    let next: Option<u64> = .None
+    let prev: Option<u64> = .None
+    for i in 0..d.rows.len() {
+        if d.rows[i].kind is .File {
+            if first.is_none() { first = .Some(i) }
+            last = .Some(i)
+        }
+    }
+    if first.is_none() { return .None }
+    if dir >= 0 {
+        for i in (d.cursor + 1)..d.rows.len() {
+            if d.rows[i].kind is .File { next = .Some(i); break }
+        }
+        return match next { .Some(v) => .Some(v), .None => first }
+    }
+    let i = d.cursor
+    while i > 0 {
+        i -= 1
+        if d.rows[i].kind is .File { prev = .Some(i); break }
+    }
+    match prev { .Some(v) => .Some(v), .None => last }
+}
+
+priv fn find_hunk_target(d: Doc, dir: i64) -> Option<u64> {
+    let first: Option<u64> = .None
+    let last: Option<u64> = .None
+    for i in 0..d.rows.len() {
+        if d.rows[i].kind is .Hunk {
+            if first.is_none() { first = .Some(i) }
+            last = .Some(i)
+        }
+    }
+    if first.is_none() { return .None }
+    if dir >= 0 {
+        for i in (d.cursor + 1)..d.rows.len() {
+            if d.rows[i].kind is .Hunk { return .Some(i) }
+        }
+        return first
+    }
+    let i = d.cursor
+    while i > 0 {
+        i -= 1
+        if d.rows[i].kind is .Hunk { return .Some(i) }
+    }
+    last
+}
+
+/// Puts file `index`'s banner at the top of the view.
+pub fn Doc.go_file(mut d: Doc, index: u32, height: u64) {
+    if d.rows.is_empty() { return }
+    clamp_view(mut d, height)
+    let found: Option<u64> = .None
+    for i in 0..d.rows.len() {
+        if d.rows[i].kind is .File && d.rows[i].a == index { found = .Some(i); break }
+    }
+    let target = match found { .Some(v) => v, .None => return }
+    d.cursor = target
+    if height == 0 {
+        d.top = target
+        return
+    }
+    let last = max_top(d.rows.len(), height)
+    d.top = std.num.min(target, last)
+    if d.top > d.cursor { d.top = d.cursor }
+}

@@ -1,0 +1,346 @@
+/// Paths, change letters, ref badges and signatures in rows.
+namespace phig.view.document
+
+@derive(Copy)
+struct Decoration {
+    kind: u8
+    start: u64
+    end: u64
+}
+
+priv fn change_style(t: phig.theme.Theme, c: phig.domain.Change) -> terminal.Style {
+    match c {
+        .Added => t.added
+        .Deleted => t.removed
+        .Renamed => t.accent
+        .Copied => t.accent
+        .Modified => t.warning
+        .TypeChanged => t.warning
+    }
+}
+
+priv fn suffix_start(text: str, max_cols: u64) -> u64 {
+    if text.len() == 0 || max_cols == 0 { return text.len() }
+    let tail: u64 = 0
+    let head: u64 = 0
+    let width: u64 = 0
+    while head < text.len() {
+        let next = std.text.next_grapheme(text, head)
+        width += std.text.str_width_range(text, head, next)
+        head = next
+        while width > max_cols && tail < head {
+            let tn = std.text.next_grapheme(text, tail)
+            width -= std.text.str_width_range(text, tail, tn)
+            tail = tn
+        }
+    }
+    tail
+}
+
+/// Draws a path with its directory in `muted` and its file name in `name_style`, keeping the
+/// tail of a long directory so the name stays readable.
+priv fn draw_path(
+    mut g: terminal.Grid,
+    t: phig.theme.Theme,
+    at: At,
+    path: str,
+    name_style: terminal.Style,
+    query: str,
+) -> u64 {
+    if at.cols == 0 { return at.x }
+    let slash = NO_ROW
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        if path.byte(i) == '/' {
+            slash = i
+            break
+        }
+    }
+    let dir_style = on(t.muted, name_style.bg)
+    if slash == NO_ROW {
+        return put_fitted(mut g, t, at.x, at.y, at.cols, path, name_style, query)
+    }
+    let dir: view str = path[..slash + 1]
+    let name: view str = path[slash + 1..]
+    if name.len() == 0 {
+        return put_fitted(mut g, t, at.x, at.y, at.cols, dir, dir_style, query)
+    }
+    let name_w = std.text.str_width(name)
+    if name_w >= at.cols {
+        return put_fitted(mut g, t, at.x, at.y, at.cols, name, name_style, query)
+    }
+    let dir_room = at.cols - name_w
+    let dir_w = std.text.str_width(dir)
+    if dir_w <= dir_room {
+        let _ = paint_all(mut g, t, at.x, at.y, dir_room, dir, dir_style, query)
+        return paint_all(mut g, t, at.x + dir_w, at.y, name_w, name, name_style, query)
+    }
+    if dir_room > 1 {
+        phig.view.paint.glyph(mut g, at.x, at.y, t.glyphs.ellipsis, dir_style)
+        let start = suffix_start(dir, dir_room - 1)
+        let run = Run { x: at.x + 1, y: at.y, max_cols: dir_room - 1, begin: start, end: dir.len() }
+        let _ = paint_plain(mut g, t, run, dir, dir_style, query)
+    }
+    paint_all(mut g, t, at.x + dir_room, at.y, name_w, name, name_style, query)
+}
+
+priv fn compressed_rename(old: str, new: str, arrow: str) -> Option<str> {
+    if old.len() == 0 || new.len() == 0 || old == new { return .None }
+    let minlen = std.num.min(old.len(), new.len())
+    let common: u64 = 0
+    while common < minlen && old.byte(common) == new.byte(common) { common += 1 }
+    let prefix_end: u64 = 0
+    for i in 0..common {
+        if old.byte(i) == '/' { prefix_end = i + 1 }
+    }
+    let max_suf = std.num.min(old.len() - prefix_end, new.len() - prefix_end)
+    let suf: u64 = 0
+    while suf < max_suf && old.byte(old.len() - 1 - suf) == new.byte(new.len() - 1 - suf) { suf += 1 }
+    if suf == old.len() - prefix_end && suf == new.len() - prefix_end { return .None }
+    while suf > 0 && old.byte(old.len() - suf) != '/' { suf -= 1 }
+    let old_end = old.len() - suf
+    let new_end = new.len() - suf
+    if old_end <= prefix_end || new_end <= prefix_end { return .None }
+    let prefix: view str = old[..prefix_end]
+    let old_mid: view str = old[prefix_end..old_end]
+    let new_mid: view str = new[prefix_end..new_end]
+    let suffix: view str = old[old_end..]
+    let out = ""
+    out.push(prefix)
+    out.push("{")
+    out.push(old_mid)
+    out.push(" ")
+    out.push(arrow)
+    out.push(" ")
+    out.push(new_mid)
+    out.push("}")
+    out.push(suffix)
+    let full = "${old} ${arrow} ${new}"
+    if std.text.str_width(out) < std.text.str_width(full) { .Some(out) } else { .None }
+}
+
+priv fn draw_file_path(
+    mut g: terminal.Grid,
+    t: phig.theme.Theme,
+    at: At,
+    f: phig.domain.DiffFile,
+    name_style: terminal.Style,
+    query: str,
+) -> u64 {
+    if at.cols == 0 { return at.x }
+    let arrow = arrow_text(t)
+    let muted = on(t.muted, name_style.bg)
+    if f.old_path is .Some(old) && f.new_path is .Some(new) && old.display != new.display {
+        let compressed = compressed_rename(old.display, new.display, arrow)
+        if compressed is .Some(c) {
+            return draw_path(mut g, t, at, c, name_style, query)
+        }
+        let col = put_fitted(mut g, t, at.x, at.y, at.cols, old.display, muted, query)
+        let arrow_w = glyph_width(t.glyphs.arrow)
+        let sep_w = 1 + arrow_w + 1
+        if col < at.x + at.cols && at.cols - (col - at.x) > sep_w {
+            let cursor = col
+            put_blank(mut g, cursor, at.y, 1, muted)
+            cursor += 1
+            phig.view.paint.glyph(mut g, cursor, at.y, t.glyphs.arrow, muted)
+            cursor += arrow_w
+            put_blank(mut g, cursor, at.y, 1, muted)
+            cursor += 1
+            let rest = At { x: cursor, y: at.y, cols: at.x + at.cols - cursor }
+            return draw_path(mut g, t, rest, new.display, name_style, query)
+        }
+        return col
+    }
+    if f.new_path is .Some(p) {
+        return draw_path(mut g, t, at, p.display, name_style, query)
+    }
+    if f.old_path is .Some(p) {
+        return draw_path(mut g, t, at, p.display, name_style, query)
+    }
+    at.x
+}
+
+priv fn put_piece(
+    mut g: terminal.Grid,
+    t: phig.theme.Theme,
+    slot: Slot,
+    text: str,
+    style: terminal.Style,
+    query: str,
+) -> u64 {
+    if slot.x >= slot.right || text.len() == 0 { return slot.x }
+    paint_all(mut g, t, slot.x, slot.y, slot.right - slot.x, text, on(style, slot.bg), query)
+}
+
+priv fn advance_clamped(x: u64, n: u64, right: u64) -> u64 {
+    if x >= right { return right }
+    std.num.min(x + n, right)
+}
+
+priv fn draw_deco_badge(
+    mut g: terminal.Grid,
+    t: phig.theme.Theme,
+    slot: Slot,
+    kind: u8,
+    name: str,
+    query: str,
+) -> u64 {
+    match kind {
+        0 => put_piece(mut g, t, slot, "HEAD", t.ref_head, query)
+        1 => return draw_head_badge(mut g, t, slot, name, query)
+        2 => put_piece(mut g, t, slot, safe(name), t.ref_local, query)
+        3 => put_piece(mut g, t, slot, safe(name), t.ref_remote, query)
+        4 => return draw_tag_badge(mut g, t, slot, name, query)
+        _ => put_piece(mut g, t, slot, safe(name), t.muted, query)
+    }
+}
+
+priv fn draw_head_badge(mut g: terminal.Grid, t: phig.theme.Theme, slot: Slot, name: str, query: str) -> u64 {
+    let at1 = put_piece(mut g, t, slot, "HEAD", t.ref_head, query)
+    if at1 >= slot.right { return at1 }
+    phig.view.paint.glyph(mut g, at1, slot.y, t.glyphs.arrow, on(t.muted, slot.bg))
+    let at2 = at1 + 1
+    if at2 >= slot.right { return at2 }
+    put_piece(mut g, t, slot_at(slot, at2), safe(name), t.ref_head, query)
+}
+
+priv fn draw_tag_badge(mut g: terminal.Grid, t: phig.theme.Theme, slot: Slot, name: str, query: str) -> u64 {
+    let at1 = put_piece(mut g, t, slot, "tag:", t.ref_tag, query)
+    if at1 < slot.right {
+        return put_piece(mut g, t, slot_at(slot, at1), safe(name), t.ref_tag, query)
+    }
+    at1
+}
+
+priv fn classify_prefix(d: view str, prefix_len: u64, kind: u8) -> Option<Decoration> {
+    if d.len() <= prefix_len { return .None }
+    .Some(Decoration { kind, start: prefix_len, end: d.len() })
+}
+
+priv fn classify_head(d: view str) -> Option<Decoration> {
+    let raw_rest: view str = d[8..]
+    let rest: view str = std.text.trim_view(raw_rest)
+    let lead = raw_rest.len() - rest.len()
+    if rest.len() == 0 {
+        return .Some(Decoration { kind: 0, start: 0, end: d.len() })
+    }
+    let strip: u64 = 0
+    if rest.starts_with("refs/heads/") {
+        if rest.len() == 11 {
+            return .Some(Decoration { kind: 0, start: 0, end: d.len() })
+        }
+        strip = 11
+    }
+    .Some(Decoration { kind: 1, start: 8 + lead + strip, end: d.len() })
+}
+
+priv fn classify_tag(d: view str) -> Option<Decoration> {
+    let raw_rest: view str = d[5..]
+    let rest: view str = std.text.trim_view(raw_rest)
+    let lead = raw_rest.len() - rest.len()
+    let strip: u64 = 0
+    if rest.starts_with("refs/tags/") {
+        if rest.len() == 10 { return .None }
+        strip = 10
+    }
+    if rest.len() <= strip { return .None }
+    .Some(Decoration { kind: 4, start: 5 + lead + strip, end: d.len() })
+}
+
+priv fn classify_deco(d: view str) -> Option<Decoration> {
+    if d == "HEAD" {
+        return .Some(Decoration { kind: 0, start: 0, end: d.len() })
+    }
+    if d.starts_with("HEAD -> ") { return classify_head(d) }
+    if d.starts_with("tag: ") { return classify_tag(d) }
+    if d.starts_with("refs/heads/") { return classify_prefix(d, 11, 2) }
+    if d.starts_with("refs/remotes/") { return classify_prefix(d, 13, 3) }
+    if d.starts_with("refs/tags/") { return classify_prefix(d, 10, 4) }
+    if d.starts_with("refs/") {
+        return .Some(Decoration { kind: 5, start: 0, end: d.len() })
+    }
+    let kind: u8 = if d.contains("/") { 3 } else { 2 }
+    .Some(Decoration { kind, start: 0, end: d.len() })
+}
+
+priv fn draw_decorations(
+    mut g: terminal.Grid,
+    t: phig.theme.Theme,
+    slot: Slot,
+    decos: [str],
+    query: str,
+) -> u64 {
+    let at = slot.x
+    for raw in decos {
+        if at >= slot.right { break }
+        let d: view str = std.text.trim_view(raw)
+        if d.len() == 0 { continue }
+        match classify_deco(d) {
+            .Some(dec) => {
+                let name: view str = d[dec.start..dec.end]
+                if dec.kind == 3 && name.ends_with("/HEAD") { continue }
+                if at > slot.x && at < slot.right { at += 1 }
+                if at >= slot.right { break }
+                at = draw_deco_badge(mut g, t, slot_at(slot, at), dec.kind, name, query)
+            }
+            .None => continue
+        }
+    }
+    at
+}
+
+priv fn draw_signature(
+    mut g: terminal.Grid,
+    t: phig.theme.Theme,
+    slot: Slot,
+    sig: phig.domain.Signature,
+    now: i64,
+    prefix: str,
+    query: str,
+) -> u64 {
+    let at = slot.x
+    if prefix.len() > 0 {
+        at = put_piece(mut g, t, slot, prefix, t.muted, query)
+    }
+    at = put_piece(mut g, t, slot_at(slot, at), safe(sig.name), t.strong, query)
+    at = advance_clamped(at, 1, slot.right)
+    let email = "<${safe(sig.email)}>"
+    at = put_piece(mut g, t, slot_at(slot, at), email, t.muted, query)
+    at = advance_clamped(at, 2, slot.right)
+    let age = "${safe_age(now, sig.time)} ago"
+    at = put_piece(mut g, t, slot_at(slot, at), age, t.muted, query)
+    at = advance_clamped(at, 2, slot.right)
+    let date = format_absolute(sig.time, sig.zone)
+    at = put_piece(mut g, t, slot_at(slot, at), date, t.muted, query)
+    at
+}
+
+priv fn draw_parents(
+    mut g: terminal.Grid,
+    t: phig.theme.Theme,
+    slot: Slot,
+    d: phig.doc.Doc,
+    c: phig.domain.Commit,
+    query: str,
+) -> u64 {
+    let at = put_piece(mut g, t, slot, "parents ", t.muted, query)
+    if c.parents.is_empty() {
+        return put_piece(mut g, t, slot_at(slot, at), "none", t.muted, query)
+    }
+    let first = true
+    for parent in c.parents {
+        if !first { at = advance_clamped(at, 1, slot.right) }
+        first = false
+        if at >= slot.right { break }
+        let selected = d.parent is .Some(sel) && sel == parent
+        let style = if selected { underlines(t.id) } else { t.id }
+        let id = parent.short(7)
+        at = put_piece(mut g, t, slot_at(slot, at), id, style, query)
+    }
+    if c.parents.len() > 1 {
+        at = advance_clamped(at, 2, slot.right)
+        at = put_piece(mut g, t, slot_at(slot, at), "P next", t.muted, query)
+    }
+    at
+}

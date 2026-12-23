@@ -1,0 +1,151 @@
+/// Source file and blame rows.
+namespace phig.view.document
+
+@derive(Copy)
+struct BlameGeom {
+    attr: u64
+    digits: u64
+    text_x: u64
+}
+
+priv fn draw_source_row(
+    mut g: terminal.Grid,
+    mut hl: Highlighter,
+    d: phig.doc.Doc,
+    s: phig.view.paint.Scene,
+    slot: Slot,
+    row: phig.doc.Row,
+    query: str,
+    cols: Cols,
+) {
+    let idx = row.a.to_u64()
+    let digits = if cols.gutter >= 2 { cols.gutter - 2 } else { 0 }
+    let text_x = std.num.min(slot.x + cols.gutter, slot.right)
+    let text = source_line_text(d, idx)
+    let (begin, end) = segment_range(text, cols.text, row.seg, d.look.wrap)
+    if row.seg > 0 {
+        let arrow_x = text_x - 2
+        if arrow_x >= slot.x && arrow_x < slot.right {
+            phig.view.paint.glyph(mut g, arrow_x, slot.y, s.theme.glyphs.arrow, on(s.theme.faint, slot.bg))
+        }
+    } else if digits > 0 && slot.x + digits <= slot.right {
+        put_number(mut g, slot.x, slot.y, digits, idx + 1, on(s.theme.faint, slot.bg))
+    }
+    if text_x >= slot.right { return }
+    let lang = subject_lang(d)
+    let base = on(s.theme.text, slot.bg)
+    let run = Run { x: text_x, y: slot.y, max_cols: slot.right - text_x, begin, end }
+    if s.syntax && lang.len() > 0 {
+        ensure_source_line(mut hl.src, d, idx, lang, false)
+        let ink = Ink { base, syntax: true, word_bg: .Default }
+        let _ = paint_text(mut g, s.theme, run, ink, text, hl.src.spans, [], query)
+    } else {
+        let _ = paint_plain(mut g, s.theme, run, text, base, query)
+    }
+}
+
+priv fn draw_blame_attribution(
+    mut g: terminal.Grid,
+    t: phig.theme.Theme,
+    slot: Slot,
+    line: phig.domain.BlameLine,
+    attr: u64,
+    now: i64,
+    query: str,
+) {
+    let room = if slot.right > slot.x { std.num.min(attr, slot.right - slot.x) } else { 0 }
+    if room == 0 { return }
+    let id_cols = if attr >= 30 { 8 } else { 7 }
+    let age_cols: u64 = 4
+    let author_cols = if room > id_cols + 1 + age_cols + 1 { room - id_cols - 1 - age_cols - 1 } else { 0 }
+    let at = slot.x
+    let id = line.id.short(id_cols)
+    at = put_piece(mut g, t, slot_at(slot, at), id, t.id, query)
+    if at >= slot.right { return }
+    at += 1
+    if line.author_time is .Some(time) && at < slot.right {
+        let age = safe_age(now, time)
+        let age_w = std.text.str_width(age)
+        let age_room = std.num.min(age_cols, slot.right - at)
+        if age_w < age_cols {
+            at = advance_clamped(at, age_cols - age_w, slot.right)
+        }
+        let _ = paint_all(mut g, t, at, slot.y, age_room, age, on(t.muted, slot.bg), query)
+        at = advance_clamped(at, std.num.min(age_w, age_cols), slot.right)
+    } else if line.author_time is .None {
+        at = advance_clamped(at, age_cols, slot.right)
+    }
+    if at >= slot.right { return }
+    at += 1
+    if author_cols > 0 && at < slot.right {
+        let _ = put_fitted(mut g, t, at, slot.y, std.num.min(author_cols, slot.right - at), safe(line.author), on(t.text, slot.bg), query)
+    }
+}
+
+priv fn blame_repeats(d: phig.doc.Doc, row_index: u64, line: phig.domain.BlameLine) -> bool {
+    if row_index == 0 { return false }
+    let prev = d.rows[row_index - 1]
+    if !(prev.kind is .Blame) || prev.a.to_u64() >= d.blame.len() { return false }
+    d.blame[prev.a.to_u64()].id == line.id
+}
+
+priv fn draw_blame_gutter(
+    mut g: terminal.Grid,
+    d: phig.doc.Doc,
+    s: phig.view.paint.Scene,
+    slot: Slot,
+    geom: BlameGeom,
+    row_index: u64,
+    row: phig.doc.Row,
+    line: phig.domain.BlameLine,
+    query: str,
+) {
+    if row.seg > 0 {
+        let arrow_x = geom.text_x - 2
+        if arrow_x >= slot.x && arrow_x < slot.right {
+            phig.view.paint.glyph(mut g, arrow_x, slot.y, s.theme.glyphs.arrow, on(s.theme.faint, slot.bg))
+        }
+        return
+    }
+    if !blame_repeats(d, row_index, line) {
+        draw_blame_attribution(mut g, s.theme, slot, line, geom.attr, s.now, query)
+    }
+    let num_x = slot.x + geom.attr
+    if geom.digits > 0 && num_x + geom.digits <= slot.right {
+        put_number(mut g, num_x, slot.y, geom.digits, line.final_line, on(s.theme.faint, slot.bg))
+    }
+}
+
+priv fn draw_blame_row(
+    mut g: terminal.Grid,
+    mut hl: Highlighter,
+    d: phig.doc.Doc,
+    s: phig.view.paint.Scene,
+    slot: Slot,
+    row_index: u64,
+    row: phig.doc.Row,
+    query: str,
+    cols: Cols,
+) {
+    let idx = row.a.to_u64()
+    if idx >= d.blame.len() { return }
+    let line = d.blame[idx]
+    let attr: u64 = if d.width < 80 { 18 } else { 30 }
+    let digits = if cols.gutter > attr + 2 { cols.gutter - attr - 2 } else { 0 }
+    let text_x = std.num.min(slot.x + cols.gutter, slot.right)
+    let text = blame_line_text(d, idx)
+    let (begin, end) = segment_range(text, cols.text, row.seg, d.look.wrap)
+    let geom = BlameGeom { attr, digits, text_x }
+    draw_blame_gutter(mut g, d, s, slot, geom, row_index, row, line, query)
+    if text_x >= slot.right { return }
+    let lang = subject_lang(d)
+    let base = on(s.theme.text, slot.bg)
+    let run = Run { x: text_x, y: slot.y, max_cols: slot.right - text_x, begin, end }
+    if s.syntax && lang.len() > 0 {
+        ensure_source_line(mut hl.src, d, idx, lang, true)
+        let ink = Ink { base, syntax: true, word_bg: .Default }
+        let _ = paint_text(mut g, s.theme, run, ink, text, hl.src.spans, [], query)
+    } else {
+        let _ = paint_plain(mut g, s.theme, run, text, base, query)
+    }
+}

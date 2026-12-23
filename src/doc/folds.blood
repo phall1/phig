@@ -1,0 +1,126 @@
+/// Source line spans and per-file folding state.
+namespace phig.doc
+
+priv fn ensure_source_spans(mut d: Doc) {
+    match d.subject {
+        .File { .. } => {
+            if d.source.is_empty() && d.blob.is_some() {
+                let spans = source_spans(d)
+                d.source = spans
+            }
+        }
+        _ => {}
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Folds
+
+priv fn source_spans(d: Doc) -> Vec<TextSpan> {
+    let out: Vec<TextSpan> = []
+    match d.blob {
+        .Some(blob) => {
+            let bytes = blob.bytes
+            let n = bytes.len()
+            if n == 0 { return out }
+            let start: u64 = 0
+            let i: u64 = 0
+            while i < n {
+                if bytes[i] == '\n' {
+                    let end = i
+                    if end > start && bytes[end - 1] == '\r' { end -= 1 }
+                    push_span(mut out, start, end)
+                    start = i + 1
+                    if start > 0xffff_fffe { break }
+                }
+                i += 1
+            }
+            if start < n { push_span(mut out, start, n) }
+        }
+        .None => {}
+    }
+    out
+}
+
+priv fn push_span(mut out: Vec<TextSpan>, start: u64, end: u64) {
+    if start > 0xffff_ffff || end > 0xffff_ffff { return }
+    out.push(TextSpan { start: start.to_u32(), end: end.to_u32() })
+}
+
+priv fn fold_state_map(d: Doc) -> Map<Vec<u8>, bool> {
+    let m: Map<Vec<u8>, bool> = Map.new()
+    let n = std.num.min(d.folded.len(), d.diff.files.len())
+    for i in 0..n {
+        match d.diff.files[i].path() {
+            .Some(p) => m.insert(p.bytes.clone(), d.folded[i])
+            .None => {}
+        }
+    }
+    m
+}
+
+priv fn compute_folds(d: Doc, old: Map<Vec<u8>, bool>) -> Vec<bool> {
+    let n = d.diff.files.len()
+    let multi = n > 1
+    let out: Vec<bool> = Vec.with_capacity(n)
+    for i in 0..n {
+        let fold = initial_fold(d, i, multi)
+        match d.diff.files[i].path() {
+            .Some(p) => {
+                match old.lookup(p.bytes) {
+                    .Some(previous) => fold = previous
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+        out.push(fold)
+    }
+    out
+}
+
+priv fn ensure_folds(mut d: Doc) {
+    let n = d.diff.files.len()
+    if d.folded.len() == n { return }
+    let multi = n > 1
+    let out: Vec<bool> = Vec.with_capacity(n)
+    for i in 0..n {
+        if i < d.folded.len() {
+            out.push(d.folded[i])
+        } else {
+            out.push(initial_fold(d, i, multi))
+        }
+    }
+    d.folded = out
+}
+
+priv fn initial_fold(d: Doc, index: u64, multi: bool) -> bool {
+    if !multi { return false }
+    let f = d.diff.files[index]
+    if f.added.to_u64() + f.removed.to_u64() > FOLD_CHANGED_LIMIT { return true }
+    match f.path() {
+        .Some(p) => generated_path(p.display)
+        .None => false
+    }
+}
+
+priv fn generated_path(name: str) -> bool {
+    let base = basename(name)
+    if base == "package-lock.json" || base == "yarn.lock" || base == "pnpm-lock.yaml"
+        || base == "go.sum" || base == "npm-shrinkwrap.json" || base == "packages.lock.json"
+        || base == "gradle.lockfile" || base == "bun.lock" || base == "bun.lockb" {
+        return true
+    }
+    if base.ends_with(".lock") || base.ends_with(".lockb") || base.ends_with(".lockfile") { return true }
+    base.ends_with(".min.js") || base.ends_with(".min.css") || base.ends_with(".min.mjs")
+        || base.ends_with(".min.cjs") || base.ends_with(".map") || base.ends_with(".snap")
+}
+
+priv fn basename(name: str) -> str {
+    let start: u64 = 0
+    for i in 0..name.len() {
+        if name.byte(i) == '/' { start = i + 1 }
+    }
+    let rest: view str = name[start..]
+    rest.clone()
+}

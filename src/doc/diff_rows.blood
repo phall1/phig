@@ -1,0 +1,175 @@
+/// Diff rows: files, hunks, unified lines and split pairs.
+namespace phig.doc
+
+// ---------------------------------------------------------------------------------------------
+// Diff rows
+
+priv fn build_diff_rows(d: Doc, mut rows: Vec<Row>) {
+    let n = d.diff.files.len()
+    if n == 0 { return }
+    let nw = number_cols(d)
+    let split = split_active(d)
+    let gutter = if split { 2 * (nw + 3) + 1 } else { 2 * (nw + 1) + 2 }
+    let cols = if split { d.width.saturating_sub(gutter) / 2 } else { d.width.saturating_sub(gutter) }
+    for fi in 0..n {
+        build_diff_file_rows(d, fi, cols, split, mut rows)
+        if fi + 1 < n { push_kind(mut rows, .Blank) }
+    }
+}
+
+priv fn build_diff_file_rows(d: Doc, fi: u64, cols: u64, split: bool, mut rows: Vec<Row>) {
+    rows.push(Row { kind: .File, a: fi.to_u32() })
+    if d.folded[fi] { return }
+    let f = d.diff.files[fi]
+    let end = std.num.min(f.end.to_u64(), d.diff.lines.len())
+    let header = f.header.to_u64()
+    if end <= header { return }
+    let changes_only = d.look.changes_only
+    let end_hunk = std.num.min(f.end_hunk.to_u64(), d.diff.hunks.len())
+    let next_hunk = std.num.min(f.first_hunk.to_u64(), end_hunk)
+    let i = header + 1
+    while i < end {
+        match d.diff.lines[i].kind {
+            .Context => i = emit_context_run(d, i, end, cols, split, changes_only, mut rows)
+            .Removed => {
+                if split {
+                    i = emit_removed_run(d, i, end, cols, mut rows)
+                } else {
+                    emit_line_row(d, i.to_u32(), cols, mut rows)
+                    i += 1
+                }
+            }
+            .Added => i = emit_added_run(d, i, end, cols, split, mut rows)
+            .Metadata => {
+                emit_metadata_row(d, i, mut rows)
+                i += 1
+            }
+            .FileHeader => { i += 1 }
+            .HunkHeader => {
+                next_hunk = emit_hunk_header_row(d, i, next_hunk, end_hunk, mut rows)
+                i += 1
+            }
+        }
+    }
+}
+
+priv fn emit_context_run(d: Doc, start: u64, end: u64, cols: u64, split: bool, changes_only: bool, mut rows: Vec<Row>) -> u64 {
+    let i = start
+    if changes_only {
+        while i < end && d.diff.lines[i].kind is .Context { i += 1 }
+        rows.push(Row { kind: .Hidden, a: (i - start).to_u32() })
+        return i
+    }
+    if split {
+        emit_pair_row(d, i.to_u32(), i.to_u32(), cols, mut rows)
+    } else {
+        emit_line_row(d, i.to_u32(), cols, mut rows)
+    }
+    i + 1
+}
+
+priv fn emit_added_run(d: Doc, start: u64, end: u64, cols: u64, split: bool, mut rows: Vec<Row>) -> u64 {
+    if !split {
+        emit_line_row(d, start.to_u32(), cols, mut rows)
+        return start + 1
+    }
+    let i = start
+    while i < end && d.diff.lines[i].kind is .Added {
+        emit_pair_row(d, NONE, i.to_u32(), cols, mut rows)
+        i += 1
+    }
+    i
+}
+
+priv fn emit_metadata_row(d: Doc, raw: u64, mut rows: Vec<Row>) {
+    let text = phig.domain.Diff.line_text(d.diff, raw)
+    if note_worthy(text) { rows.push(Row { kind: .Note, a: raw.to_u32() }) }
+}
+
+priv fn emit_hunk_header_row(d: Doc, raw: u64, next_hunk: u64, end_hunk: u64, mut rows: Vec<Row>) -> u64 {
+    let h = next_hunk
+    while h < end_hunk && d.diff.hunks[h].header < raw.to_u32() { h += 1 }
+    if h < end_hunk && d.diff.hunks[h].header == raw.to_u32() {
+        rows.push(Row { kind: .Hunk, a: h.to_u32() })
+        return h + 1
+    }
+    let found: Option<u32> = .None
+    for j in 0..d.diff.hunks.len() {
+        if d.diff.hunks[j].header == raw.to_u32() {
+            found = .Some(j.to_u32())
+            break
+        }
+    }
+    match found {
+        .Some(hj) => rows.push(Row { kind: .Hunk, a: hj })
+        .None => rows.push(Row { kind: .Note, a: raw.to_u32() })
+    }
+    next_hunk
+}
+
+priv fn emit_removed_run(d: Doc, start: u64, end: u64, cols: u64, mut rows: Vec<Row>) -> u64 {
+    let i = start
+    while i < end && d.diff.lines[i].kind is .Removed { i += 1 }
+    let r_end = i
+    let a_start = i
+    if i < end && d.diff.lines[i].kind is .Added {
+        while i < end && d.diff.lines[i].kind is .Added { i += 1 }
+    }
+    let a_end = i
+    let removed = r_end - start
+    let added = a_end - a_start
+    let paired = std.num.min(removed, added)
+    let k: u64 = 0
+    while k < paired {
+        emit_pair_row(d, (start + k).to_u32(), (a_start + k).to_u32(), cols, mut rows)
+        k += 1
+    }
+    while k < removed {
+        emit_pair_row(d, (start + k).to_u32(), NONE, cols, mut rows)
+        k += 1
+    }
+    let j = paired
+    while j < added {
+        emit_pair_row(d, NONE, (a_start + j).to_u32(), cols, mut rows)
+        j += 1
+    }
+    a_end
+}
+
+priv fn emit_line_row(d: Doc, raw: u32, cols: u64, mut rows: Vec<Row>) {
+    let line = d.diff.lines[raw.to_u64()]
+    let bytes = phig.domain.Diff.line_text(d.diff, raw.to_u64())
+    let skip = sign_len(line.kind, bytes)
+    let count = display_wrap_count(bytes[skip..], cols, d.look.wrap)
+    emit_continuations(mut rows, .Line, raw, 0, count)
+}
+
+priv fn emit_pair_row(d: Doc, a: u32, b: u32, cols: u64, mut rows: Vec<Row>) {
+    let width: u64 = 0
+    if a != NONE && a.to_u64() < d.diff.lines.len() {
+        let line = d.diff.lines[a.to_u64()]
+        let bytes = phig.domain.Diff.line_text(d.diff, a.to_u64())
+        let skip = sign_len(line.kind, bytes)
+        width = std.num.max(width, display_width(bytes[skip..]))
+    }
+    if b != NONE && b.to_u64() < d.diff.lines.len() && b != a {
+        let line = d.diff.lines[b.to_u64()]
+        let bytes = phig.domain.Diff.line_text(d.diff, b.to_u64())
+        let skip = sign_len(line.kind, bytes)
+        width = std.num.max(width, display_width(bytes[skip..]))
+    }
+    let count = wrap_count(width, cols, d.look.wrap)
+    emit_continuations(mut rows, .Pair, a, b, count)
+}
+
+priv fn note_worthy(text: [u8]) -> bool {
+    std.bytes.starts_with(text, b"old mode ")
+        || std.bytes.starts_with(text, b"new mode ")
+        || std.bytes.starts_with(text, b"new file mode ")
+        || std.bytes.starts_with(text, b"deleted file mode ")
+        || std.bytes.starts_with(text, b"similarity index ")
+        || std.bytes.starts_with(text, b"dissimilarity index ")
+        || std.bytes.starts_with(text, b"Binary files ")
+        || std.bytes.starts_with(text, b"GIT binary patch")
+        || std.bytes.starts_with(text, b"\\ No newline")
+}

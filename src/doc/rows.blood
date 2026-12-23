@@ -1,0 +1,253 @@
+/// Building the row list for commits, comparisons, working changes, files and blames.
+namespace phig.doc
+
+// ---------------------------------------------------------------------------------------------
+// Building rows
+
+priv fn build_rows(d: Doc) -> Vec<Row> {
+    let rows: Vec<Row> = []
+    match d.subject {
+        .Commit { .. } => build_commit_rows(d, mut rows)
+        .Compare { .. } => build_compare_rows(d, mut rows)
+        .Working { .. } => build_working_rows(d, mut rows)
+        .File { .. } => build_file_doc_rows(d, mut rows)
+        .Blame { .. } => build_blame_doc_rows(d, mut rows)
+    }
+    rows
+}
+
+priv fn push_kind(mut rows: Vec<Row>, kind: RowKind) {
+    rows.push(Row { kind })
+}
+
+priv fn push_meta(mut rows: Vec<Row>, id: u32) {
+    rows.push(Row { kind: .Meta, a: id })
+}
+
+priv fn build_commit_rows(d: Doc, mut rows: Vec<Row>) {
+    push_kind(mut rows, .Title)
+    match d.commit {
+        .Some(commit) => {
+            push_meta(mut rows, META_ID)
+            push_meta(mut rows, META_AUTHOR)
+            if committer_differs(commit) { push_meta(mut rows, META_COMMITTER) }
+            if commit.parents.len() > 1 { push_meta(mut rows, META_PARENTS) }
+            push_kind(mut rows, .Blank)
+            let body_rows = build_body_rows(d, commit.body)
+            if !body_rows.is_empty() {
+                for row in move body_rows { rows.push(row) }
+                push_kind(mut rows, .Blank)
+            }
+            push_kind(mut rows, .Stat)
+            push_file_stats(d, mut rows)
+            push_kind(mut rows, .Blank)
+            build_diff_rows(d, mut rows)
+        }
+        .None => {}
+    }
+}
+
+priv fn build_compare_rows(d: Doc, mut rows: Vec<Row>) {
+    push_kind(mut rows, .Title)
+    match d.comparison {
+        .Some(_) => {
+            push_meta(mut rows, META_SIDES)
+            push_meta(mut rows, META_AHEAD)
+            push_kind(mut rows, .Blank)
+            push_kind(mut rows, .Stat)
+            push_file_stats(d, mut rows)
+            push_kind(mut rows, .Blank)
+            build_diff_rows(d, mut rows)
+        }
+        .None => {}
+    }
+}
+
+priv fn build_working_rows(d: Doc, mut rows: Vec<Row>) {
+    push_kind(mut rows, .Title)
+    push_kind(mut rows, .Stat)
+    push_file_stats(d, mut rows)
+    push_kind(mut rows, .Blank)
+    build_diff_rows(d, mut rows)
+}
+
+priv fn push_file_stats(d: Doc, mut rows: Vec<Row>) {
+    let n = d.diff.files.len()
+    if n <= 1 { return }
+    for i in 0..n {
+        rows.push(Row { kind: .FileStat, a: i.to_u32() })
+    }
+}
+
+priv fn build_file_doc_rows(d: Doc, mut rows: Vec<Row>) {
+    push_kind(mut rows, .Title)
+    push_kind(mut rows, .Blank)
+    let nw = number_cols(d)
+    let gutter = nw + 2
+    let cols = d.width.saturating_sub(gutter)
+    let n = std.num.min(d.source.len(), NONE.to_u64())
+    for i in 0..n {
+        emit_source_row(d, i, cols, mut rows)
+    }
+}
+
+priv fn build_blame_doc_rows(d: Doc, mut rows: Vec<Row>) {
+    push_kind(mut rows, .Title)
+    push_kind(mut rows, .Blank)
+    let cols = d.width.saturating_sub(d.gutter_cols())
+    let n = std.num.min(d.blame.len(), NONE.to_u64())
+    for i in 0..n {
+        let content = d.blame[i].content
+        let count = display_wrap_count(content, cols, d.look.wrap)
+        emit_continuations(mut rows, .Blame, i.to_u32(), 0, count)
+    }
+}
+
+priv fn emit_source_row(d: Doc, i: u64, cols: u64, mut rows: Vec<Row>) {
+    let span = d.source[i]
+    let width: u64 = 0
+    match d.blob {
+        .Some(blob) => {
+            let s = span.start.to_u64()
+            let e = std.num.min(span.end.to_u64(), blob.bytes.len())
+            if s <= e {
+                let bytes = blob.bytes[s..e]
+                width = display_width(bytes)
+            }
+        }
+        .None => {}
+    }
+    let count = wrap_count(width, cols, d.look.wrap)
+    emit_continuations(mut rows, .Source, i.to_u32(), 0, count)
+}
+
+priv fn emit_continuations(mut rows: Vec<Row>, kind: RowKind, a: u32, b: u32, count: u64) {
+    let seg: u64 = 0
+    let cap = std.num.min(count, NONE.to_u64())
+    while seg < cap {
+        rows.push(Row { kind, a, b, seg: seg.to_u32() })
+        seg += 1
+    }
+}
+
+priv fn push_body_span(mut rows: Vec<Row>, start: u64, end: u64) {
+    rows.push(Row { kind: .Body, a: start.to_u32(), b: end.to_u32() })
+}
+
+/// Body lines soft-wrap at word boundaries to `min(width, 96)` columns.
+priv fn build_body_rows(d: Doc, body: str) -> Vec<Row> {
+    let rows: Vec<Row> = []
+    let width = d.width
+    let cols: u64 = if width == 0 { 0 } else { std.num.min(width, BODY_MAX_COLS) }
+    let n = body.len()
+    if n == 0 { return rows }
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        if body.byte(i) == '\n' {
+            let end = i
+            if end > start && body.byte(end - 1) == '\r' { end -= 1 }
+            push_body_line(body, start, end, cols, mut rows)
+            start = i + 1
+            i += 1
+            continue
+        }
+        i += 1
+    }
+    if start < n { push_body_line(body, start, n, cols, mut rows) }
+    rows
+}
+
+priv fn push_body_line(body: str, start: u64, end: u64, cols: u64, mut rows: Vec<Row>) {
+    if cols == 0 || display_width(body_bytes(body, start, end)) <= cols {
+        push_body_span(mut rows, start, end)
+        return
+    }
+    let at = start
+    while at < end {
+        let (row_end, next_at) = body_break(body, at, end, cols)
+        let break_end = if row_end > at { row_end } else { end }
+        push_body_span(mut rows, at, break_end)
+        if next_at <= at || next_at >= end { break }
+        at = next_at
+    }
+}
+
+priv fn body_bytes(body: str, start: u64, end: u64) -> [u8] {
+    let bytes: [u8] = body
+    bytes[start..end]
+}
+
+priv fn trim_end_spaces(bytes: [u8], at: u64, end: u64) -> u64 {
+    let out = end
+    while out > at && bytes[out - 1] == ' ' { out -= 1 }
+    out
+}
+
+priv fn skip_spaces(bytes: [u8], at: u64, end: u64) -> u64 {
+    let i = at
+    while i < end && bytes[i] == ' ' { i += 1 }
+    i
+}
+
+/// One greedy word-boundary break from `at`: returns `(row_end, next_start)`.
+priv fn body_break(body: str, at: u64, end: u64, cols: u64) -> (u64, u64) {
+    let bytes: [u8] = body
+    let i = at
+    let used: u64 = 0
+    let fit_end = at
+    let last_space_end = at
+    while i < end {
+        let next = std.text.next_grapheme(body, i)
+        let g: view str = body[i..next]
+        let w = body_glyph_width(g, used)
+        if used + w > cols && i > at { break }
+        used += w
+        i = next
+        fit_end = i
+        if bytes[next - 1] == ' ' { last_space_end = i }
+    }
+    if fit_end >= end { return (end, end) }
+    if bytes[i] == ' ' {
+        let trimmed = trim_end_spaces(bytes, at, fit_end)
+        if trimmed > at { return (trimmed, skip_spaces(bytes, i, end)) }
+        return (fit_end, fit_end)
+    }
+    if fit_end > at && bytes[fit_end - 1] == ' ' {
+        let trimmed = trim_end_spaces(bytes, at, fit_end)
+        if trimmed > at { return (trimmed, skip_spaces(bytes, trimmed, end)) }
+        return (fit_end, fit_end)
+    }
+    if last_space_end > at {
+        let trimmed = trim_end_spaces(bytes, at, last_space_end)
+        if trimmed > at { return (trimmed, skip_spaces(bytes, last_space_end, end)) }
+    }
+    (fit_end, fit_end)
+}
+
+priv fn body_glyph_width(g: view str, col: u64) -> u64 {
+    if g.len() == 1 {
+        let b = g.byte(0)
+        if b == '\t' {
+            let pad = TAB - col % TAB
+            return pad
+        }
+        if b >= 32 && b < 127 { return 1 }
+    }
+    let shown = phig.text.visible_tabs(g, TAB)
+    std.text.str_width(shown)
+}
+priv fn committer_differs(commit: phig.domain.Commit) -> bool {
+    if commit.committer.name != commit.author.name { return true }
+    times_apart_day(commit.author.time, commit.committer.time)
+}
+
+priv fn times_apart_day(a: i64, b: i64) -> bool {
+    if a == b { return false }
+    if b > a {
+        if a < 0 && b > std.i64.MAX + a { return true }
+        return b - a > 86400
+    }
+    if b < 0 && a > std.i64.MAX + b { return true }
+    a - b > 86400
+}

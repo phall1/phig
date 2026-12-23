@@ -1,0 +1,211 @@
+/// A row's searchable text, as displayed.
+namespace phig.doc
+
+/// The row's searchable text, as displayed.
+pub fn Doc.row_text(d: Doc, row: u64) -> str {
+    if row >= d.rows.len() { return "" }
+    let r = d.rows[row]
+    match r.kind {
+        .Blank | .Hidden => ""
+        .Title => title_text(d)
+        .Meta => meta_text(d, r.a)
+        .Body => body_text(d, r)
+        .Stat => stat_text(d)
+        .FileStat => file_path_text(d, r.a)
+        .File => file_banner_text(d, r.a)
+        .Hunk => raw_line_text(d, r.a)
+        .Line => code_text(d, r.a)
+        .Pair => pair_text(d, r.a, r.b)
+        .Note => raw_line_text(d, r.a)
+        .Source => source_text(d, r.a)
+        .Blame => blame_text(d, r.a)
+    }
+}
+
+priv fn title_text(d: Doc) -> str {
+    match d.subject {
+        .Commit { rev, title, .. } => match d.commit {
+            .Some(c) => c.subject.clone()
+            .None => if !title.is_empty() { title.clone() } else { rev.clone() }
+        }
+        .Compare { base, head, .. } => match d.comparison {
+            .Some(c) => {
+                let out = c.requested_base.clone()
+                out.push(" ")
+                out.push(c.requested_head)
+                out
+            }
+            .None => {
+                let out = base.clone()
+                out.push(" ")
+                out.push(head)
+                out
+            }
+        }
+        .Working { path, side } => match path {
+            .Some(p) => p.display.clone()
+            .None => match side {
+                .Staged => "Staged changes"
+                .Unstaged => "Unstaged changes"
+                .All => "Working changes"
+            }
+        }
+        .File { path, .. } => path.display.clone()
+        .Blame { path, .. } => path.display.clone()
+    }
+}
+
+priv fn meta_text(d: Doc, id: u32) -> str {
+    if id == META_ID || id == META_AUTHOR || id == META_COMMITTER || id == META_PARENTS {
+        return meta_commit_text(d, id)
+    }
+    match id {
+        META_SIDES => meta_sides_text(d),
+        META_AHEAD => match d.comparison {
+            .Some(c) => "ahead ${c.ahead} behind ${c.behind}"
+            .None => ""
+        }
+        META_PATH => meta_path_text(d),
+        _ => ""
+    }
+}
+
+priv fn meta_commit_text(d: Doc, id: u32) -> str {
+    match d.commit {
+        .Some(c) => match id {
+            META_ID => {
+                let out = c.id.hex()
+                for dec in c.decorations {
+                    out.push(" ")
+                    out.push(dec)
+                }
+                out
+            }
+            META_AUTHOR => "${c.author.name} ${c.author.email}"
+            META_COMMITTER => "${c.committer.name} ${c.committer.email}"
+            _ => {
+                let out = ""
+                for i in 0..c.parents.len() {
+                    if i > 0 { out.push(" ") }
+                    out.push(c.parents[i].hex())
+                }
+                out
+            }
+        }
+        .None => ""
+    }
+}
+
+priv fn meta_sides_text(d: Doc) -> str {
+    match d.comparison {
+        .Some(c) => "${c.requested_base} ${c.requested_head}"
+        .None => match d.subject {
+            .Compare { base, head, .. } => "${base} ${head}"
+            _ => ""
+        }
+    }
+}
+
+priv fn meta_path_text(d: Doc) -> str {
+    match d.subject {
+        .Working { path, .. } => match path { .Some(p) => p.display.clone(), .None => "" }
+        .File { path, .. } => path.display.clone()
+        .Blame { path, .. } => path.display.clone()
+        _ => ""
+    }
+}
+
+priv fn body_text(d: Doc, r: Row) -> str {
+    let out: str = ""
+    match d.commit {
+        .Some(c) => {
+            let n = c.body.len()
+            let a = std.num.min(r.a.to_u64(), n)
+            let b = std.num.min(r.b.to_u64(), n)
+            if a <= b && c.body.is_char_boundary(a) && c.body.is_char_boundary(b) {
+                out = c.body[a..b].clone()
+            }
+        }
+        .None => {}
+    }
+    out
+}
+
+priv fn stat_text(d: Doc) -> str {
+    let files = d.diff.files.len()
+    let added = d.diff.added()
+    let removed = d.diff.removed()
+    if files == 1 { "1 file changed +${added} -${removed}" } else { "${files} files changed +${added} -${removed}" }
+}
+
+priv fn file_path_text(d: Doc, fi: u32) -> str {
+    if fi.to_u64() >= d.diff.files.len() { return "" }
+    let f = d.diff.files[fi.to_u64()]
+    match f.path() {
+        .Some(p) => p.display.clone()
+        .None => ""
+    }
+}
+
+priv fn file_banner_text(d: Doc, fi: u32) -> str {
+    if fi.to_u64() >= d.diff.files.len() { return "" }
+    let f = d.diff.files[fi.to_u64()]
+    let old = match f.old_path { .Some(p) => p.display.clone(), .None => "" }
+    let new = match f.new_path { .Some(p) => p.display.clone(), .None => "" }
+    if !old.is_empty() && !new.is_empty() && old != new {
+        let out = old
+        out.push(" ")
+        out.push(new)
+        out
+    } else if !new.is_empty() {
+        new
+    } else {
+        old
+    }
+}
+
+priv fn raw_line_text(d: Doc, raw: u32) -> str {
+    if raw.to_u64() >= d.diff.lines.len() { return "" }
+    let bytes = phig.domain.Diff.line_text(d.diff, raw.to_u64())
+    phig.text.visible_tabs(bytes, TAB)
+}
+
+priv fn code_text(d: Doc, raw: u32) -> str {
+    if raw.to_u64() >= d.diff.lines.len() { return "" }
+    let kind = d.diff.lines[raw.to_u64()].kind
+    let bytes = phig.domain.Diff.line_text(d.diff, raw.to_u64())
+    let skip = sign_len(kind, bytes)
+    phig.text.visible_tabs(bytes[skip..], TAB)
+}
+
+priv fn pair_text(d: Doc, a: u32, b: u32) -> str {
+    if a == b { return code_text(d, a) }
+    if a != NONE && b != NONE {
+        let out = code_text(d, a)
+        out.push(" ")
+        out.push(code_text(d, b))
+        return out
+    }
+    if a != NONE { return code_text(d, a) }
+    if b != NONE { return code_text(d, b) }
+    ""
+}
+
+priv fn source_text(d: Doc, idx: u32) -> str {
+    if idx.to_u64() >= d.source.len() { return "" }
+    let span = d.source[idx.to_u64()]
+    match d.blob {
+        .Some(blob) => {
+            let s = span.start.to_u64()
+            let e = std.num.min(span.end.to_u64(), blob.bytes.len())
+            if s > e { return "" }
+            phig.text.visible_tabs(blob.bytes[s..e], TAB)
+        }
+        .None => ""
+    }
+}
+
+priv fn blame_text(d: Doc, idx: u32) -> str {
+    if idx.to_u64() >= d.blame.len() { return "" }
+    phig.text.visible_tabs(d.blame[idx.to_u64()].content, TAB)
+}

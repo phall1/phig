@@ -1,0 +1,170 @@
+/// Change summary and per-file statistics rows.
+namespace phig.view.document
+
+@derive(Copy)
+struct Bin {
+    add_w: u64
+    rem_w: u64
+    added: u64
+    removed: u64
+}
+
+priv fn counts_bin(add_w: u64, rem_w: u64, added: u64, removed: u64) -> Bin {
+    Bin { add_w, rem_w, added, removed }
+}
+
+priv fn draw_counts_at(
+    mut g: terminal.Grid,
+    t: phig.theme.Theme,
+    x: u64,
+    y: u64,
+    max_right: u64,
+    bin: Bin,
+    bg: terminal.Color,
+) -> u64 {
+    let at = x
+    if at >= max_right { return at }
+    at = paint_all(mut g, t, at, y, max_right - at, "+", on(t.added, bg), "")
+    if at + bin.add_w <= max_right {
+        let _ = terminal.put_u64(mut g, at, y, bin.add_w, bin.added, on(t.added, bg))
+        at += bin.add_w
+    } else {
+        return at
+    }
+    at = advance_clamped(at, 1, max_right)
+    if at >= max_right { return at }
+    phig.view.paint.glyph(mut g, at, y, t.glyphs.minus, on(t.removed, bg))
+    at += 1
+    if at + bin.rem_w <= max_right {
+        let _ = terminal.put_u64(mut g, at, y, bin.rem_w, bin.removed, on(t.removed, bg))
+        at += bin.rem_w
+    }
+    at
+}
+
+priv fn draw_stat(
+    mut g: terminal.Grid,
+    d: phig.doc.Doc,
+    t: phig.theme.Theme,
+    slot: Slot,
+    query: str,
+) {
+    let files = d.diff.files.len()
+    let label = if files == 1 { "1 file changed" } else { "${files} files changed" }
+    let at = put_piece(mut g, t, slot, label, t.muted, query)
+    let start = advance_clamped(at, 2, slot.right)
+    let added = d.diff.added()
+    let removed = d.diff.removed()
+    let bin = counts_bin(decimal_digits(added), decimal_digits(removed), added, removed)
+    let _ = draw_counts_at(mut g, t, start, slot.y, slot.right, bin, slot.bg)
+}
+
+@derive(Copy)
+struct CountWidths {
+    add: u64
+    rem: u64
+    /// The most lines any one file changed.
+    largest: u64
+}
+
+@derive(Copy)
+struct Cols {
+    gutter: u64
+    text: u64
+}
+
+priv fn count_widths(d: phig.doc.Doc) -> CountWidths {
+    let aw: u64 = 1
+    let rw: u64 = 1
+    let largest: u64 = 0
+    for f in d.diff.files {
+        largest = std.num.max(largest, f.added.to_u64() + f.removed.to_u64())
+        aw = std.num.max(aw, decimal_digits(f.added.to_u64()))
+        rw = std.num.max(rw, decimal_digits(f.removed.to_u64()))
+    }
+    CountWidths { add: aw, rem: rw, largest }
+}
+
+/// How many of the bar's cells a file fills: all of them for the largest change in the document,
+/// a share of that for the rest, split between additions and removals.
+priv fn bar_cells(added: u64, removed: u64, largest: u64) -> (u64, u64) {
+    let total = added + removed
+    if total == 0 || largest == 0 { return (0, 0) }
+    let filled = std.num.clamp((total * BAR_CELLS + largest / 2) / largest, 1, BAR_CELLS)
+    if added > 0 && removed > 0 { filled = std.num.max(filled, 2) }
+    let ac = (added * filled + total / 2) / total
+    if added > 0 && ac == 0 { ac = 1 }
+    if removed > 0 && ac >= filled { ac = filled - 1 }
+    (ac, filled - ac)
+}
+
+priv fn draw_filestat(
+    mut g: terminal.Grid,
+    d: phig.doc.Doc,
+    t: phig.theme.Theme,
+    slot: Slot,
+    row: phig.doc.Row,
+    cw: CountWidths,
+    query: str,
+) {
+    let idx = row.a.to_u64()
+    if idx >= d.diff.files.len() { return }
+    let f = d.diff.files[idx]
+    let letter_style = on(change_style(t, f.change), slot.bg)
+    let _ = paint_all(mut g, t, slot.x, slot.y, 1, f.change.letter(), letter_style, "")
+    let path_x = slot.x + 2
+    let count_w = 1 + cw.add + 1 + 1 + cw.rem
+    let bar_x = sub_clamped(slot.right, BAR_CELLS)
+    let counts_right = sub_clamped(bar_x, 1)
+    let counts_x = sub_clamped(counts_right, count_w)
+    let path_max = if counts_x > path_x + 1 { counts_x - 1 - path_x } else { 0 }
+    if path_max > 0 {
+        let at = At { x: path_x, y: slot.y, cols: path_max }
+        let _ = draw_file_path(mut g, t, at, f, on(t.text, slot.bg), query)
+    }
+    if counts_x >= slot.x && counts_x + count_w <= slot.right && counts_right <= slot.right {
+        let bin = counts_bin(cw.add, cw.rem, f.added.to_u64(), f.removed.to_u64())
+        let _ = draw_counts_at(mut g, t, counts_x, slot.y, counts_right, bin, slot.bg)
+    }
+    if bar_x >= slot.x && bar_x + BAR_CELLS <= slot.right {
+        let (ac, rc) = bar_cells(f.added.to_u64(), f.removed.to_u64(), cw.largest)
+        for j in 0..BAR_CELLS {
+            if j < ac + rc {
+                let style = if j < ac { on(t.added, slot.bg) } else { on(t.removed, slot.bg) }
+                phig.view.paint.glyph(mut g, bar_x + j, slot.y, t.glyphs.bar, style)
+            }
+        }
+    }
+}
+
+priv fn draw_banner(
+    mut g: terminal.Grid,
+    d: phig.doc.Doc,
+    t: phig.theme.Theme,
+    slot: Slot,
+    file_idx: u64,
+    cw: CountWidths,
+    query: str,
+) {
+    if file_idx >= d.diff.files.len() { return }
+    let f = d.diff.files[file_idx]
+    let folded = file_idx < d.folded.len() && d.folded[file_idx]
+    let fold = if folded { t.glyphs.folded } else { t.glyphs.unfolded }
+    phig.view.paint.glyph(mut g, slot.x, slot.y, fold, on(t.muted, slot.bg))
+    let letter_x = slot.x + 2
+    if letter_x < slot.right {
+        let _ = paint_all(mut g, t, letter_x, slot.y, 1, f.change.letter(), on(change_style(t, f.change), slot.bg), "")
+    }
+    let path_x = letter_x + 2
+    let count_w = 1 + cw.add + 1 + 1 + cw.rem
+    let counts_x = sub_clamped(slot.right, count_w)
+    if counts_x >= slot.x && counts_x + count_w <= slot.right {
+        let path_max = if counts_x > path_x + 1 { counts_x - 1 - path_x } else { 0 }
+        if path_max > 0 {
+            let at = At { x: path_x, y: slot.y, cols: path_max }
+            let _ = draw_file_path(mut g, t, at, f, on(t.strong, slot.bg), query)
+        }
+        let bin = counts_bin(cw.add, cw.rem, f.added.to_u64(), f.removed.to_u64())
+        let _ = draw_counts_at(mut g, t, counts_x, slot.y, slot.right, bin, slot.bg)
+    }
+}
