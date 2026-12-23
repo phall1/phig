@@ -15,6 +15,8 @@ pub struct Bindings {
     pub by_key: Map<Key, phig.actions.Action>
     /// Action overrides in the order they were given, for labels.
     pub overrides: Vec<(phig.actions.Action, Key)> = []
+    /// Advertised key labels per action, built once with the map.
+    pub labels: Vec<(phig.actions.Action, str)> = []
 }
 
 priv const MOD_KEY_MASK: u8 = CTRL | ALT | SHIFT
@@ -287,17 +289,21 @@ pub fn Bindings.build(commands: [phig.actions.Command], overrides: [(str, str)])
     for pair in override_pairs {
         by_key.insert(pair.1, pair.0)
     }
-    Bindings { by_key, overrides: override_pairs }
+    let built = Bindings { by_key, overrides: override_pairs }
+    let labels: Vec<(phig.actions.Action, str)> = Vec.with_capacity(commands.len())
+    for cmd in commands {
+        labels.push((cmd.action, label_in(built, commands, cmd.action)))
+    }
+    built.labels = labels
+    built
 }
 
 pub fn Bindings.action(b: Bindings, key: Key) -> Option<phig.actions.Action> { b.by_key.get_cloned(key) }
 
-/// The key to advertise for `action`; empty when it has none.
-pub fn Bindings.label(b: Bindings, action: phig.actions.Action) -> str {
+priv fn label_in(b: Bindings, commands: [phig.actions.Command], action: phig.actions.Action) -> str {
     for pair in b.overrides {
         if pair.0 == action { return pair.1.label() }
     }
-    let commands = phig.actions.commands()
     for cmd in commands {
         if cmd.action != action { continue }
         if cmd.keys.is_empty() { return "" }
@@ -308,6 +314,15 @@ pub fn Bindings.label(b: Bindings, action: phig.actions.Action) -> str {
         return ""
     }
     ""
+}
+
+/// The key to advertise for `action`; empty when it has none.
+pub fn Bindings.label(b: Bindings, action: phig.actions.Action) -> str {
+    for pair in b.labels {
+        if pair.0 == action { return pair.1.clone() }
+    }
+    let commands = phig.actions.commands()
+    label_in(b, commands, action)
 }
 
 /// Whether `code` is a `terminal.KEY_*` code rather than a character.
