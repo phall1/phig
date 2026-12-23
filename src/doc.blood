@@ -77,6 +77,8 @@ pub struct Doc {
     pub top: u64 = 0
     /// What `rows` was laid out for.
     pub width: u64 = 0
+    /// Cached `number_cols_scan` result; 0 until computed from the content.
+    pub cols_cache: u64 = 0
     pub look: Look = Look {}
     /// 1-based line to put the cursor on when the content arrives; 0 for none.
     pub goto_line: u64 = 0
@@ -231,6 +233,11 @@ pub fn Doc.gutter_cols(d: Doc) -> u64 {
 }
 
 priv fn number_cols(d: Doc) -> u64 {
+    if d.cols_cache != 0 { return d.cols_cache }
+    number_cols_scan(d)
+}
+
+priv fn number_cols_scan(d: Doc) -> u64 {
     match d.subject {
         .File { .. } => line_number_width(d.source.len()),
         .Blame { .. } => {
@@ -315,6 +322,7 @@ pub fn Doc.fill(mut d: Doc, move loaded: phig.git.Loaded) {
     if !apply_loaded(mut d, move loaded) { return }
     d.loading = false
     d.failure = .None
+    d.cols_cache = number_cols_scan(d)
     let folds = compute_folds(d, old_folds)
     d.folded = folds
     if had_rows {
@@ -379,6 +387,7 @@ priv fn relayout(mut d: Doc, width: u64, look: Look, move anchor: Option<Anchor>
     d.look = look
     ensure_folds(mut d)
     ensure_source_spans(mut d)
+    d.cols_cache = number_cols_scan(d)
     let fresh = build_rows(d)
     d.rows = fresh
     if d.rows.is_empty() {
@@ -787,18 +796,7 @@ priv fn body_glyph_width(g: view str, col: u64) -> u64 {
 // ---------------------------------------------------------------------------------------------
 // Diff rows
 
-priv fn diff_number_cols(d: Doc) -> u64 {
-    let max: u64 = 0
-    for line in d.diff.lines {
-        max = std.num.max(max, line.old_no.to_u64())
-        max = std.num.max(max, line.new_no.to_u64())
-    }
-    for hunk in d.diff.hunks {
-        max = std.num.max(max, hunk.old_start.to_u64())
-        max = std.num.max(max, hunk.new_start.to_u64())
-    }
-    line_number_width(max)
-}
+priv fn diff_number_cols(d: Doc) -> u64 { number_cols(d) }
 
 priv fn build_diff_rows(d: Doc, mut rows: Vec<Row>) {
     let n = d.diff.files.len()
