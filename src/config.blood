@@ -472,7 +472,7 @@ priv fn parse_keys(mut config: Config, at: Where, move entries: Vec<toml.Entry>)
     for e in move entries {
         let toml.Entry { key, value } = e
         let action: str = key
-        if RETIRED.contains(action) { continue }
+        if RETIRED.any({ r => r == action }) { continue }
         let text_key: str = want_str(move value, at, "keys", action)?
         let line: u64 = find_line(at.text, "keys", action)
         keys.push((action, text_key))

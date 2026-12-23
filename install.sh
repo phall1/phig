@@ -238,11 +238,15 @@ if [ "$actual" != "$checksum" ]; then
 fi
 
 mkdir "$temporary/extract"
-tar -xJf "$temporary/$archive" -C "$temporary/extract" phig || {
+member=phig
+if tar -tJf "$temporary/$archive" | grep -qxF "phig-cli-$target/phig"; then
+  member=phig-cli-$target/phig # phig 1 archives have a top directory
+fi
+tar -xJf "$temporary/$archive" -C "$temporary/extract" "$member" || {
   echo "install.sh: could not extract $archive" >&2
   exit 1
 }
-source_bin=$temporary/extract/phig
+source_bin=$temporary/extract/$member
 if [ -L "$source_bin" ] || [ ! -f "$source_bin" ] || [ ! -x "$source_bin" ]; then
   echo "install.sh: archive did not contain an executable phig" >&2
   exit 1
