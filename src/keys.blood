@@ -37,3 +37,6 @@ pub fn Bindings.action(b: Bindings, key: Key) -> Option<phig.actions.Action> { b
 
 /// The key to advertise for `action`; empty when it has none.
 pub fn Bindings.label(b: Bindings, action: phig.actions.Action) -> str { "" }
+
+/// Whether `code` is a `terminal.KEY_*` code rather than a character.
+pub fn is_named(code: u32) -> bool { code >= 0xe000 && code <= 0xf8ff }

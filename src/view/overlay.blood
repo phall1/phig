@@ -3,3 +3,6 @@ namespace phig.view.overlay
 
 /// Draws whichever overlay is open over the finished frame.
 pub fn draw(mut g: terminal.Grid, a: phig.app.App, s: phig.view.paint.Scene) {}
+pub fn help_rows(a: phig.app.App, cols: u64) -> u64 { 0 }
+pub fn picker_rows(cols: u64, rows: u64, total: u64) -> u64 { 10 }
+pub fn picker_row_at(a: phig.app.App, x: u64, y: u64) -> Option<u64> { .None }

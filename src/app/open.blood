@@ -1,0 +1,495 @@
+/// Opening things: what the cursor stands for, the documents it opens and the way back.
+namespace phig.app
+
+/// What a run begins with.
+pub enum Start {
+    History { range: phig.domain.Range, label: str }
+    Commit { rev: str }
+    Compare { base: str, head: str, mode: phig.domain.CompareMode }
+    Refs
+    Changes
+    Files { rev: str, dir: Option<phig.domain.Path> }
+    Blame { rev: str, path: phig.domain.Path }
+    File { rev: str, path: phig.domain.Path }
+    Stashes
+}
+
+pub fn head_range(rev: str) -> phig.domain.Range { phig.domain.Range { rev: .Some(rev.clone()) } }
+
+pub fn App.new(move repo: phig.domain.Repository, move options: Options, move bindings: phig.keys.Bindings) -> App {
+    let history = History { range: head_range("HEAD"), graph: phig.graph.Graph {} }
+    App { repo, options, bindings, commands: phig.actions.commands(), history }
+}
+
+/// Asks for whatever `start` shows. The working tree's state is always worth knowing.
+pub fn App.start(mut a: App, move start: Start) {
+    if !a.repo.bare && a.select is .None { a.want(.Status, .Status { ignored: false }) }
+    match move start {
+        .History { range, label } => {
+            a.history.range = range
+            a.history.label = label
+            a.load_history()
+        }
+        .Commit { rev } => {
+            a.history.range = head_range(rev)
+            a.history.label = if rev == "HEAD" { "" } else { rev.clone() }
+            a.load_history()
+            a.push_doc(.Commit { rev, parent: 0, title: "" })
+        }
+        .Compare { base, head, mode } => {
+            a.load_history()
+            a.push_doc(.Compare { base, head, mode })
+        }
+        .Refs => a.show_tab(.Refs)
+        .Changes => a.show_tab(.Changes)
+        .Files { rev, dir } => {
+            a.files.rev = rev
+            a.files.dir = dir
+            a.tab = .Files
+            a.load_files()
+        }
+        .Blame { rev, path } => {
+            a.load_history()
+            a.push_doc(.Blame { rev, path })
+        }
+        .File { rev, path } => {
+            a.load_history()
+            a.push_doc(.File { rev, path })
+        }
+        .Stashes => a.show_tab(.Stashes)
+    }
+}
+
+/// Queues `query` as the newest request in its slot.
+pub fn App.want(mut a: App, slot: Slot, move query: phig.git.Query) {
+    let i = slot.index()
+    a.tickets[i] += 1
+    a.jobs.retain { j => j.slot != slot }
+    a.jobs.push(Job { slot, ticket: a.tickets[i], query })
+}
+
+/// Forgets whatever `slot` is waiting for.
+pub fn App.forget(mut a: App, slot: Slot) {
+    a.tickets[slot.index()] += 1
+    a.jobs.retain { j => j.slot != slot }
+}
+
+pub fn App.take_jobs(mut a: App) -> Vec<Job> { std.mem.replace(mut a.jobs, []) }
+
+/// Walks the history again from the top, asking for at least what is loaded now.
+pub fn App.load_history(mut a: App) {
+    a.history.skip = 0
+    a.history.feed.loading = true
+    let limit = std.num.max(a.options.page, a.history.commits.len())
+    a.want(.History, .History { range: a.history.range.clone(), skip: 0, limit })
+}
+
+/// Asks for the next page. Pages grow with what is loaded, so reaching the end of a long history
+/// takes few walks.
+pub fn App.load_more(mut a: App) {
+    if !a.history.more || a.history.feed.loading { return }
+    let have = a.history.commits.len()
+    a.history.skip = have
+    a.history.feed.loading = true
+    a.want(.History, .History { range: a.history.range.clone(), skip: have, limit: std.num.clamp(have, a.options.page, std.num.max(a.options.page, 8192)) })
+}
+
+pub fn App.load_files(mut a: App) {
+    a.files.feed.loading = true
+    a.want(.Tree, .Tree { rev: a.files.rev.clone(), path: a.files.dir.clone() })
+}
+
+/// Loads the tab's list if it never was, or again when `again`.
+pub fn App.load_tab(mut a: App, tab: Tab, again: bool) {
+    match tab {
+        .History => if again || !(a.history.feed.loaded || a.history.feed.loading) { a.load_history() }
+        .Refs => if again || !(a.refs.feed.loaded || a.refs.feed.loading) {
+            a.refs.feed.loading = true
+            a.want(.Refs, .Refs)
+        }
+        .Changes => if !a.repo.bare && (again || !a.changes.feed.loaded) {
+            a.changes.feed.loading = true
+            a.want(.Status, .Status { ignored: false })
+        }
+        .Files => if again || !(a.files.feed.loaded || a.files.feed.loading) { a.load_files() }
+        .Stashes => if again || !(a.stashes.feed.loaded || a.stashes.feed.loading) {
+            a.stashes.feed.loading = true
+            a.want(.Stashes, .Stashes)
+        }
+    }
+}
+
+pub fn App.show_tab(mut a: App, tab: Tab) {
+    if tab is .Changes && a.repo.bare {
+        a.notice = "A bare repository has no working tree"
+        return
+    }
+    if tab is .Files { a.aim_files() }
+    a.close_docs()
+    a.trail.clear()
+    a.tab = tab
+    a.load_tab(tab, false)
+}
+
+/// Files shows the open commit's tree when one is open, else the tree of the history's revision.
+priv fn App.aim_files(mut a: App) {
+    let rev = match a.doc() { .Some(d) => doc_rev(d), .None => a.history.range.rev.clone() ?? "HEAD" }
+    if rev == a.files.rev || a.tab is .Files { return }
+    a.files = Files { rev }
+}
+
+pub fn App.close_docs(mut a: App) {
+    a.docs.clear()
+    a.next = .None
+    a.tree = .None
+    a.full = false
+    a.focus = .List
+    a.forget(.Doc)
+}
+
+/// The revision a document's files belong to.
+pub fn doc_rev(d: phig.doc.Doc) -> str {
+    match d.subject {
+        .Commit { rev, .. } => match d.commit { .Some(c) => c.id.hex(), .None => rev.clone() }
+        .Compare { head, .. } => head.clone()
+        .Working { .. } => "HEAD"
+        .File { rev, .. } => rev.clone()
+        .Blame { rev, .. } => rev.clone()
+    }
+}
+
+/// Opens a document on top of what is open and gives it the focus.
+pub fn App.push_doc(mut a: App, move subject: phig.doc.Subject) {
+    let d = a.prepare(move subject)
+    a.next = .None
+    a.tree = .None
+    a.docs.push(move d)
+    a.focus = .Doc
+}
+
+/// Fetches `subject` and shows it in place of the visible document once it arrives.
+pub fn App.replace_doc(mut a: App, move subject: phig.doc.Subject) {
+    let d = a.prepare(move subject)
+    a.next = .Some(move d)
+}
+
+/// A new document with its request queued. What the history already knows shows at once.
+priv fn App.prepare(mut a: App, move subject: phig.doc.Subject) -> phig.doc.Doc {
+    let d = phig.doc.Doc.open(move subject)
+    if d.subject is .Commit { rev, .. } {
+        let known = a.history.commits.find_index { c => c.id.hex() == rev }
+        if known is .Some(i) { d.commit = .Some(a.history.commits[i].clone()) }
+    }
+    a.want(.Doc, d.query(a.paths))
+    d
+}
+
+/// What the list cursor would open as a document; `None` for things that are not documents.
+pub fn App.subject(a: App) -> Option<phig.doc.Subject> {
+    let at = a.list_cursor().at
+    if at >= a.list_rows() || a.tree is .Some(_) { return .None }
+    match a.tab {
+        .History => match a.commit_at(at) {
+            .Some(i) => .Some(.Commit { rev: a.history.commits[i].id.hex(), parent: 0, title: "" })
+            .None => .Some(.Working { path: .None, side: .All })
+        }
+        .Refs => .None
+        .Changes => match a.changes.status { .Some(s) => .Some(entry_subject(s.entries[at])), .None => .None }
+        .Files => {
+            let e = a.files.entries[at]
+            if e.kind is .Blob { .Some(.File { rev: a.files.rev.clone(), path: a.full_path(e.path) }) } else { .None }
+        }
+        .Stashes => {
+            let s = a.stashes.stashes[at]
+            .Some(.Commit { rev: s.id.hex(), parent: 0, title: s.selector.clone() })
+        }
+    }
+}
+
+priv fn entry_subject(e: phig.domain.StatusEntry) -> phig.doc.Subject {
+    let side: phig.git.Side = match e.group() { .Staged => .Staged, .Conflicted => .All, _ => .Unstaged }
+    .Working { path: .Some(e.path.clone()), side }
+}
+
+/// A listed name with the directory it is in.
+pub fn App.full_path(a: App, name: phig.domain.Path) -> phig.domain.Path {
+    let .Some(dir) = a.files.dir else { return name.clone() }
+    let bytes = dir.bytes.clone()
+    bytes.push('/')
+    for b in name.bytes { bytes.push(b) }
+    phig.domain.Path.of(bytes)
+}
+
+/// Enter.
+pub fn App.open(mut a: App) {
+    if a.select is .Some(kind) {
+        a.accept(kind)
+        return
+    }
+    if a.focus is .Doc && !a.docs.is_empty() { a.open_in_doc() } else { a.open_in_list() }
+}
+
+priv fn App.accept(mut a: App, kind: SelectKind) {
+    if phig.app.can_select(a, kind) {
+        a.exit = .Accepted
+        return
+    }
+    if kind is .File || kind is .Hunk {
+        a.notice = if a.docs.is_empty() { "Nothing to choose here" } else if kind is .File { "Move to a file first" } else { "Move to a change first: ] and [ jump between them" }
+        return
+    }
+    a.notice = "Nothing to choose here"
+}
+
+/// Whether the cursor is on something `kind` can answer with.
+pub fn can_select(a: App, kind: SelectKind) -> bool {
+    match kind {
+        .Commit => a.commit_at(a.history.cursor.at) is .Some(_)
+        .Ref => a.refs.cursor.at < a.refs.refs.len()
+        .File => match a.doc() { .Some(d) => d.file_at(d.cursor) is .Some(_), .None => false }
+        .Hunk => match a.doc() { .Some(d) => d.hunk_at(d.cursor) is .Some(_), .None => false }
+        .Line => match a.doc() { .Some(d) => d.place() is .Some(_), .None => false }
+        .Compare => match a.doc() { .Some(d) => d.comparison is .Some(_), .None => false }
+    }
+}
+
+priv fn App.open_in_list(mut a: App) {
+    if a.tree is .Some(_) {
+        a.open_in_tree()
+        return
+    }
+    let at = a.list_cursor().at
+    if at >= a.list_rows() { return }
+    if a.tab is .Refs {
+        a.open_ref(at)
+        return
+    }
+    if a.tab is .Files && !(a.files.entries[at].kind is .Blob) {
+        a.descend(at)
+        return
+    }
+    if a.is_linked() && a.next is .None {
+        a.focus = .Doc
+        return
+    }
+    let .Some(subject) = a.subject() else { return }
+    a.docs.clear()
+    a.push_doc(move subject)
+}
+
+priv fn App.open_ref(mut a: App, at: u64) {
+    let r = a.refs.refs[at]
+    let range = head_range(r.commit().hex())
+    let label = r.short.display.clone()
+    a.walk(move range, move label, [])
+}
+
+/// Replaces the history with another walk, remembering the way back.
+pub fn App.walk(mut a: App, move range: phig.domain.Range, move label: str, move paths: Vec<phig.domain.Path>) {
+    let fresh = History { range, label, graph: phig.graph.Graph {} }
+    let history = std.mem.replace(mut a.history, move fresh)
+    let docs = std.mem.replace(mut a.docs, [])
+    let old_paths = std.mem.replace(mut a.paths, move paths)
+    a.trail.push(.Walk { tab: a.tab, history, docs, paths: old_paths })
+    a.close_docs()
+    a.tab = .History
+    a.search = Search {}
+    a.load_history()
+}
+
+priv fn App.descend(mut a: App, at: u64) {
+    let e = a.files.entries[at]
+    if !(e.kind is .Tree) {
+        a.notice = "A submodule: its files live in another repository"
+        return
+    }
+    let dir = a.full_path(e.path)
+    a.close_docs()
+    a.files = Files { rev: a.files.rev.clone(), dir: .Some(dir) }
+    a.load_files()
+}
+
+/// Goes up one directory and rests on the one just left. False at the root.
+pub fn App.ascend(mut a: App) -> bool {
+    let .Some(dir) = a.files.dir.clone() else { return false }
+    let cut = std.bytes.rfind_byte(dir.bytes, '/')
+    let parent: Option<phig.domain.Path> = match cut { .Some(i) => .Some(phig.domain.Path.of(dir.bytes.view_of()[..i])), .None => .None }
+    let name = match cut { .Some(i) => phig.domain.Path.of(dir.bytes.view_of()[i + 1..]), .None => dir }
+    a.files = Files { rev: a.files.rev.clone(), dir: parent, came_from: .Some(name) }
+    a.load_files()
+    true
+}
+
+priv fn App.open_in_doc(mut a: App) {
+    let height = a.doc_height()
+    let i = a.docs.len() - 1
+    let cursor = a.docs[i].cursor
+    if cursor >= a.docs[i].rows.len() { return }
+    let row = a.docs[i].rows[cursor]
+    match row.kind {
+        .FileStat => a.docs[i].go_file(row.a, height)
+        .File => a.toggle_fold()
+        .Hidden => { a.look.changes_only = false }
+        .Hunk | .Line | .Pair => a.open_file()
+        .Blame => a.open_blamed(i, row.a.to_u64())
+        .Meta => if row.a == phig.doc.META_PARENTS { a.open_parent(i) }
+        _ => {}
+    }
+}
+
+priv fn App.open_blamed(mut a: App, i: u64, line: u64) {
+    if line >= a.docs[i].blame.len() { return }
+    let b = a.docs[i].blame[line]
+    if b.id == zero_id(b.id) {
+        a.notice = "This line is not committed yet"
+        return
+    }
+    let path = b.filename.clone()
+    a.push_doc(.Commit { rev: b.id.hex(), parent: 0, title: "" })
+    let top = a.docs.len() - 1
+    a.docs[top].goto_path = .Some(path)
+}
+
+priv fn zero_id(like: phig.domain.Oid) -> phig.domain.Oid { phig.domain.Oid { len: like.len, raw: [0; 32] } }
+
+priv fn App.open_parent(mut a: App, i: u64) {
+    let .Some(p) = a.docs[i].parent else { return }
+    a.push_doc(.Commit { rev: p.hex(), parent: 0, title: "" })
+}
+
+/// Esc: closes the innermost thing that is open. False when there is nothing left to leave.
+pub fn App.back(mut a: App) -> bool {
+    if !a.search.query.is_empty() {
+        a.search = Search {}
+        return true
+    }
+    if a.tree is .Some(_) {
+        a.tree = .None
+        a.focus = .Doc
+        return true
+    }
+    if a.full && a.cols >= phig.layout.SIDE_BY_SIDE_COLS {
+        a.full = false
+        return true
+    }
+    if a.docs.len() > 1 {
+        a.docs.truncate(a.docs.len() - 1)
+        a.next = .None
+        a.forget(.Doc)
+        a.reopen()
+        a.focus = .Doc
+        return true
+    }
+    if !a.docs.is_empty() {
+        a.close_docs()
+        return true
+    }
+    if a.tab is .Files && a.ascend() { return true }
+    a.retrace()
+}
+
+/// A document uncovered before its content arrived asks again.
+priv fn App.reopen(mut a: App) {
+    let i = a.docs.len() - 1
+    if a.docs[i].loading { a.want(.Doc, a.docs[i].query(a.paths)) }
+}
+
+priv fn App.retrace(mut a: App) -> bool {
+    if a.trail.is_empty() {
+        if a.tab is .History { return false }
+        a.tab = .History
+        a.load_tab(.History, false)
+        return true
+    }
+    let step = a.trail.pop() catch { NotFound => return false }
+    match move step {
+        .Walk { tab, history, docs, paths } => {
+            a.forget(.History)
+            a.tab = tab
+            a.history = history
+            a.docs = docs
+            a.paths = paths
+            a.focus = if a.docs.is_empty() { .List } else { .Doc }
+            if a.history.feed.loading {
+                a.history.feed.loading = false
+                if !a.history.feed.loaded { a.load_history() }
+            }
+            if !a.docs.is_empty() { a.reopen() }
+        }
+    }
+    true
+}
+
+/// The file the person means right now: revision, path and line.
+pub fn App.target(a: App) -> Option<(str, phig.doc.Place)> {
+    if a.focus is .Doc || a.tree is .Some(_) {
+        if a.doc() is .Some(d) { return doc_target(d) }
+    }
+    let at = a.list_cursor().at
+    if at >= a.list_rows() { return .None }
+    match a.tab {
+        .Files => {
+            let e = a.files.entries[at]
+            if e.kind is .Blob { .Some((a.files.rev.clone(), phig.doc.Place { path: a.full_path(e.path), line: 1, old: false })) } else { .None }
+        }
+        .Changes => match a.changes.status {
+            .Some(s) => .Some(("HEAD", phig.doc.Place { path: s.entries[at].path.clone(), line: 1, old: false }))
+            .None => .None
+        }
+        .History => {
+            if a.paths.len() != 1 { return .None }
+            let rev = match a.commit_at(at) { .Some(i) => a.history.commits[i].id.hex(), .None => "HEAD" }
+            .Some((rev, phig.doc.Place { path: a.paths[0].clone(), line: 1, old: false }))
+        }
+        _ => .None
+    }
+}
+
+/// Removed lines and deleted files live in the old side's revision.
+priv fn doc_target(d: phig.doc.Doc) -> Option<(str, phig.doc.Place)> {
+    let .Some(p) = d.place() else { return .None }
+    if !p.old { return .Some((doc_rev(d), p)) }
+    let rev = match d.subject {
+        .Commit { .. } => match d.parent { .Some(o) => o.hex(), .None => doc_rev(d) }
+        .Compare { base, .. } => match d.comparison { .Some(c) => (c.merge_base ?? c.base).hex(), .None => base.clone() }
+        _ => "HEAD"
+    }
+    .Some((rev, p))
+}
+
+pub fn App.open_file(mut a: App) {
+    let .Some(t) = a.target() else {
+        a.notice = "Move to a file first"
+        return
+    }
+    let (rev, place) = t
+    let rev2 = if a.doc() is .Some(d) && d.subject is .Working { .. } && !place.old { "" } else { rev }
+    let line = place.line
+    a.push_doc(.File { rev: rev2, path: place.path })
+    let i = a.docs.len() - 1
+    a.docs[i].goto_line = line
+}
+
+pub fn App.open_blame(mut a: App) {
+    let .Some(t) = a.target() else {
+        a.notice = "Move to a file first"
+        return
+    }
+    let (rev, place) = t
+    if a.doc() is .Some(d) && d.subject is .Blame { .. } { return }
+    let line = place.line
+    a.push_doc(.Blame { rev: if rev.is_empty() { "HEAD" } else { rev }, path: place.path })
+    let i = a.docs.len() - 1
+    a.docs[i].goto_line = line
+}
+
+pub fn App.file_history(mut a: App) {
+    let .Some(t) = a.target() else {
+        a.notice = "Move to a file first"
+        return
+    }
+    let (rev, place) = t
+    let range = head_range(if rev.is_empty() { "HEAD" } else { rev })
+    range.paths = [place.path.clone()]
+    a.walk(move range, "", [place.path.clone()])
+}

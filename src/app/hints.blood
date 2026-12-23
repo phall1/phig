@@ -1,0 +1,34 @@
+/// What the footer suggests.
+namespace phig.app
+
+/// The few actions worth advertising right now, most useful first, with short footer words.
+pub fn App.hints(a: App) -> Vec<(phig.actions.Action, str)> {
+    if a.select is .Some(_) { return [(.Open, "choose"), (.Back, "cancel"), (.Search, "search")] }
+    if a.tree is .Some(_) && a.focus is .List { return [(.Open, "open"), (.FoldAll, "fold all"), (.FileTree, "close tree"), (.Back, "back")] }
+    if a.focus is .Doc && a.doc() is .Some(d) { return doc_hints(a, d) }
+    match a.tab {
+        .History => [(.Open, "open"), (.Search, "search"), (.Compare, "compare"), (.Peek, "peek"), (.Palette, "commands")]
+        .Refs => [(.Open, "show history"), (.Compare, "compare"), (.Search, "search"), (.Copy, "copy name"), (.Palette, "commands")]
+        .Changes => [(.Open, "open"), (.Peek, "peek"), (.Blame, "blame"), (.Refresh, "reload"), (.Palette, "commands")]
+        .Files => [(.Open, "open"), (.Back, "up"), (.Blame, "blame"), (.FileHistory, "history"), (.Palette, "commands")]
+        .Stashes => [(.Open, "open"), (.Peek, "peek"), (.Copy, "copy id"), (.Palette, "commands")]
+    }
+}
+
+priv fn doc_hints(a: App, d: phig.doc.Doc) -> Vec<(phig.actions.Action, str)> {
+    match d.subject {
+        .File { .. } => return [(.Back, "back"), (.Blame, "blame"), (.FileHistory, "history"), (.Search, "search")]
+        .Blame { .. } => return [(.Open, "open commit"), (.Back, "back"), (.OpenFile, "file"), (.Search, "search")]
+        _ => {}
+    }
+    let out: Vec<(phig.actions.Action, str)> = [(.Back, "back"), (.NextHunk, "next change")]
+    if d.diff.files.len() > 1 {
+        out.push((.NextFile, "next file"))
+        out.push((.FilePicker, "files"))
+    }
+    if d.subject is .Compare { .. } { out.push((.SwapCompare, "swap")) } else if d.subject is .Working { .. } { out.push((.OtherSide, "side")) } else if a.is_linked() { out.push((.NextCommit, "next commit")) }
+    out.push((.OpenFile, "open file"))
+    out.push((.SplitDiff, "side by side"))
+    out.push((.Palette, "commands"))
+    out
+}

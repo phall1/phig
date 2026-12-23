@@ -1,0 +1,117 @@
+/// Searching the list or document that has the focus.
+namespace phig.app
+
+priv fn App.in_doc(a: App) -> bool { a.focus is .Doc && !a.docs.is_empty() }
+
+priv fn App.place_now(a: App) -> Cursor {
+    if a.in_doc() {
+        let d = a.docs[a.docs.len() - 1]
+        return Cursor { at: d.cursor, top: d.top }
+    }
+    a.list_cursor()
+}
+
+pub fn App.start_search(mut a: App) {
+    a.overlay = .Search { draft: "", before: a.place_now() }
+    a.search.missed = false
+    a.search.waiting = 0
+}
+
+/// The first hit from `from` in `dir`, wrapping; nothing moves.
+priv fn App.find(a: App, query: str, from: u64, dir: i64) -> Option<u64> {
+    if a.in_doc() { return a.docs[a.docs.len() - 1].find(query, from, dir) }
+    let rows = a.list_rows()
+    if rows == 0 { return .None }
+    let at = std.num.min(from, rows - 1)
+    for _ in 0..rows {
+        if phig.text.contains_fold(a.list_text(at), query) { return .Some(at) }
+        at = if dir > 0 { if at + 1 == rows { 0 } else { at + 1 } } else if at == 0 { rows - 1 } else { at - 1 }
+    }
+    .None
+}
+
+priv fn App.go_to(mut a: App, row: u64) {
+    if a.in_doc() {
+        let i = a.docs.len() - 1
+        a.docs[i].go(row, a.doc_height())
+        return
+    }
+    if a.list_cursor().at == row { return }
+    a.go_list(row)
+    let _ = a.follow()
+}
+
+/// Every keystroke searches again from where the search began.
+pub fn App.search_edited(mut a: App, draft: str, before: Cursor) {
+    a.search.query = draft.clone()
+    a.search.missed = false
+    if draft.is_empty() {
+        a.go_to(before.at)
+        return
+    }
+    match a.find(draft, before.at, 1) {
+        .Some(row) => a.go_to(row)
+        .None => {
+            a.search.missed = true
+            a.go_to(before.at)
+        }
+    }
+}
+
+pub fn App.search_accepted(mut a: App) {
+    if a.search.missed && !a.in_doc() && a.tab is .History && a.history.more { a.seek_older() }
+}
+
+priv fn App.seek_older(mut a: App) {
+    a.search.waiting = 1
+    a.search.missed = false
+    a.notice = "Searching older commits…"
+    a.load_more()
+}
+
+pub fn App.next_match(mut a: App, dir: i64) {
+    if a.search.query.is_empty() {
+        a.start_search()
+        return
+    }
+    let query = a.search.query.clone()
+    let here = a.place_now().at
+    let rows = if a.in_doc() { a.docs[a.docs.len() - 1].rows.len() } else { a.list_rows() }
+    if rows == 0 { return }
+    let from = if dir > 0 { if here + 1 >= rows { 0 } else { here + 1 } } else if here == 0 { rows - 1 } else { here - 1 }
+    let hit = a.find(query, from, dir)
+    let wrapped = match hit { .Some(row) => (dir > 0 && row <= here) || (dir < 0 && row >= here), .None => true }
+    if wrapped && dir > 0 && !a.in_doc() && a.tab is .History && a.history.more {
+        a.seek_older()
+        return
+    }
+    a.search.missed = hit is .None
+    if hit is .Some(row) {
+        if wrapped { a.notice = if dir > 0 { "Back at the top" } else { "Back at the bottom" } }
+        a.go_to(row)
+    } else {
+        a.notice = "No match for “$query”"
+    }
+}
+
+/// Continues a search that ran off the loaded history; `from` is the first new row.
+pub fn App.resume_search(mut a: App, from: u64) {
+    if a.search.waiting == 0 || a.search.query.is_empty() { return }
+    let query = a.search.query.clone()
+    let rows = a.list_rows()
+    for row in from..rows {
+        if phig.text.contains_fold(a.list_text(row), query) {
+            a.search.waiting = 0
+            a.notice = ""
+            a.go_to(row)
+            return
+        }
+    }
+    if a.history.more {
+        a.load_more()
+        return
+    }
+    a.search.waiting = 0
+    a.search.missed = true
+    a.notice = "No match for “$query”"
+}

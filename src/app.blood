@@ -44,6 +44,8 @@ pub struct History {
     pub more: bool = true
     pub cursor: Cursor = Cursor {}
     pub feed: Feed = Feed {}
+    /// Where the page on its way starts; 0 replaces everything.
+    pub skip: u64 = 0
 }
 
 pub struct Refs { pub refs: Vec<phig.domain.Ref> = [], pub cursor: Cursor = Cursor {}, pub feed: Feed = Feed {} }
@@ -57,6 +59,8 @@ pub struct Files {
     /// The listed directory; `None` at the root.
     pub dir: Option<phig.domain.Path> = .None
     pub entries: Vec<phig.domain.TreeEntry> = []
+    /// The directory just left, to rest the cursor on.
+    pub came_from: Option<phig.domain.Path> = .None
     pub cursor: Cursor = Cursor {}
     pub feed: Feed = Feed {}
 }
@@ -65,12 +69,11 @@ pub struct Stashes { pub stashes: Vec<phig.domain.Stash> = [], pub cursor: Curso
 
 /// Where Back returns once no document is open.
 pub enum Step {
-    /// The tab another view was opened from.
-    Tab { tab: Tab }
-    /// The history walk a ref or a file's history replaced.
-    Range { tab: Tab, range: phig.domain.Range, label: str }
+    /// The history a ref or a file's history replaced, kept whole so going back is instant.
+    Walk { tab: Tab, history: History, docs: Vec<phig.doc.Doc>, paths: Vec<phig.domain.Path> }
 }
 
+@derive(Copy, Eq, Show)
 pub enum PickerKind { Commands, Files, CompareWith }
 
 /// One pickable row; `spans` are the matched byte ranges of `label`.
@@ -139,6 +142,8 @@ pub struct App {
     pub stashes: Stashes = Stashes {}
     /// Open documents, the visible one last. Empty at the start: nothing opens until asked for.
     pub docs: Vec<phig.doc.Doc> = []
+    /// The document being fetched to replace the visible one, so stepping never flashes empty.
+    pub next: Option<phig.doc.Doc> = .None
     pub trail: Vec<Step> = []
     pub look: phig.doc.Look = phig.doc.Look {}
     pub overlay: Overlay = .None
@@ -178,5 +183,3 @@ pub fn App.doc(a: App) -> Option<view phig.doc.Doc> {
     if a.docs.is_empty() { .None } else { .Some(a.docs[a.docs.len() - 1]) }
 }
 
-/// The few actions worth advertising right now, most useful first, with short footer words.
-pub fn App.hints(a: App) -> Vec<(phig.actions.Action, str)> { [] }

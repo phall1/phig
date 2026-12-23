@@ -1,0 +1,158 @@
+/// The active list, whichever tab or file tree it is, seen as rows with one cursor.
+namespace phig.app
+
+/// Rows kept between the cursor and the edge while moving.
+priv const MARGIN: u64 = 3
+
+pub fn App.list_rows(a: App) -> u64 {
+    if a.tree is .Some(t) { return t.visible.len() }
+    match a.tab {
+        .History => a.history_rows()
+        .Refs => a.refs.refs.len()
+        .Changes => match a.changes.status { .Some(s) => s.entries.len(), .None => 0 }
+        .Files => a.files.entries.len()
+        .Stashes => a.stashes.stashes.len()
+    }
+}
+
+pub fn App.list_cursor(a: App) -> Cursor {
+    if a.tree is .Some(t) { return Cursor { at: t.at, top: t.top } }
+    match a.tab {
+        .History => a.history.cursor
+        .Refs => a.refs.cursor
+        .Changes => a.changes.cursor
+        .Files => a.files.cursor
+        .Stashes => a.stashes.cursor
+    }
+}
+
+pub fn App.set_list_cursor(mut a: App, c: Cursor) {
+    if a.tree is .Some(_) {
+        let t = std.mem.replace(mut a.tree, .None)
+        match move t {
+            .Some(tree) => {
+                let kept = tree
+                kept.at = c.at
+                kept.top = c.top
+                a.tree = .Some(kept)
+            }
+            .None => {}
+        }
+        return
+    }
+    match a.tab {
+        .History => { a.history.cursor = c }
+        .Refs => { a.refs.cursor = c }
+        .Changes => { a.changes.cursor = c }
+        .Files => { a.files.cursor = c }
+        .Stashes => { a.stashes.cursor = c }
+    }
+}
+
+pub fn App.feed(a: App) -> view Feed {
+    match a.tab {
+        .History => a.history.feed
+        .Refs => a.refs.feed
+        .Changes => a.changes.feed
+        .Files => a.files.feed
+        .Stashes => a.stashes.feed
+    }
+}
+
+/// Clamps `c` to `rows` and scrolls so the cursor shows with a margin in `height` rows.
+pub fn Cursor.fit(c: Cursor, rows: u64, height: u64) -> Cursor {
+    if rows == 0 || height == 0 { return Cursor {} }
+    let at = std.num.min(c.at, rows - 1)
+    let margin = std.num.min(MARGIN, (height - 1) / 2)
+    let last_top = if rows > height { rows - height } else { 0 }
+    let top = c.top
+    if at < top + margin { top = if at > margin { at - margin } else { 0 } }
+    if at + margin >= top + height { top = at + margin + 1 - height }
+    Cursor { at, top: std.num.min(top, last_top) }
+}
+
+/// `at + delta`, stopping at 0; the far end is the caller's.
+pub fn shifted(at: u64, delta: i64) -> u64 {
+    if delta >= 0 { return at + delta.to_u64() }
+    let back = (0 - delta).to_u64()
+    if at > back { at - back } else { 0 }
+}
+
+/// Rows the list pane has, or would have while a narrow screen shows the document instead.
+pub fn App.list_height(a: App) -> u64 {
+    let l = a.layout()
+    if l.list.h > 0 { l.list.h } else { l.doc.h }
+}
+
+pub fn App.doc_height(a: App) -> u64 {
+    let l = a.layout()
+    if l.doc.h > 0 { l.doc.h } else { l.list.h }
+}
+
+pub fn App.move_list(mut a: App, delta: i64) {
+    let c = a.list_cursor()
+    a.go_list(shifted(c.at, delta))
+}
+
+/// Puts the list cursor on `row` (clamped) and shows it.
+pub fn App.go_list(mut a: App, row: u64) {
+    let c = a.list_cursor()
+    let next = Cursor { at: row, top: c.top }.fit(a.list_rows(), a.list_height())
+    a.set_list_cursor(next)
+    if a.tree is .Some(_) { a.follow_tree() }
+}
+
+/// Scrolls the list by `delta` rows, dragging the cursor only when it would leave the view.
+pub fn App.scroll_list(mut a: App, delta: i64) {
+    let rows = a.list_rows()
+    let height = a.list_height()
+    if rows <= height || height == 0 { return }
+    let c = a.list_cursor()
+    let top = std.num.min(shifted(c.top, delta), rows - height)
+    let margin = std.num.min(MARGIN, (height - 1) / 2)
+    let low = if top == 0 { 0 } else { top + margin }
+    let high = if top + height >= rows { rows - 1 } else { top + height - 1 - margin }
+    a.set_list_cursor(Cursor { at: std.num.clamp(c.at, low, high), top })
+}
+
+/// What a list row says, for search.
+pub fn App.list_text(a: App, row: u64) -> str {
+    if a.tree is .Some(t) {
+        if row >= t.visible.len() { return "" }
+        return t.nodes[t.visible[row].to_u64()].name.clone()
+    }
+    if row >= a.list_rows() { return "" }
+    match a.tab {
+        .History => match a.commit_at(row) { .Some(i) => commit_text(a.history.commits[i]), .None => "Uncommitted changes" }
+        .Refs => {
+            let r = a.refs.refs[row]
+            "${r.short.display} ${r.target.short(12)} ${r.subject}"
+        }
+        .Changes => match a.changes.status { .Some(s) => s.entries[row].path.display.clone(), .None => "" }
+        .Files => a.files.entries[row].path.display.clone()
+        .Stashes => {
+            let s = a.stashes.stashes[row]
+            "${s.selector} ${s.subject}"
+        }
+    }
+}
+
+priv fn commit_text(c: phig.domain.Commit) -> str {
+    let out = "${c.subject} ${c.author.name} ${c.id.hex()}"
+    for d in c.decorations {
+        out.push(" ")
+        out.push(d)
+    }
+    out
+}
+
+/// Whether the open document is the list's current item, so moving the list moves it too.
+pub fn App.is_linked(a: App) -> bool {
+    if a.docs.len() != 1 { return false }
+    match a.docs[0].subject {
+        .Commit { .. } => a.tab is .History || a.tab is .Stashes
+        .Working { .. } => a.tab is .History || a.tab is .Changes
+        .File { .. } => a.tab is .Files
+        _ => false
+    }
+}

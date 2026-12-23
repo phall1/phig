@@ -1,0 +1,78 @@
+/// Fuzzy pickers: commands, changed files, and what to compare with.
+namespace phig.app
+
+/// More hits than anyone reads; `total` still counts them all.
+priv const MAX_CHOICES: u64 = 500
+
+pub fn App.open_picker(mut a: App, move kind: PickerKind) {
+    let p = Picker { kind }
+    a.fill_picker(mut p)
+    a.overlay = .Picker { picker: move p }
+}
+
+/// Ranks the picker's candidates for its query.
+pub fn App.fill_picker(a: App, mut p: Picker) {
+    let labels: Vec<str> = []
+    let order: Vec<u64> = []
+    match p.kind {
+        .Commands => for i in a.command_order() {
+            labels.push(a.commands[i].label.clone())
+            order.push(i)
+        }
+        .Files => if a.doc() is .Some(d) {
+            for i in 0..d.diff.files.len() {
+                labels.push(match d.diff.files[i].path() { .Some(path) => path.display.clone(), .None => "" })
+                order.push(i)
+            }
+        }
+        .CompareWith => for i in 0..a.refs.refs.len() {
+            labels.push(a.refs.refs[i].short.display.clone())
+            order.push(i)
+        }
+    }
+    p.total = labels.len()
+    p.choices.clear()
+    p.cursor = Cursor {}
+    for hit in phig.fuzzy_rank.rank(p.query, labels, MAX_CHOICES) {
+        let index = order[hit.index]
+        p.choices.push(Choice { index, label: labels[hit.index].clone(), detail: a.choice_detail(p.kind, index), spans: hit.spans.clone() })
+    }
+}
+
+priv fn App.choice_detail(a: App, kind: PickerKind, index: u64) -> str {
+    match kind {
+        .Commands => a.bindings.label(a.commands[index].action)
+        .Files => match a.doc() { .Some(d) => "+${d.diff.files[index].added} −${d.diff.files[index].removed}", .None => "" }
+        .CompareWith => match a.refs.refs[index].kind { .Local => "branch", .Remote => "remote", .Tag => "tag", .Stash => "stash", .Other => "ref" }
+    }
+}
+
+/// Commands that fit what is on screen first, then the rest in catalog order.
+priv fn App.command_order(a: App) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for hint in a.hints() {
+        if a.commands.find_index({ c => c.action == hint.0 }) is .Some(i) && !out.contains(i) { out.push(i) }
+    }
+    for i in 0..a.commands.len() { if !out.contains(i) { out.push(i) } }
+    out
+}
+
+/// Runs the picker's current choice.
+pub fn App.choose(mut a: App, move p: Picker) {
+    if p.cursor.at >= p.choices.len() {
+        if p.kind is .CompareWith && !p.query.trim().is_empty() { a.compare_from(p.query.trim()) }
+        return
+    }
+    let index = p.choices[p.cursor.at].index
+    match p.kind {
+        .Commands => a.act(a.commands[index].action)
+        .Files => {
+            let i = a.docs.len() - 1
+            a.docs[i].fold(index.to_u32(), false)
+            a.docs[i].layout(a.doc_width(), a.look)
+            a.docs[i].go_file(index.to_u32(), a.doc_height())
+            a.focus = .Doc
+        }
+        .CompareWith => a.compare_from(a.refs.refs[index].commit().hex())
+    }
+}

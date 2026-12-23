@@ -1,0 +1,412 @@
+/// Running semantic actions.
+namespace phig.app
+
+pub fn App.act(mut a: App, action: phig.actions.Action) {
+    a.notice = ""
+    a.run(action)
+    a.settle()
+}
+
+priv fn App.run(mut a: App, action: phig.actions.Action) {
+    match action {
+        .Down => a.step(1)
+        .Up => a.step(-1)
+        .PageDown => a.page(1)
+        .PageUp => a.page(-1)
+        .First => a.jump(false)
+        .Last => a.jump(true)
+        .NextCommit => a.step_item(1)
+        .PreviousCommit => a.step_item(-1)
+        .Open => a.open()
+        .Back => a.leave()
+        .Quit => a.quit()
+        .Peek => a.peek()
+        .SwitchPane => a.switch_pane()
+        .Fullscreen => a.toggle_full()
+        .OpenFile => a.open_file()
+        .Blame => a.open_blame()
+        .FileHistory => a.file_history()
+        .ViewHistory => a.show_tab(.History)
+        .ViewRefs => a.show_tab(.Refs)
+        .ViewChanges => a.show_tab(.Changes)
+        .ViewFiles => a.show_tab(.Files)
+        .ViewStashes => a.show_tab(.Stashes)
+        .Search => a.start_search()
+        .NextMatch => a.next_match(1)
+        .PreviousMatch => a.next_match(-1)
+        .Palette => a.open_picker(.Commands)
+        .Help => { a.overlay = .Help { top: 0 } }
+        .Mark => a.toggle_mark()
+        .Compare => a.compare()
+        .Copy => a.copy_current()
+        .Refresh => a.refresh()
+        .Redraw => { a.redraw = true }
+        _ => a.run_in_diff(action)
+    }
+}
+
+/// Actions that only mean something with a patch open.
+priv fn App.run_in_diff(mut a: App, action: phig.actions.Action) {
+    if a.docs.is_empty() {
+        a.notice = "Open a commit first: Enter"
+        return
+    }
+    let i = a.docs.len() - 1
+    match action {
+        .NextFile => a.seek(1, false)
+        .PreviousFile => a.seek(-1, false)
+        .NextHunk => a.seek(1, true)
+        .PreviousHunk => a.seek(-1, true)
+        .FilePicker => if a.docs[i].has_diff() { a.open_picker(.Files) } else { a.notice = "No changed files here" }
+        .FileTree => a.toggle_tree()
+        .Fold => a.toggle_fold()
+        .FoldAll => a.fold_all(true)
+        .UnfoldAll => a.fold_all(false)
+        .SplitDiff => a.toggle_split()
+        .ChangesOnly => {
+            a.look.changes_only = !a.look.changes_only
+            a.notice = if a.look.changes_only { "Unchanged lines hidden" } else { "Unchanged lines shown" }
+        }
+        .Wrap => {
+            a.look.wrap = !a.look.wrap
+            a.notice = if a.look.wrap { "Long lines wrap" } else { "Long lines are cut" }
+        }
+        .OtherSide => a.other_side(i)
+        .NextParent => a.next_parent(i)
+        .SwapCompare => a.swap_compare(i)
+        .CompareMode => a.toggle_compare_mode(i)
+        _ => {}
+    }
+}
+
+priv fn App.step(mut a: App, delta: i64) {
+    if a.focus is .Doc && !a.docs.is_empty() {
+        let i = a.docs.len() - 1
+        a.docs[i].move_by(delta, a.doc_height())
+        return
+    }
+    let before = a.list_cursor().at
+    a.move_list(delta)
+    if a.list_cursor().at != before { let _ = a.follow() }
+}
+
+priv fn App.page(mut a: App, delta: i64) {
+    if a.focus is .Doc && !a.docs.is_empty() {
+        let i = a.docs.len() - 1
+        a.docs[i].page(delta, a.doc_height())
+        return
+    }
+    let height = a.list_height()
+    let by = (if height > 2 { height - 2 } else { 1u64 }).to_i64()
+    a.move_list(delta * by)
+    let _ = a.follow()
+}
+
+priv fn App.jump(mut a: App, end: bool) {
+    if a.focus is .Doc && !a.docs.is_empty() {
+        let i = a.docs.len() - 1
+        if end { a.docs[i].to_end(a.doc_height()) } else { a.docs[i].to_start() }
+        return
+    }
+    let rows = a.list_rows()
+    a.go_list(if end && rows > 0 { rows - 1 } else { 0 })
+    let _ = a.follow()
+}
+
+/// J and K: the next item of the list, without leaving the document that is open.
+priv fn App.step_item(mut a: App, delta: i64) {
+    if a.docs.len() > 1 || (!a.docs.is_empty() && !a.is_linked()) {
+        a.notice = "Esc first: this was not opened from the list"
+        return
+    }
+    let tree = std.mem.replace(mut a.tree, .None)
+    let had_tree = tree is .Some(_)
+    a.move_list(delta)
+    let fetching = a.follow()
+    if !fetching && had_tree { a.tree = tree }
+}
+
+/// Reloads the linked document for the list's new current item. False when nothing was asked.
+pub fn App.follow(mut a: App) -> bool {
+    if a.tree is .Some(_) || !a.is_linked() { return false }
+    let .Some(subject) = a.subject() else { return false }
+    a.replace_doc(move subject)
+    true
+}
+
+priv fn App.leave(mut a: App) {
+    if a.back() { return }
+    if a.select is .Some(_) {
+        a.exit = .Quit
+        return
+    }
+    let key = a.bindings.label(.Quit)
+    a.notice = if key.is_empty() { "Ctrl+C quits" } else { "$key quits" }
+}
+
+/// Quits from a list; from inside something, goes back first.
+priv fn App.quit(mut a: App) {
+    if a.select is .None && (!a.docs.is_empty() || !a.trail.is_empty()) && a.leaves_something() { return }
+    a.exit = .Quit
+}
+
+priv fn App.leaves_something(mut a: App) -> bool {
+    a.search = Search {}
+    a.back()
+}
+
+/// Shows the current item beside the list, or puts it away; the list keeps the focus.
+priv fn App.peek(mut a: App) {
+    if !a.docs.is_empty() {
+        a.close_docs()
+        return
+    }
+    let .Some(subject) = a.subject() else {
+        a.notice = "Nothing to show here"
+        return
+    }
+    a.push_doc(move subject)
+    if a.cols >= phig.layout.SIDE_BY_SIDE_COLS { a.focus = .List }
+}
+
+priv fn App.switch_pane(mut a: App) {
+    if a.docs.is_empty() {
+        a.notice = "Nothing is open: Enter opens this"
+        return
+    }
+    if a.focus is .Doc {
+        a.full = false
+        a.focus = .List
+    } else {
+        a.focus = .Doc
+    }
+}
+
+priv fn App.toggle_full(mut a: App) {
+    if a.docs.is_empty() {
+        let .Some(subject) = a.subject() else { return }
+        a.push_doc(move subject)
+        a.full = true
+        return
+    }
+    a.full = !a.full
+    if a.full {
+        a.tree = .None
+        a.focus = .Doc
+    }
+}
+
+priv fn App.seek(mut a: App, dir: i64, hunk: bool) {
+    let i = a.docs.len() - 1
+    let height = a.doc_height()
+    let found = if hunk { a.docs[i].seek_hunk(dir, height) } else { a.docs[i].seek_file(dir, height) }
+    if found { return }
+    let what = if hunk { "change" } else { "file" }
+    a.notice = if dir > 0 { "No $what after this one" } else { "No $what before this one" }
+}
+
+pub fn App.toggle_fold(mut a: App) {
+    if a.tree is .Some(_) && a.focus is .List {
+        a.with_tree { mut t => t.toggle() }
+        return
+    }
+    let i = a.docs.len() - 1
+    let .Some(f) = a.docs[i].file_at(a.docs[i].cursor) else {
+        a.notice = "Move to a file first"
+        return
+    }
+    let folded = a.docs[i].folded.get_cloned(f.to_u64()) ?? false
+    a.docs[i].fold(f, !folded)
+}
+
+priv fn App.fold_all(mut a: App, folded: bool) {
+    if a.tree is .Some(_) && a.focus is .List {
+        a.with_tree { mut t =>
+            t.set_all(!folded)
+            true
+        }
+        return
+    }
+    let i = a.docs.len() - 1
+    a.docs[i].fold_all(folded)
+}
+
+priv fn App.toggle_split(mut a: App) {
+    a.look.split = !a.look.split
+    if a.look.split && a.doc_width() < phig.doc.SPLIT_MIN_COLS {
+        a.notice = "Side by side shows once the pane is ${phig.doc.SPLIT_MIN_COLS} columns wide: F for full width"
+    }
+}
+
+/// Columns a document is laid out for: the pane less the cursor marker.
+pub fn App.doc_width(a: App) -> u64 {
+    let l = a.layout()
+    let w = if l.doc.w > 0 { l.doc.w } else { l.list.w }
+    if w > 2 { w - 2 } else { 0 }
+}
+
+priv fn App.other_side(mut a: App, i: u64) {
+    let .Working { path, side } = a.docs[i].subject else {
+        a.notice = "Only working changes have sides"
+        return
+    }
+    let next: phig.git.Side = match side { .Unstaged => .Staged, .Staged => .All, .All => .Unstaged }
+    a.notice = match next { .Unstaged => "Unstaged changes", .Staged => "Staged changes", .All => "Staged and unstaged together" }
+    a.replace_doc(.Working { path: path.clone(), side: next })
+}
+
+priv fn App.next_parent(mut a: App, i: u64) {
+    let .Commit { rev, parent, title } = a.docs[i].subject else { return }
+    let parents = match a.docs[i].commit { .Some(c) => c.parents.len(), .None => 0 }
+    if parents < 2 {
+        a.notice = "Only merges have another parent"
+        return
+    }
+    let n = (parent + 1) % parents
+    a.notice = "Against parent ${n + 1} of $parents"
+    a.replace_doc(.Commit { rev: rev.clone(), parent: n, title: title.clone() })
+}
+
+priv fn App.swap_compare(mut a: App, i: u64) {
+    let .Compare { base, head, mode } = a.docs[i].subject else {
+        a.notice = "Nothing to swap: c starts a comparison"
+        return
+    }
+    a.replace_doc(.Compare { base: head.clone(), head: base.clone(), mode })
+}
+
+priv fn App.toggle_compare_mode(mut a: App, i: u64) {
+    let .Compare { base, head, mode } = a.docs[i].subject else {
+        a.notice = "Open a comparison first: c"
+        return
+    }
+    let next: phig.domain.CompareMode = if mode is .Exact { .MergeBase } else { .Exact }
+    a.options.compare_mode = next
+    a.notice = if next is .Exact { "Comparing the two exactly" } else { "Comparing from their merge base" }
+    a.replace_doc(.Compare { base: base.clone(), head: head.clone(), mode: next })
+}
+
+/// The commit or ref the list cursor names, with the words to call it.
+priv fn App.current_rev(a: App) -> Option<Mark> {
+    let at = a.list_cursor().at
+    if a.tab is .Refs {
+        if at >= a.refs.refs.len() { return .None }
+        let name = a.refs.refs[at].short.display.clone()
+        return .Some(Mark { rev: a.refs.refs[at].commit().hex(), label: name })
+    }
+    if a.tab is .Stashes || !(a.tab is .History) { return .None }
+    let .Some(i) = a.commit_at(at) else { return .None }
+    let id = a.history.commits[i].id
+    .Some(Mark { rev: id.hex(), label: id.short(8) })
+}
+
+priv fn App.toggle_mark(mut a: App) {
+    let .Some(m) = a.current_rev() else {
+        a.notice = "Mark a commit or a branch"
+        return
+    }
+    if a.marked is .Some(old) && old.rev == m.rev {
+        a.marked = .None
+        a.notice = "Mark removed"
+        return
+    }
+    let key = a.bindings.label(.Compare)
+    a.notice = "Marked ${m.label}. Move to another commit and press $key to compare"
+    a.marked = .Some(m)
+}
+
+priv fn App.compare(mut a: App) {
+    let current = a.current_rev()
+    if a.marked is .Some(m) && current is .Some(c) && m.rev != c.rev {
+        let base = m.rev.clone()
+        a.marked = .None
+        a.open_comparison(base, c.rev.clone())
+        return
+    }
+    a.load_tab(.Refs, false)
+    a.open_picker(.CompareWith)
+}
+
+/// Compares `base` with the commit under the cursor, or HEAD.
+pub fn App.compare_from(mut a: App, base: str) {
+    let head = match a.current_rev() {
+        .Some(c) if !(a.tab is .History && a.history.cursor.at == 0) => c.rev.clone()
+        _ => "HEAD"
+    }
+    a.open_comparison(base.clone(), if head == base { "HEAD" } else { head })
+}
+
+pub fn App.open_comparison(mut a: App, move base: str, move head: str) {
+    a.docs.clear()
+    a.push_doc(.Compare { base, head, mode: a.options.compare_mode })
+}
+
+priv fn App.copy_current(mut a: App) {
+    let .Some(text) = a.copy_text() else {
+        a.notice = "Nothing to copy here"
+        return
+    }
+    if !a.options.clipboard {
+        a.notice = "Copying is turned off in the configuration"
+        return
+    }
+    let short = if text.len() == 40 || text.len() == 64 { text[..12].clone() } else { text.clone() }
+    a.notice = "Copied $short"
+    a.copy = .Some(text)
+}
+
+priv fn App.copy_text(a: App) -> Option<str> {
+    if a.focus is .Doc && a.doc() is .Some(d) { return copy_from_doc(d) }
+    let at = a.list_cursor().at
+    if at >= a.list_rows() { return .None }
+    if a.tab is .Refs { return .Some(a.refs.refs[at].short.display.clone()) }
+    if a.tab is .Stashes { return .Some(a.stashes.stashes[at].id.hex()) }
+    if a.current_rev() is .Some(m) { return .Some(m.rev.clone()) }
+    match a.target() { .Some(t) => .Some(t.1.path.display.clone()), .None => .None }
+}
+
+/// On a file's row, its path; anywhere else in a commit, the commit's id.
+priv fn copy_from_doc(d: phig.doc.Doc) -> Option<str> {
+    let kind = if d.cursor < d.rows.len() { d.rows[d.cursor].kind } else { phig.doc.RowKind.Blank }
+    let on_file = kind is .FileStat | .File
+    if !on_file && d.commit is .Some(c) { return .Some(c.id.hex()) }
+    if kind is .Blame && d.cursor < d.rows.len() { return .Some(d.blame[d.rows[d.cursor].a.to_u64()].id.hex()) }
+    if d.place() is .Some(p) { return .Some(p.path.display.clone()) }
+    match d.subject {
+        .File { path, .. } => .Some(path.display.clone())
+        .Blame { path, .. } => .Some(path.display.clone())
+        .Compare { head, .. } => .Some(head.clone())
+        _ => .None
+    }
+}
+
+/// Reloads what is on screen, keeping every cursor where it is.
+pub fn App.refresh(mut a: App) {
+    a.load_tab(a.tab, true)
+    if !(a.tab is .Changes) && !a.repo.bare && a.select is .None { a.want(.Status, .Status { ignored: false }) }
+    if !a.docs.is_empty() { a.want(.Doc, a.docs[a.docs.len() - 1].query(a.paths)) }
+    a.notice = "Reloading"
+}
+
+/// The terminal has our attention again: the working tree may have changed meanwhile.
+pub fn App.focus_gained(mut a: App) {
+    if !a.repo.bare && a.select is .None { a.want(.Status, .Status { ignored: false }) }
+}
+
+pub fn App.busy(a: App) -> bool {
+    a.next is .Some(_) || a.feed().loading || (match a.doc() { .Some(d) => d.loading, .None => false })
+}
+
+/// Brings layout, cursors and paging in line after anything changed.
+pub fn App.settle(mut a: App) {
+    let width = a.doc_width()
+    let height = a.doc_height()
+    if !a.docs.is_empty() {
+        let i = a.docs.len() - 1
+        a.docs[i].layout(width, a.look)
+        a.docs[i].move_by(0, height)
+    }
+    let c = a.list_cursor().fit(a.list_rows(), a.list_height())
+    if c != a.list_cursor() { a.set_list_cursor(c) }
+    if a.tab is .History && a.history.feed.loaded && a.history.feed.failure is .None && c.top + a.list_height() * 2 >= a.history.commits.len() { a.load_more() }
+}

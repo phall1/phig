@@ -1,0 +1,3 @@
+namespace phig.fuzzy_rank
+pub struct Hit { pub index: u64, pub spans: Vec<(u64, u64)> }
+pub fn rank(query: str, labels: [str], limit: u64) -> Vec<Hit> { [] }

@@ -1,0 +1,243 @@
+/// Keys, pasted text and the mouse, turned into edits and actions.
+namespace phig.app
+
+@derive(Copy, Eq, Show)
+pub enum MouseKind { Click, ScrollUp, ScrollDown }
+
+/// Rows one wheel notch scrolls.
+priv const WHEEL: i64 = 3
+
+pub fn App.press(mut a: App, key: phig.keys.Key) {
+    a.notice = ""
+    match move std.mem.replace(mut a.overlay, .None) {
+        .None => a.press_plain(key)
+        .Help { top } => a.press_help(top, key)
+        .Search { draft, before } => a.press_search(move draft, before, key)
+        .Picker { picker } => a.press_picker(move picker, key)
+    }
+    a.settle()
+}
+
+priv fn App.press_plain(mut a: App, key: phig.keys.Key) {
+    if a.tree is .Some(_) && a.focus is .List && a.press_tree(key) { return }
+    let .Some(action) = a.bindings.action(key) else { return }
+    if action is .Open && a.focus is .Doc && is_sideways(key) && !a.on_file_row() { return }
+    a.act(action)
+}
+
+/// `→` and `l`: in a document they would open files by accident.
+priv fn is_sideways(key: phig.keys.Key) -> bool { key.code == terminal.KEY_RIGHT || key.code == 'l' }
+
+priv fn App.on_file_row(a: App) -> bool {
+    match a.doc() {
+        .Some(d) => d.cursor < d.rows.len() && d.rows[d.cursor].kind is .FileStat | .File
+        .None => false
+    }
+}
+
+/// Sideways keys fold and unfold in the file tree.
+priv fn App.press_tree(mut a: App, key: phig.keys.Key) -> bool {
+    if key.mods != 0 { return false }
+    if key.code == terminal.KEY_LEFT || key.code == 'h' {
+        a.with_tree { mut t => t.collapse() }
+        return true
+    }
+    if is_sideways(key) {
+        if !a.with_tree({ mut t => t.expand() }) { a.open_in_tree() }
+        return true
+    }
+    false
+}
+
+priv fn App.press_help(mut a: App, top: u64, key: phig.keys.Key) {
+    if key.code == terminal.KEY_ESCAPE { return }
+    let .Some(action) = a.bindings.action(key) else {
+        a.overlay = .Help { top }
+        return
+    }
+    let page: u64 = if a.rows > 8 { a.rows - 8 } else { 1 }
+    match action {
+        .Down => { a.overlay = .Help { top: top + 1 } }
+        .Up => { a.overlay = .Help { top: if top > 0 { top - 1 } else { 0 } } }
+        .PageDown => { a.overlay = .Help { top: top + page } }
+        .PageUp => { a.overlay = .Help { top: if top > page { top - page } else { 0 } } }
+        .Help | .Back | .Quit => {}
+        _ => a.act(action)
+    }
+}
+
+/// Text editing shared by every query: true when `key` changed `text`.
+priv fn edit(mut text: str, key: phig.keys.Key) -> bool {
+    if key.code == terminal.KEY_BACKSPACE {
+        if text.is_empty() { return false }
+        let cut = std.text.prev_grapheme(text, text.len())
+        text = text[..cut].clone()
+        return true
+    }
+    if key.mods == phig.keys.CTRL {
+        if key.code == 'u' {
+            text = ""
+            return true
+        }
+        if key.code == 'w' {
+            text = without_last_word(text)
+            return true
+        }
+        return false
+    }
+    if key.mods != 0 || key.code < ' ' || key.code == 127 || phig.keys.is_named(key.code) { return false }
+    text.push(std.text.from_scalar(key.code))
+    true
+}
+
+priv fn without_last_word(text: str) -> str {
+    let kept: view str = text.trim_end_view()
+    match (try kept.rfind(" ")).ok() { .Some(i) => kept[..i + 1].clone(), .None => "" }
+}
+
+priv fn App.press_search(mut a: App, move draft: str, before: Cursor, key: phig.keys.Key) {
+    if key.code == terminal.KEY_ESCAPE {
+        a.search_edited("", before)
+        return
+    }
+    if key.code == terminal.KEY_ENTER {
+        a.search_accepted()
+        return
+    }
+    if key.code == terminal.KEY_BACKSPACE && draft.is_empty() { return }
+    if key.code == terminal.KEY_DOWN || key.code == terminal.KEY_UP {
+        a.act(if key.code == terminal.KEY_DOWN { .NextMatch } else { .PreviousMatch })
+    } else if edit(mut draft, key) { a.search_edited(draft, before) }
+    a.overlay = .Search { draft, before }
+}
+
+priv fn App.press_picker(mut a: App, move p: Picker, key: phig.keys.Key) {
+    if key.code == terminal.KEY_ESCAPE { return }
+    if key.code == terminal.KEY_ENTER {
+        a.choose(move p)
+        return
+    }
+    let step = picker_step(key)
+    if step != 0 {
+        a.move_picker(mut p, step)
+    } else if edit(mut p.query, key) { a.fill_picker(mut p) }
+    a.overlay = .Picker { picker: move p }
+}
+
+priv fn picker_step(key: phig.keys.Key) -> i64 {
+    let c = key.code
+    if key.mods == phig.keys.CTRL { return if c == 'n' || c == 'j' { 1 } else if c == 'p' || c == 'k' { -1 } else { 0 } }
+    if c == terminal.KEY_DOWN || (c == terminal.KEY_TAB && key.mods == 0) { return 1 }
+    if c == terminal.KEY_UP || c == terminal.KEY_TAB { return -1 }
+    if c == terminal.KEY_PAGE_DOWN { return 10 }
+    if c == terminal.KEY_PAGE_UP { return -10 }
+    0
+}
+
+priv fn App.move_picker(a: App, mut p: Picker, step: i64) {
+    let height = phig.view.overlay.picker_rows(a.cols, a.rows, p.total)
+    p.cursor = Cursor { at: shifted(p.cursor.at, step), top: p.cursor.top }.fit(p.choices.len(), height)
+}
+
+/// Pasted text goes into an open query, and nowhere else.
+pub fn App.paste(mut a: App, text: str) {
+    let line = phig.text.visible(std.bytes.of_str(text.trim()))
+    match move std.mem.replace(mut a.overlay, .None) {
+        .Search { draft, before } => {
+            let d = draft
+            d.push(line)
+            a.search_edited(d, before)
+            a.overlay = .Search { draft: d, before }
+        }
+        .Picker { picker } => {
+            let p = picker
+            p.query.push(line)
+            a.fill_picker(mut p)
+            a.overlay = .Picker { picker: move p }
+        }
+        .Help { top } => { a.overlay = .Help { top } }
+        .None => {}
+    }
+    a.settle()
+}
+
+pub fn App.resize(mut a: App, cols: u64, rows: u64) {
+    a.cols = cols
+    a.rows = rows
+    a.settle()
+}
+
+pub fn App.mouse(mut a: App, kind: MouseKind, x: u64, y: u64) {
+    a.notice = ""
+    match move std.mem.replace(mut a.overlay, .None) {
+        .None => a.mouse_plain(kind, x, y)
+        .Help { top } => match kind {
+            .Click => {}
+            .ScrollDown => { a.overlay = .Help { top: top + 3 } }
+            .ScrollUp => { a.overlay = .Help { top: if top > 3 { top - 3 } else { 0 } } }
+        }
+        .Search { draft, before } => { a.overlay = .Search { draft, before } }
+        .Picker { picker } => a.mouse_picker(move picker, kind, x, y)
+    }
+    a.settle()
+}
+
+priv fn App.mouse_picker(mut a: App, move p: Picker, kind: MouseKind, x: u64, y: u64) {
+    if !(kind is .Click) {
+        a.move_picker(mut p, if kind is .ScrollDown { WHEEL } else { 0 - WHEEL })
+        a.overlay = .Picker { picker: move p }
+        return
+    }
+    a.overlay = .Picker { picker: move p }
+    let hit = phig.view.overlay.picker_row_at(a, x, y)
+    match move std.mem.replace(mut a.overlay, .None) {
+        .Picker { picker } => if hit is .Some(i) {
+            let chosen = picker
+            chosen.cursor.at = i
+            a.choose(move chosen)
+        }
+        _ => {}
+    }
+}
+
+priv fn App.mouse_plain(mut a: App, kind: MouseKind, x: u64, y: u64) {
+    let l = a.layout()
+    if l.header.contains(x, y) {
+        if kind is .Click && a.select is .None && phig.view.chrome.tab_at(a, x) is .Some(tab) { a.show_tab(tab) }
+        return
+    }
+    if l.list.contains(x, y) {
+        a.mouse_list(kind, y - l.list.y)
+        return
+    }
+    if l.doc.contains(x, y) && !a.docs.is_empty() { a.mouse_doc(kind, y - l.doc.y) }
+}
+
+priv fn App.mouse_list(mut a: App, kind: MouseKind, row: u64) {
+    if !(kind is .Click) {
+        let before = a.list_cursor().at
+        a.scroll_list(if kind is .ScrollDown { WHEEL } else { 0 - WHEEL })
+        if a.list_cursor().at != before { let _ = a.follow() }
+        return
+    }
+    let at = a.list_cursor().top + row
+    if at >= a.list_rows() { return }
+    let again = at == a.list_cursor().at
+    a.focus = .List
+    a.go_list(at)
+    if a.is_linked() && !again { let _ = a.follow() } else if again || a.tree is .Some(_) { a.open() }
+}
+
+priv fn App.mouse_doc(mut a: App, kind: MouseKind, row: u64) {
+    let i = a.docs.len() - 1
+    let height = a.doc_height()
+    if !(kind is .Click) {
+        a.docs[i].scroll(if kind is .ScrollDown { WHEEL } else { 0 - WHEEL }, height)
+        return
+    }
+    a.focus = .Doc
+    let at = a.docs[i].top + row
+    if at >= a.docs[i].rows.len() { return }
+    a.docs[i].go(at, height)
+    if a.on_file_row() { a.open() }
+}

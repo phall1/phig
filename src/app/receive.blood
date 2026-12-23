@@ -1,0 +1,181 @@
+/// Git's answers.
+namespace phig.app
+
+pub fn App.receive(mut a: App, move done: Done) {
+    if a.tickets[done.slot.index()] != done.ticket { return }
+    let slot = done.slot
+    match move done.result {
+        .Ok(loaded) => a.accept_loaded(slot, move loaded)
+        .Err(failure) => a.accept_failure(slot, move failure)
+    }
+    a.settle()
+}
+
+priv fn loaded_feed() -> Feed { Feed { loading: false, loaded: true } }
+
+priv fn App.accept_loaded(mut a: App, slot: Slot, move loaded: phig.git.Loaded) {
+    if slot is .Doc {
+        a.accept_doc(move loaded)
+        return
+    }
+    match move loaded {
+        .History { commits, more } => a.accept_history(move commits, more)
+        .Refs { refs } => {
+            let kept = if a.refs.cursor.at < a.refs.refs.len() { a.refs.refs[a.refs.cursor.at].full.clone() } else { phig.domain.Path.of([]) }
+            a.refs.refs = refs
+            a.refs.feed = loaded_feed()
+            if a.refs.refs.find_index({ r => r.full == kept }) is .Some(i) { a.refs.cursor.at = i }
+            a.refill_picker()
+        }
+        .Status { status } => a.accept_status(move status)
+        .Tree { entries } => a.accept_tree(move entries)
+        .Stashes { stashes } => {
+            a.stashes.stashes = stashes
+            a.stashes.feed = loaded_feed()
+        }
+        _ => {}
+    }
+}
+
+/// Refs that arrive while someone is already choosing one join the open picker.
+priv fn App.refill_picker(mut a: App) {
+    match move std.mem.replace(mut a.overlay, .None) {
+        .Picker { picker } => {
+            let p = picker
+            if p.kind is .CompareWith { a.fill_picker(mut p) }
+            a.overlay = .Picker { picker: move p }
+        }
+        .Help { top } => { a.overlay = .Help { top } }
+        .Search { draft, before } => { a.overlay = .Search { draft, before } }
+        .None => {}
+    }
+}
+
+priv fn App.accept_doc(mut a: App, move loaded: phig.git.Loaded) {
+    match move std.mem.replace(mut a.next, .None) {
+        .Some(next) => {
+            let d = next
+            d.fill(move loaded)
+            if !a.docs.is_empty() { a.docs.truncate(a.docs.len() - 1) }
+            a.docs.push(move d)
+            a.tree = .None
+        }
+        .None => {
+            if a.docs.is_empty() { return }
+            let i = a.docs.len() - 1
+            a.docs[i].fill(move loaded)
+        }
+    }
+}
+
+priv fn App.accept_history(mut a: App, move commits: Vec<phig.domain.Commit>, more: bool) {
+    let first = !a.history.feed.loaded
+    let from = a.history_rows()
+    if a.history.skip == 0 {
+        let kept = a.kept_commit()
+        a.history.commits = commits
+        a.history.graph.clear()
+        a.history.graph.push(a.history.commits)
+        a.rest_on(kept, first)
+    } else {
+        a.history.graph.push(commits)
+        a.history.commits.append_move(move commits)
+    }
+    a.history.more = more
+    a.history.feed = loaded_feed()
+    a.resume_search(from)
+}
+
+priv fn App.kept_commit(a: App) -> Option<phig.domain.Oid> {
+    match a.commit_at(a.history.cursor.at) { .Some(i) => .Some(a.history.commits[i].id), .None => .None }
+}
+
+/// The cursor follows its commit; a first load starts on the newest one.
+priv fn App.rest_on(mut a: App, kept: Option<phig.domain.Oid>, first: bool) {
+    let offset: u64 = if a.work() > 0 { 1 } else { 0 }
+    if kept is .Some(id) {
+        if a.history.commits.find_index({ c => c.id == id }) is .Some(i) { a.history.cursor.at = i + offset }
+        return
+    }
+    if first { a.history.cursor.at = offset }
+}
+
+/// The uncommitted-changes row may appear or vanish above the cursor, which stays on its commit.
+priv fn App.accept_status(mut a: App, move status: phig.domain.Status) {
+    let kept = a.kept_commit()
+    let path: Option<phig.domain.Path> = match a.changes.status {
+        .Some(s) => if a.changes.cursor.at < s.entries.len() { .Some(s.entries[a.changes.cursor.at].path.clone()) } else { .None }
+        .None => .None
+    }
+    let moved = status.oid is .Some(id) && a.repo.head is .Some(old) && id != old
+    let switched = !(status.oid is .None) && status.branch != a.repo.branch
+    if path is .Some(p) && status.entries.find_index({ e => e.path == p }) is .Some(i) { a.changes.cursor.at = i }
+    if status.oid is .Some(id) { a.repo.head = .Some(id) }
+    a.repo.branch = status.branch.clone()
+    a.changes.status = .Some(status)
+    a.changes.feed = loaded_feed()
+    if kept is .Some(_) { a.rest_on(kept, false) }
+    if moved || switched { a.reload_moved() }
+}
+
+/// HEAD moved under us: a commit, a checkout or a rebase in another terminal.
+priv fn App.reload_moved(mut a: App) {
+    if a.history.feed.loaded { a.load_history() }
+    if a.refs.feed.loaded { a.load_tab(.Refs, true) }
+}
+
+priv fn App.accept_tree(mut a: App, move entries: Vec<phig.domain.TreeEntry>) {
+    let kept: Option<phig.domain.Path> = if a.files.came_from is .Some(p) { .Some(p.clone()) } else if a.files.cursor.at < a.files.entries.len() { .Some(a.files.entries[a.files.cursor.at].path.clone()) } else { .None }
+    a.files.entries = entries
+    a.files.entries.sort_by { x, y => entry_order(x, y) }
+    a.files.feed = loaded_feed()
+    a.files.came_from = .None
+    if kept is .Some(k) && a.files.entries.find_index({ e => e.path == k }) is .Some(i) { a.files.cursor.at = i }
+}
+
+/// Directories first, then names without regard to ASCII case.
+priv fn entry_order(x: phig.domain.TreeEntry, y: phig.domain.TreeEntry) -> Ordering {
+    let dx = x.kind is .Tree
+    let dy = y.kind is .Tree
+    if dx != dy { return if dx { .Less } else { .Greater } }
+    let n = std.num.min(x.path.bytes.len(), y.path.bytes.len())
+    for i in 0..n {
+        let c = std.text.ascii_lower(x.path.bytes[i]).cmp(std.text.ascii_lower(y.path.bytes[i]))
+        if !(c is .Equal) { return c }
+    }
+    x.path.bytes.len().cmp(y.path.bytes.len())
+}
+
+priv fn App.accept_failure(mut a: App, slot: Slot, move failure: phig.git.Failure) {
+    if failure.kind is .Cancelled { return }
+    if slot is .Doc {
+        a.fail_doc(move failure)
+        return
+    }
+    let feed = Feed { loading: false, loaded: false, failure: .Some(failure) }
+    match slot {
+        .History => {
+            a.history.feed = feed
+            a.search.waiting = 0
+        }
+        .Refs => { a.refs.feed = feed }
+        .Status => { a.changes.feed = feed }
+        .Tree => { a.files.feed = feed }
+        .Stashes => { a.stashes.feed = feed }
+        .Doc => {}
+    }
+}
+
+priv fn App.fail_doc(mut a: App, move failure: phig.git.Failure) {
+    if a.docs.is_empty() { return }
+    match move std.mem.replace(mut a.next, .None) {
+        .Some(next) => {
+            a.docs.truncate(a.docs.len() - 1)
+            a.docs.push(move next)
+        }
+        .None => {}
+    }
+    let i = a.docs.len() - 1
+    a.docs[i].loading = false
+    a.docs[i].failure = .Some(failure)
+}

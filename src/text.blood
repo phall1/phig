@@ -95,3 +95,26 @@ pub fn age(now: i64, then: i64) -> str {
     if days < 365 { return "${days / 30}mo" }
     "${days / 365}y"
 }
+
+/// Where `needle` first occurs in `hay` from byte `from`, ignoring ASCII case.
+pub fn find_fold(hay: [u8], needle: [u8], from: u64) -> Option<u64> {
+    let n = needle.len()
+    if n == 0 || hay.len() < n { return .None }
+    let first = std.text.ascii_lower(needle[0])
+    let last = hay.len() - n
+    let i = from
+    while i <= last {
+        if std.text.ascii_lower(hay[i]) == first && matches_fold(hay, needle, i) { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn matches_fold(hay: [u8], needle: [u8], at: u64) -> bool {
+    for k in 1..needle.len() {
+        if std.text.ascii_lower(hay[at + k]) != std.text.ascii_lower(needle[k]) { return false }
+    }
+    true
+}
+
+pub fn contains_fold(hay: str, needle: str) -> bool { find_fold(std.bytes.of_str(hay), std.bytes.of_str(needle), 0) is .Some(_) }

@@ -1,0 +1,51 @@
+/// The changed-file tree standing in for the list.
+namespace phig.app
+
+/// Runs `f` on the open tree; false without one.
+pub fn App.with_tree(mut a: App, f: (mut phig.filetree.FileTree) -> bool) -> bool {
+    match move std.mem.replace(mut a.tree, .None) {
+        .Some(tree) => {
+            let t = tree
+            let answer = f(mut t)
+            a.tree = .Some(t)
+            answer
+        }
+        .None => false
+    }
+}
+
+pub fn App.toggle_tree(mut a: App) {
+    if a.tree is .Some(_) {
+        a.tree = .None
+        a.focus = .Doc
+        return
+    }
+    let i = a.docs.len() - 1
+    if !a.docs[i].has_diff() {
+        a.notice = "No changed files here"
+        return
+    }
+    let t = phig.filetree.FileTree.build(a.docs[i].diff)
+    if a.docs[i].file_at(a.docs[i].cursor) is .Some(f) { t.reveal(f) }
+    a.tree = .Some(t)
+    a.full = false
+    a.focus = .List
+}
+
+/// Beside the tree, the document shows the file the tree is on.
+pub fn App.follow_tree(mut a: App) {
+    if a.docs.is_empty() { return }
+    let file: Option<u32> = match a.tree { .Some(t) => t.file(), .None => .None }
+    if file is .Some(f) {
+        let height = a.doc_height()
+        let i = a.docs.len() - 1
+        a.docs[i].go_file(f, height)
+    }
+}
+
+pub fn App.open_in_tree(mut a: App) {
+    if a.with_tree({ mut t => t.toggle() }) { return }
+    a.follow_tree()
+    if a.cols < phig.layout.SIDE_BY_SIDE_COLS { a.tree = .None }
+    a.focus = .Doc
+}

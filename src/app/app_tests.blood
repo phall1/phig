@@ -1,0 +1,267 @@
+namespace phig.app
+
+priv fn test_id(n: u64) -> phig.domain.Oid {
+    let id = phig.domain.Oid { len: 20, raw: [0; 32] }
+    id.raw[0] = 0xab
+    id.raw[18] = (n / 256 % 256).to_u8()
+    id.raw[19] = (n % 256).to_u8()
+    id
+}
+
+priv fn who(name: str) -> phig.domain.Signature { phig.domain.Signature { name: name.clone(), email: "a@example.com", time: 1_700_000_000, zone: "+0000" } }
+
+priv fn test_commit(n: u64, subject: str) -> phig.domain.Commit {
+    phig.domain.Commit { id: test_id(n), parents: [test_id(n + 1)], author: who("Ada"), committer: who("Ada"), decorations: [], subject: subject.clone(), body: "" }
+}
+
+priv fn test_commits(from: u64, count: u64) -> Vec<phig.domain.Commit> {
+    let out: Vec<phig.domain.Commit> = []
+    for n in from..from + count { out.push(test_commit(n, "change $n")) }
+    out
+}
+
+priv fn test_app(cols: u64, rows: u64) -> App {
+    let repo = phig.domain.Repository { root: phig.domain.Path.of(b"/r"), git_dir: phig.domain.Path.of(b"/r/.git"), bare: false, format: .Sha1, git_version: "2.50.0", head: .Some(test_id(0)), branch: .Some("main") }
+    let bindings = phig.keys.Bindings.build(phig.actions.commands(), []) catch { phig.keys.BadBinding { .. } => phig.keys.Bindings { by_key: Map.new() } }
+    let a = App.new(move repo, Options {}, move bindings)
+    a.resize(cols, rows)
+    a
+}
+
+priv fn started(cols: u64, rows: u64) -> App {
+    let a = test_app(cols, rows)
+    a.start(.History { range: head_range("HEAD"), label: "" })
+    let _ = a.take_jobs()
+    a
+}
+
+/// Answers the newest request in `slot`.
+priv fn answer(mut a: App, slot: Slot, move loaded: phig.git.Loaded) {
+    a.receive(Done { slot, ticket: a.tickets[slot.index()], result: .Ok(loaded) })
+}
+
+priv fn dirty(paths: [str]) -> phig.domain.Status {
+    let entries: Vec<phig.domain.StatusEntry> = []
+    for p in paths {
+        entries.push(phig.domain.StatusEntry {
+            index: '.', worktree: 'M', path: phig.domain.Path.of(std.bytes.of_str(p)), original: .None, submodule: "N...", head_mode: .None, index_mode: .None
+            worktree_mode: .None, head_oid: .None, index_oid: .None, conflict: .None
+        })
+    }
+    phig.domain.Status { branch: .Some("main"), oid: .Some(test_id(0)), upstream: .None, ahead: 0, behind: 0, entries }
+}
+
+test "a start asks for status and history and opens nothing" {
+    let a = test_app(160, 40)
+    a.start(.History { range: head_range("HEAD"), label: "" })
+    let jobs = a.take_jobs()
+    assert jobs.len() == 2
+    assert jobs[0].slot == Slot.Status && jobs[1].slot == Slot.History
+    assert a.docs.is_empty()
+    let l = a.layout()
+    assert l.list.w == 160 && l.doc.w == 0
+    assert a.take_jobs().is_empty()
+}
+
+test "moving through the list never opens a document" {
+    let a = started(160, 40)
+    answer(mut a, .History, .History { commits: test_commits(0, 60), more: false })
+    for _ in 0..10 { a.act(.Down) }
+    a.act(.PageDown)
+    a.act(.NextCommit)
+    assert a.docs.is_empty()
+    assert a.take_jobs().is_empty()
+    assert a.history.cursor.at == 47
+}
+
+test "enter opens the commit under the cursor beside the list" {
+    let a = started(160, 40)
+    answer(mut a, .History, .History { commits: test_commits(0, 9), more: false })
+    a.act(.Down)
+    a.act(.Open)
+    assert a.docs.len() == 1 && a.focus is .Doc
+    assert a.layout().list.w > 0 && a.layout().doc.w > 0
+    assert a.docs[0].commit is .Some(c) && c.subject == "change 1"
+    let jobs = a.take_jobs()
+    assert jobs.len() == 1 && jobs[0].slot == Slot.Doc
+    a.act(.Back)
+    assert a.docs.is_empty() && a.focus is .List && a.history.cursor.at == 1
+}
+
+test "a narrow screen shows the document instead of the list" {
+    let a = started(80, 24)
+    answer(mut a, .History, .History { commits: test_commits(0, 9), more: false })
+    a.act(.Open)
+    assert a.layout().list.w == 0 && a.layout().doc.w == 80
+    a.act(.SwitchPane)
+    assert a.layout().list.w == 80 && a.layout().doc.w == 0
+}
+
+test "uncommitted changes take the first row and the cursor stays on its commit" {
+    let a = started(120, 30)
+    answer(mut a, .History, .History { commits: test_commits(0, 9), more: false })
+    assert a.history.cursor.at == 0
+    answer(mut a, .Status, .Status { status: dirty(["a.txt", "b.txt"]) })
+    assert a.history_rows() == 10 && a.work() == 2
+    assert a.commit_at(a.history.cursor.at) is .Some(i) && i == 0
+    a.act(.Up)
+    assert a.commit_at(a.history.cursor.at) is .None
+    a.act(.Open)
+    assert a.docs[0].subject is .Working { path, .. } && path is .None
+    a.act(.Back)
+    answer(mut a, .Status, .Status { status: dirty([]) })
+    assert a.history_rows() == 9
+}
+
+test "the newest commit is current whichever answer comes first" {
+    let a = started(120, 30)
+    answer(mut a, .Status, .Status { status: dirty(["a.txt"]) })
+    answer(mut a, .History, .History { commits: test_commits(0, 9), more: false })
+    assert a.commit_at(a.history.cursor.at) is .Some(i) && i == 0
+}
+
+test "stepping replaces the open commit only when the next one arrives" {
+    let a = started(160, 40)
+    answer(mut a, .History, .History { commits: test_commits(0, 9), more: false })
+    a.act(.Open)
+    a.act(.NextCommit)
+    assert a.history.cursor.at == 1 && a.docs.len() == 1
+    assert a.docs[0].subject is .Commit { rev, .. } && rev == test_id(0).hex()
+    let detail = phig.domain.CommitDetail { commit: test_commit(1, "change 1"), diff: phig.domain.Diff.empty(), parent: .None }
+    answer(mut a, .Doc, .Commit { detail })
+    assert a.docs.len() == 1 && a.next is .None
+    assert a.docs[0].subject is .Commit { rev, .. } && rev == test_id(1).hex()
+    assert a.focus is .Doc
+}
+
+test "an answer to an older request changes nothing" {
+    let a = started(120, 30)
+    let old = a.tickets[Slot.History.index()]
+    a.load_history()
+    a.receive(Done { slot: .History, ticket: old, result: .Ok(.History { commits: test_commits(0, 5), more: false }) })
+    assert a.history.commits.is_empty() && a.history.feed.loading
+}
+
+test "the next page is asked for before the end and appended" {
+    let a = started(120, 20)
+    answer(mut a, .History, .History { commits: test_commits(0, 100), more: true })
+    assert a.take_jobs().is_empty()
+    a.act(.Last)
+    let jobs = a.take_jobs()
+    assert jobs.len() == 1
+    assert jobs[0].query is .History { skip, .. } && skip == 100
+    answer(mut a, .History, .History { commits: test_commits(100, 50), more: false })
+    assert a.history.commits.len() == 150 && a.history.cursor.at == 99
+}
+
+test "search jumps while typing, returns on escape and continues with n" {
+    let a = started(120, 20)
+    let commits = test_commits(0, 30)
+    commits[12].subject = "Fix the Widget"
+    commits[20].subject = "widget again"
+    answer(mut a, .History, .History { commits, more: false })
+    a.act(.Search)
+    for c in std.bytes.of_str("widget") { a.press(phig.keys.Key { code: c.to_u32() }) }
+    assert a.history.cursor.at == 12
+    a.press(phig.keys.Key { code: terminal.KEY_ENTER })
+    a.act(.NextMatch)
+    assert a.history.cursor.at == 20
+    a.act(.NextMatch)
+    assert a.history.cursor.at == 12
+    a.act(.Search)
+    a.press(phig.keys.Key { code: 'z' })
+    assert a.search.missed
+    a.press(phig.keys.Key { code: terminal.KEY_ESCAPE })
+    assert a.history.cursor.at == 12 && a.search.query.is_empty() && a.overlay is .None
+}
+
+test "a search past the loaded history keeps loading until it hits" {
+    let a = started(120, 20)
+    answer(mut a, .History, .History { commits: test_commits(0, 100), more: true })
+    a.act(.Search)
+    for c in std.bytes.of_str("needle") { a.press(phig.keys.Key { code: c.to_u32() }) }
+    a.press(phig.keys.Key { code: terminal.KEY_ENTER })
+    assert a.search.waiting == 1 && a.take_jobs().len() == 1
+    let page = test_commits(100, 60)
+    page[40].subject = "a needle"
+    answer(mut a, .History, .History { commits: page, more: true })
+    assert a.history.cursor.at == 140 && a.search.waiting == 0
+}
+
+test "opening a branch shows its history and escape restores the old one at once" {
+    let a = started(120, 30)
+    answer(mut a, .History, .History { commits: test_commits(0, 9), more: false })
+    a.act(.Down)
+    a.act(.ViewRefs)
+    let r = phig.domain.Ref { full: phig.domain.Path.of(b"refs/heads/dev"), short: phig.domain.Path.of(b"dev"), kind: .Local, target: test_id(3), peeled: .None, upstream: .None, subject: "", time: .None, is_head: false }
+    answer(mut a, .Refs, .Refs { refs: [r] })
+    a.act(.Open)
+    assert a.tab is .History && a.history.label == "dev" && a.history.commits.is_empty()
+    answer(mut a, .History, .History { commits: test_commits(3, 2), more: false })
+    a.act(.Back)
+    assert a.tab is .Refs
+    a.act(.ViewHistory)
+    assert a.history.commits.len() == 9 && a.history.cursor.at == 1
+}
+
+test "marking then comparing uses the mark as the base" {
+    let a = started(120, 30)
+    answer(mut a, .History, .History { commits: test_commits(0, 9), more: false })
+    a.act(.Last)
+    a.act(.Mark)
+    a.act(.First)
+    a.act(.Compare)
+    assert a.docs[0].subject is .Compare { base, head, .. } && base == test_id(8).hex() && head == test_id(0).hex()
+    assert a.marked is .None
+}
+
+test "HEAD moving in another terminal reloads the history" {
+    let a = started(120, 30)
+    answer(mut a, .History, .History { commits: test_commits(1, 9), more: false })
+    let s = dirty([])
+    s.oid = .Some(test_id(77))
+    answer(mut a, .Status, .Status { status: s })
+    let jobs = a.take_jobs()
+    assert jobs.len() == 1 && jobs[0].slot == Slot.History
+}
+
+test "q goes back from a document and quits from the list" {
+    let a = started(120, 30)
+    answer(mut a, .History, .History { commits: test_commits(0, 9), more: false })
+    a.act(.Open)
+    a.act(.Quit)
+    assert a.docs.is_empty() && a.exit is .None
+    a.act(.Quit)
+    assert a.exit is .Quit
+}
+
+test "choosing a commit accepts it and escape cancels" {
+    let a = test_app(120, 30)
+    a.select = .Some(.Commit)
+    a.start(.History { range: head_range("HEAD"), label: "" })
+    assert a.take_jobs().len() == 1
+    a.act(.Open)
+    assert a.exit is .None
+    answer(mut a, .History, .History { commits: test_commits(0, 9), more: false })
+    a.act(.Open)
+    assert a.exit is .Accepted
+}
+
+test "any order of actions at any size leaves the cursors in range" (seed: u64) {
+    let actions = phig.actions.commands()
+    let a = started(20 + seed * 37 % 180, 3 + seed * 11 % 50)
+    answer(mut a, .History, .History { commits: test_commits(0, 40), more: false })
+    answer(mut a, .Status, .Status { status: dirty(["a", "b/c", "d"]) })
+    let x = seed * 2_654_435 + 12_345
+    for _ in 0..600 {
+        x = (x * 1_103_515 + 12_345) % 2_147_483_648
+        a.act(actions[x / 7 % actions.len()].action)
+        if x % 5 == 0 { a.press(phig.keys.Key { code: terminal.KEY_ESCAPE }) }
+        if x % 11 == 0 { a.resize(x % 200, x / 200 % 60) }
+        if x % 3 == 0 { answer(mut a, .Doc, .Commit { detail: phig.domain.CommitDetail { commit: test_commit(x % 40, "s"), diff: phig.domain.Diff.empty(), parent: .None } }) }
+        a.exit = .None
+        let rows = a.list_rows()
+        assert rows == 0 || a.list_cursor().at < rows
+        assert a.list_cursor().top <= a.list_cursor().at
+    }
+}
