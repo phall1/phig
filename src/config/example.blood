@@ -1,0 +1,54 @@
+/// The distributed example configuration, kept identical to assets/config.example.toml.
+namespace phig.config.example
+
+pub const CONTENT: str = """
+# phig configuration. Every setting is shown with its default.
+version = 1
+
+[ui]
+preview = true             # accepted for old files; phig never opens a diff by itself
+alternate_screen = true
+mouse = true
+date = "relative"          # relative, local, iso or unix
+color = "auto"             # auto, always or never
+glyphs = "auto"            # auto, unicode or ascii
+clipboard = true           # y copies the current commit ID or path
+syntax = true              # colour source files and patches
+
+[diff]
+context = 3
+algorithm = "histogram"    # myers, minimal, patience or histogram
+whitespace = "show"        # show, ignore-all, ignore-space-change or ignore-eol
+view = "unified"           # unified or split
+wrap = true
+
+[compare]
+mode = "merge-base"        # merge-base or exact
+# preferred_base = "main"
+
+[limits]
+history_page = 256
+patch_bytes = 16777216
+blob_bytes = 8388608
+snapshot_items = 256
+
+[theme]
+# A colour name or #rrggbb; "" keeps the built-in choice.
+accent = ""
+muted = ""
+added = ""
+removed = ""
+warning = ""
+error = ""
+selection_fg = ""
+selection_bg = ""
+# Up to 16 colours for commit graph lanes; empty keeps the built-in list.
+graph_lanes = []
+
+# Keys name semantic actions, so remaps survive layout changes.
+[keys]
+# open = "enter"
+# quit = "q"
+# view-refs = "r"
+
+"""
