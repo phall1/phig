@@ -8,8 +8,11 @@ pub fn App.receive(mut a: App, move done: Done) {
         .Ok(loaded) => a.accept_loaded(slot, move loaded)
         .Err(failure) => a.accept_failure(slot, move failure)
     }
+    if a.notice == RELOADING && !a.busy() { a.notice = "" }
     a.settle()
 }
+
+priv const RELOADING: str = "Reloading"
 
 priv fn loaded_feed() -> Feed { Feed { loading: false, loaded: true } }
 

@@ -17,6 +17,7 @@ priv fn ensure_source_spans(mut d: Doc) {
 // Folds
 
 priv fn source_spans(d: Doc) -> Vec<TextSpan> {
+    if d.blob is .Some(b) && b.binary == .Some(true) { return [] }
     let out: Vec<TextSpan> = []
     match d.blob {
         .Some(blob) => {

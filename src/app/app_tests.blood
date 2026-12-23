@@ -1012,3 +1012,21 @@ test "prepare finds a known commit by parsing the object id once" {
     let .Some(known) = next.commit else { assert false; return }
     assert known.id == test_id(2)
 }
+
+test "a reload says so only until the answer arrives" {
+    let a = started(120, 30)
+    answer(mut a, .History, .History { commits: test_commits(0, 9), more: false })
+    a.act(.Refresh)
+    assert a.notice == "Reloading"
+    answer(mut a, .History, .History { commits: test_commits(0, 9), more: false })
+    assert a.notice == ""
+}
+
+test "tabs with nothing to ask Git about are empty, not errors" {
+    let a = test_app(120, 30)
+    a.repo.head = .None
+    a.show_tab(.Files)
+    a.repo.bare = true
+    a.show_tab(.Stashes)
+    assert a.take_jobs().is_empty() && a.files.feed.loaded && a.stashes.feed.loaded
+}

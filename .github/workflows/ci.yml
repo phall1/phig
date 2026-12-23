@@ -17,11 +17,14 @@ concurrency:
 
 jobs:
   check:
-    name: Check (${{ matrix.os }})
+    # The main ruleset requires these names.
+    name: Test (${{ matrix.name }})
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15]
+        include:
+          - { name: ubuntu-latest, os: ubuntu-24.04 }
+          - { name: macos-latest, os: macos-15 }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4

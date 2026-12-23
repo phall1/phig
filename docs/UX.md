@@ -324,7 +324,8 @@ and at most 12 choices. Smaller terminals get a full-screen picker.
 - Printable keys edit the query; `Backspace` deletes; `Ctrl+U` clears;
   `Ctrl+W` deletes the last word; paste inserts.
 - `Down` and `Tab` move down; `Up` and `Shift-Tab` move up; `Ctrl+N`/`Ctrl+J`
-  and `Ctrl+P`/`Ctrl+K` do the same; `PageDown`/`PageUp` move ten rows.
+  and `Ctrl+P`/`Ctrl+K` do the same; `PageDown`/`PageUp` move ten rows. Terminals without
+  the Kitty keyboard protocol send `Ctrl+J` as `Enter`; use `Ctrl+N` there.
 - The mouse wheel scrolls the list; clicking a row chooses it.
 - `Esc` closes without changing the view.
 

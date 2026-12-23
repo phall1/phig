@@ -96,6 +96,11 @@ pub fn App.load_more(mut a: App) {
 }
 
 pub fn App.load_files(mut a: App) {
+    // Before the first commit there is no tree to read.
+    if a.repo.head is .None && a.history.commits.is_empty() && a.files.rev == "HEAD" {
+        a.files.feed = loaded_feed()
+        return
+    }
     a.files.feed.loading = true
     a.want(.Tree, .Tree { rev: a.files.rev.clone(), path: a.files.dir.clone() })
 }
@@ -114,8 +119,11 @@ pub fn App.load_tab(mut a: App, tab: Tab, again: bool) {
         }
         .Files => if again || !(a.files.feed.loaded || a.files.feed.loading) { a.load_files() }
         .Stashes => if again || !(a.stashes.feed.loaded || a.stashes.feed.loading) {
-            a.stashes.feed.loading = true
-            a.want(.Stashes, .Stashes)
+            // Git refuses to list stashes without a working tree, where none can be made.
+            if a.repo.bare { a.stashes.feed = loaded_feed() } else {
+                a.stashes.feed.loading = true
+                a.want(.Stashes, .Stashes)
+            }
         }
     }
 }

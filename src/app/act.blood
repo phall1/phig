@@ -411,7 +411,7 @@ pub fn App.refresh(mut a: App) {
         .Some(next) => a.want(.Doc, next.query(a.paths)),
         .None => if !a.docs.is_empty() { a.want(.Doc, a.docs[a.docs.len() - 1].query(a.paths)) }
     }
-    a.notice = "Reloading"
+    a.notice = RELOADING.clone()
 }
 
 /// The terminal has our attention again: the working tree may have changed meanwhile.
