@@ -1,5 +1,95 @@
 /// Syntax tones for source and patch lines.
 namespace phig.highlight
 
+priv fn starts_ci(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() { return false }
+    let head: view str = s[..prefix.len()]
+    head.eq_ignore_ascii_case(prefix)
+}
+
+priv fn starts_script_name(name: str) -> bool {
+    starts_ci(name, "Dockerfile.") || starts_ci(name, "Containerfile.")
+}
+
+priv fn shell_rc_name(name: str) -> bool {
+    name.eq_ignore_ascii_case(".bashrc") || name.eq_ignore_ascii_case(".bash_profile")
+        || name.eq_ignore_ascii_case(".bash_login") || name.eq_ignore_ascii_case(".bash_logout")
+        || name.eq_ignore_ascii_case(".profile") || name.eq_ignore_ascii_case(".zshrc")
+        || name.eq_ignore_ascii_case(".zprofile") || name.eq_ignore_ascii_case(".zshenv")
+        || name.eq_ignore_ascii_case(".zlogin") || name.eq_ignore_ascii_case(".zlogout")
+        || name.eq_ignore_ascii_case(".kshrc")
+}
+
+/// The extension of `base` (lowercase comparison, no dot), or empty when it has none.
+priv fn extension(base: str) -> view str {
+    let at = base.len()
+    let found = false
+    while at > 1 {
+        at -= 1
+        if base.byte(at) == '.' {
+            found = true
+            break
+        }
+    }
+    if !found || at + 1 >= base.len() { return "" }
+    let ext: view str = base[at + 1..]
+    ext
+}
+
+priv fn language_of_extension(ext: view str) -> str {
+    if ext.eq_ignore_ascii_case("blood") { return "blood" }
+    if ext.eq_ignore_ascii_case("rs") { return "rust" }
+    if ext.eq_ignore_ascii_case("tsx") { return "tsx" }
+    if ext.eq_ignore_ascii_case("jsx") { return "jsx" }
+    if ext.eq_ignore_ascii_case("ts") || ext.eq_ignore_ascii_case("mts") || ext.eq_ignore_ascii_case("cts") { return "ts" }
+    if ext.eq_ignore_ascii_case("js") || ext.eq_ignore_ascii_case("mjs") || ext.eq_ignore_ascii_case("cjs") { return "js" }
+    if ext.eq_ignore_ascii_case("py") || ext.eq_ignore_ascii_case("py3")
+        || ext.eq_ignore_ascii_case("pyi") || ext.eq_ignore_ascii_case("pyw") { return "python" }
+    if ext.eq_ignore_ascii_case("sh") || ext.eq_ignore_ascii_case("bash")
+        || ext.eq_ignore_ascii_case("zsh") || ext.eq_ignore_ascii_case("ksh")
+        || ext.eq_ignore_ascii_case("fish") { return "shell" }
+    if ext.eq_ignore_ascii_case("json") || ext.eq_ignore_ascii_case("jsonc")
+        || ext.eq_ignore_ascii_case("json5") { return "json" }
+    if c_extension(ext) { return "c" }
+    if sql_extension(ext) { return "sql" }
+    if ext.eq_ignore_ascii_case("diff") || ext.eq_ignore_ascii_case("patch")
+        || ext.eq_ignore_ascii_case("udiff") { return "diff" }
+    ""
+}
+
+priv fn c_extension(ext: view str) -> bool {
+    ext.eq_ignore_ascii_case("c") || ext.eq_ignore_ascii_case("h")
+        || ext.eq_ignore_ascii_case("m") || ext.eq_ignore_ascii_case("mm")
+        || ext.eq_ignore_ascii_case("cc") || ext.eq_ignore_ascii_case("cpp")
+        || ext.eq_ignore_ascii_case("cxx") || ext.eq_ignore_ascii_case("c++")
+        || ext.eq_ignore_ascii_case("hpp") || ext.eq_ignore_ascii_case("hxx")
+        || ext.eq_ignore_ascii_case("objc") || ext.eq_ignore_ascii_case("obj-c")
+}
+
+priv fn sql_extension(ext: view str) -> bool {
+    ext.eq_ignore_ascii_case("sql") || ext.eq_ignore_ascii_case("tsql")
+        || ext.eq_ignore_ascii_case("mysql") || ext.eq_ignore_ascii_case("plsql")
+        || ext.eq_ignore_ascii_case("sqlite") || ext.eq_ignore_ascii_case("sqlite3")
+        || ext.eq_ignore_ascii_case("postgres") || ext.eq_ignore_ascii_case("postgresql")
+}
+
 /// The language `pkg/syntax` should use for a file name; empty when it knows none.
-pub fn language(path: str) -> str { "" }
+pub fn language(path: str) -> str {
+    let n = path.len()
+    if n == 0 { return "" }
+    let start: u64 = 0
+    let i = n
+    while i > 0 {
+        i -= 1
+        if path.byte(i) == '/' {
+            start = i + 1
+            break
+        }
+    }
+    let base: view str = path[start..n]
+    if base.len() == 0 { return "" }
+    if base.eq_ignore_ascii_case("Dockerfile") || base.eq_ignore_ascii_case("Containerfile")
+        || starts_script_name(base) { return "shell" }
+    if shell_rc_name(base) { return "shell" }
+    language_of_extension(extension(base))
+}

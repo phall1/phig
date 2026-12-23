@@ -1,4 +1,2380 @@
 /// Commits, comparisons, changes, files and blames.
 namespace phig.view.document
 
-pub fn draw(mut g: terminal.Grid, d: phig.doc.Doc, a: phig.app.App, s: phig.view.paint.Scene, r: phig.layout.Rect, focused: bool) {}
+priv const NO_ROW: u64 = 0xffff_ffff_ffff_ffffu64
+priv const SOURCE_REGION: u64 = 0xffff_ffff_ffff_ff00u64
+priv const BLAME_REGION: u64 = 0xffff_ffff_ffff_ff01u64
+priv const LOOKBACK: u64 = 256
+priv const PAIR_RUN_CAP: u64 = 400
+priv const BAR_CELLS: u64 = 10
+
+priv const WEEKDAYS: [str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+priv const MONTHS: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+priv const SIZE_UNITS: [str; 5] = ["KB", "MB", "GB", "TB", "PB"]
+
+/// Per-frame syntax cursors: `old` and `new` walk a hunk side by side, `src` walks a file or
+/// blame. Each keeps one reusable span buffer so a frame does not allocate per token.
+struct SideState {
+    lexer: syntax.Lexer
+    spans: Vec<syntax.Span>
+    lang: str
+    group: u64
+    last: u64
+    cached: u64
+}
+
+struct Highlighter {
+    old: SideState
+    new: SideState
+    src: SideState
+}
+
+priv fn side_state() -> SideState {
+    SideState {
+        lexer: syntax.start("")
+        spans: Vec.with_capacity<syntax.Span>(64)
+        lang: ""
+        group: NO_ROW
+        last: NO_ROW
+        cached: NO_ROW
+    }
+}
+
+priv fn highlighter() -> Highlighter {
+    Highlighter { old: side_state(), new: side_state(), src: side_state() }
+}
+
+priv fn bg_default(c: terminal.Color) -> bool { c is .Default }
+
+priv fn on(style: terminal.Style, bg: terminal.Color) -> terminal.Style {
+    phig.view.paint.on(style, bg)
+}
+
+priv fn add_bold_underline(style: terminal.Style) -> terminal.Style {
+    terminal.Style {
+        fg: style.fg
+        bg: style.bg
+        attr: terminal.Attr { bits: style.attr.bits | terminal.ATTR_BOLD.bits | terminal.ATTR_UNDERLINE.bits }
+    }
+}
+
+priv fn underlines(style: terminal.Style) -> terminal.Style {
+    terminal.Style {
+        fg: style.fg
+        bg: style.bg
+        attr: terminal.Attr { bits: style.attr.bits | terminal.ATTR_UNDERLINE.bits }
+    }
+}
+
+priv fn overlay_found(base: terminal.Style, found: terminal.Style) -> terminal.Style {
+    terminal.Style {
+        fg: if found.fg is .Default { base.fg } else { found.fg }
+        bg: if found.bg is .Default { base.bg } else { found.bg }
+        attr: if found.attr.bits == 0 { base.attr } else { found.attr }
+    }
+}
+
+priv fn glyph_text(c: u32) -> str { std.text.from_scalar(c) }
+priv fn arrow_text(t: phig.theme.Theme) -> str { glyph_text(t.glyphs.arrow) }
+
+priv fn fill_bg(mut g: terminal.Grid, x: u64, y: u64, w: u64, bg: terminal.Color) {
+    if w == 0 || bg_default(bg) { return }
+    terminal.clear_rect(mut g, terminal.rect(x, y, w, 1), terminal.Style { fg: .Default, bg, attr: terminal.ATTR_NONE })
+}
+
+priv fn clear_row(mut g: terminal.Grid, r: phig.layout.Rect, y: u64) {
+    terminal.clear_rect(mut g, terminal.rect(r.x, y, r.w, 1), terminal.default_style())
+}
+
+priv fn put_blank(mut g: terminal.Grid, x: u64, y: u64, n: u64, style: terminal.Style) {
+    for i in 0..n { terminal.put_char(mut g, x + i, y, std.text.Char(32), style) }
+}
+
+priv fn put_number(mut g: terminal.Grid, x: u64, y: u64, width: u64, value: u64, style: terminal.Style) {
+    if value == 0 {
+        put_blank(mut g, x, y, width, style)
+    } else {
+        let _ = terminal.put_u64(mut g, x, y, width, value, style)
+    }
+}
+
+priv fn decimal_digits(n: u64) -> u64 { std.text.decimal_len(n) }
+
+priv fn sub_clamped(a: u64, b: u64) -> u64 {
+    if b > a { 0 } else { a - b }
+}
+
+priv fn ascii_fold(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+priv fn match_at(text: str, at: u64, query: str, limit: u64) -> bool {
+    if query.len() == 0 || at + query.len() > limit { return false }
+    for i in 0..query.len() {
+        if ascii_fold(text.byte(at + i)) != ascii_fold(query.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn find_hit(text: str, from: u64, end: u64, query: str) -> Option<(u64, u64)> {
+    let q = query.len()
+    if q == 0 || end < q { return .None }
+    let last = end - q
+    if from > last { return .None }
+    let i = from
+    while i <= last {
+        if match_at(text, i, query, end) { return .Some((i, i + q)) }
+        i += 1
+    }
+    .None
+}
+
+/// End byte of the longest prefix of `text[from..to]` that fits `cols` terminal cells.
+priv fn clip_end(text: str, from: u64, to: u64, cols: u64) -> u64 {
+    if from >= to || cols == 0 { return from }
+    let at = from
+    let used: u64 = 0
+    while at < to {
+        let b = text.byte(at)
+        if b >= ' ' && b < 127 {
+            if used >= cols { break }
+            used += 1
+            at += 1
+            continue
+        }
+        let next = std.num.min(std.text.next_grapheme(text, at), to)
+        let w = std.text.str_width_range(text, at, next)
+        if used > 0 && used + w > cols { break }
+        used += w
+        at = next
+        if used >= cols { break }
+    }
+    at
+}
+
+priv fn initial_hit(text: str, begin: u64, stop: u64, query: str) -> (u64, u64) {
+    if query.len() == 0 || stop <= begin { return (NO_ROW, NO_ROW) }
+    let back = std.num.min(begin, query.len() - 1)
+    let scan: u64 = begin - back
+    let searching = true
+    while searching {
+        let found = find_hit(text, scan, stop, query)
+        if found is .Some(pair) {
+            if pair.1 > begin { return pair }
+            scan = pair.1
+        } else {
+            searching = false
+        }
+    }
+    (NO_ROW, NO_ROW)
+}
+
+priv fn hit_from(text: str, from: u64, stop: u64, query: str) -> (u64, u64) {
+    if find_hit(text, from, stop, query) is .Some(pair) { pair } else { (NO_ROW, NO_ROW) }
+}
+
+priv fn syntax_style_at(
+    t: phig.theme.Theme,
+    bg: terminal.Color,
+    spans: [syntax.Span],
+    mut sp_i: u64,
+    p: u64,
+    base: terminal.Style,
+    syntax_on: bool,
+) -> (terminal.Style, u64) {
+    if !syntax_on { return (base, sp_i) }
+    while sp_i < spans.len && spans[sp_i].end <= p { sp_i += 1 }
+    if sp_i < spans.len && spans[sp_i].start <= p {
+        return (on(t.tone(spans[sp_i].tone), bg), sp_i)
+    }
+    (on(t.tone(.Plain), bg), sp_i)
+}
+
+priv fn syntax_bound(spans: [syntax.Span], sp_i: u64, p: u64, stop: u64) -> u64 {
+    let q = stop
+    if sp_i < spans.len {
+        let bound = if spans[sp_i].start > p { spans[sp_i].start } else { spans[sp_i].end }
+        if bound > p && bound < q { q = bound }
+    }
+    q
+}
+
+priv fn mark_state(words: [(u64, u64)], mut w_i: u64, p: u64, stop: u64) -> (u64, u64, bool) {
+    while w_i < words.len && words[w_i].1 <= p { w_i += 1 }
+    let q = stop
+    let marked = false
+    if w_i < words.len {
+        let r = words[w_i]
+        if p >= r.0 && p < r.1 {
+            marked = true
+            if r.1 < q { q = r.1 }
+        } else if r.0 > p && r.0 < q {
+            q = r.0
+        }
+    }
+    (q, w_i, marked)
+}
+
+/// Paints `text[begin..end]` starting at `x`, clipped to `max_cols`, with optional syntax tones,
+/// changed-word marks and search hits. Returns the column after the last painted cell.
+priv fn paint_text(
+    mut g: terminal.Grid,
+    t: phig.theme.Theme,
+    x: u64,
+    y: u64,
+    max_cols: u64,
+    text: str,
+    begin: u64,
+    end: u64,
+    base: terminal.Style,
+    syntax_on: bool,
+    spans: [syntax.Span],
+    words: [(u64, u64)],
+    word_bg: terminal.Color,
+    query: str,
+) -> u64 {
+    if max_cols == 0 || begin >= end || begin >= text.len() { return x }
+    let limit = x + max_cols
+    let stop = clip_end(text, begin, std.num.min(end, text.len()), max_cols)
+    if stop <= begin { return x }
+    let bg = base.bg
+    let sp_i: u64 = 0
+    while sp_i < spans.len && spans[sp_i].end <= begin { sp_i += 1 }
+    let w_i: u64 = 0
+    while w_i < words.len && words[w_i].1 <= begin { w_i += 1 }
+    let (h_start, h_end) = initial_hit(text, begin, stop, query)
+    let p = begin
+    let col = x
+    while p < stop && col < limit {
+        if h_end != NO_ROW && p >= h_end {
+            let pair = hit_from(text, p, stop, query)
+            h_start = pair.0
+            h_end = pair.1
+        }
+        let (styled, sp_next) = syntax_style_at(t, bg, spans, mut sp_i, p, base, syntax_on)
+        let style = styled
+        sp_i = sp_next
+        let q = syntax_bound(spans, sp_i, p, stop)
+        let (q2, w_next, marked) = mark_state(words, mut w_i, p, q)
+        q = q2
+        w_i = w_next
+        if marked {
+            if bg_default(word_bg) {
+                style = add_bold_underline(style)
+            } else {
+                style = on(style, word_bg)
+            }
+        }
+        let in_hit = h_end != NO_ROW && p >= h_start && p < h_end
+        if in_hit {
+            style = overlay_found(style, t.found)
+            if h_end < q { q = h_end }
+        } else if h_start != NO_ROW && h_start > p && h_start < q {
+            q = h_start
+        }
+        if q <= p { break }
+        let next_col = terminal.put_str_range(mut g, col, y, limit - col, text, p, q, style)
+        if next_col <= col { break }
+        col = next_col
+        p = q
+    }
+    col
+}
+
+priv fn paint_all(
+    mut g: terminal.Grid,
+    t: phig.theme.Theme,
+    x: u64,
+    y: u64,
+    max_cols: u64,
+    text: str,
+    base: terminal.Style,
+    query: str,
+) -> u64 {
+    paint_text(mut g, t, x, y, max_cols, text, 0, text.len(), base, false, [], [], .Default, query)
+}
+
+/// Like `paint_all`, but ends with the theme ellipsis when `text` is wider than `max_cols`.
+priv fn put_fitted(
+    mut g: terminal.Grid,
+    t: phig.theme.Theme,
+    x: u64,
+    y: u64,
+    max_cols: u64,
+    text: str,
+    base: terminal.Style,
+    query: str,
+) -> u64 {
+    if max_cols == 0 { return x }
+    if std.text.str_width(text) <= max_cols {
+        return paint_all(mut g, t, x, y, max_cols, text, base, query)
+    }
+    let budget = max_cols - 1
+    let end = clip_end(text, 0, text.len(), budget)
+    let _ = paint_text(mut g, t, x, y, budget, text, 0, end, base, false, [], [], .Default, query)
+    phig.view.paint.glyph(mut g, x + max_cols - 1, y, t.glyphs.ellipsis, base)
+    x + max_cols
+}
+
+priv fn safe(s: str) -> str {
+    let b: [u8] = s
+    phig.text.visible(b)
+}
+
+priv fn short_rev(rev: str) -> str {
+    let clean = safe(rev)
+    if clean.len() <= 8 { return clean }
+    let all_hex = true
+    for i in 0..8 {
+        let b = clean.byte(i)
+        let hex = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+        if !hex { all_hex = false }
+    }
+    if all_hex {
+        let out = ""
+        out.push(clean[..8])
+        out
+    } else {
+        clean
+    }
+}
+
+priv fn pad2(n: u64) -> str {
+    if n < 10 { "0${n}" } else { "${n}" }
+}
+
+/// Howard Hinnant's civil-date conversion from days since 1970-01-01.
+priv fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = std.i64.saturating_add(days, 719_468)
+    let era = if z >= 0 { z / 146_097 } else { std.i64.saturating_sub(z, 146_096) / 146_097 }
+    let doe = std.i64.saturating_sub(z, std.i64.saturating_mul(era, 146_097))
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365
+    let y0 = std.i64.saturating_add(yoe, std.i64.saturating_mul(era, 400))
+    let doy = std.i64.saturating_sub(doe, 365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = mp + if mp < 10 { 3 } else { -9 }
+    let y = if m <= 2 { std.i64.saturating_add(y0, 1) } else { y0 }
+    (y, m, d)
+}
+
+priv fn digit_at(zone: str, i: u64) -> Option<u64> {
+    if i >= zone.len() { return .None }
+    let b = zone.byte(i)
+    if b >= '0' && b <= '9' { .Some((b - '0').to_u64()) } else { .None }
+}
+
+priv fn zone_offset_seconds(zone: str) -> i64 {
+    if zone.len() < 5 { return 0 }
+    let sign_b = zone.byte(0)
+    if sign_b != '+' && sign_b != '-' { return 0 }
+    let Some(h1) = digit_at(zone, 1) else { return 0 }
+    let Some(h2) = digit_at(zone, 2) else { return 0 }
+    let Some(m1) = digit_at(zone, 3) else { return 0 }
+    let Some(m2) = digit_at(zone, 4) else { return 0 }
+    let hours = h1 * 10 + h2
+    let mins = m1 * 10 + m2
+    let secs = (hours * 3600 + mins * 60).to_i64()
+    if sign_b == '-' { -secs } else { secs }
+}
+
+priv fn zone_text(zone: str) -> str {
+    if zone.len() == 5 && (zone.byte(0) == '+' || zone.byte(0) == '-') {
+        let ok = digit_at(zone, 1) is .Some(_) && digit_at(zone, 2) is .Some(_)
+            && digit_at(zone, 3) is .Some(_) && digit_at(zone, 4) is .Some(_)
+        if ok { return safe(zone) }
+    }
+    "+0000"
+}
+
+priv fn format_absolute(time: i64, zone: str) -> str {
+    let offset = zone_offset_seconds(zone)
+    let local = std.i64.saturating_add(time, offset)
+    let days = std.i64.div_floor(local, 86_400)
+    let secs = std.i64.rem_floor(local, 86_400)
+    let (year, month, day) = civil_from_days(days)
+    let wd = std.i64.rem_floor(std.i64.saturating_add(days, 3), 7).to_u64()
+    let hour = (secs / 3600).to_u64()
+    let minute = ((secs % 3600) / 60).to_u64()
+    let mon = MONTHS[(month - 1).to_u64()]
+    "${WEEKDAYS[wd]} ${pad2(day.to_u64())} $mon ${year} ${pad2(hour)}:${pad2(minute)} ${zone_text(zone)}"
+}
+
+priv fn safe_age(now: i64, time: i64) -> str {
+    let floor = std.i64.saturating_sub(now, 1_000_000_000_000)
+    let t = if time < floor { floor } else { time }
+    phig.text.age(now, t)
+}
+
+priv fn change_style(t: phig.theme.Theme, c: phig.domain.Change) -> terminal.Style {
+    match c {
+        .Added => t.added
+        .Deleted => t.removed
+        .Renamed => t.accent
+        .Copied => t.accent
+        .Modified => t.warning
+        .TypeChanged => t.warning
+    }
+}
+
+
+
+priv fn suffix_start(text: str, max_cols: u64) -> u64 {
+    if text.len() == 0 || max_cols == 0 { return text.len() }
+    let tail: u64 = 0
+    let head: u64 = 0
+    let width: u64 = 0
+    while head < text.len() {
+        let next = std.text.next_grapheme(text, head)
+        width += std.text.str_width_range(text, head, next)
+        head = next
+        while width > max_cols && tail < head {
+            let tn = std.text.next_grapheme(text, tail)
+            width -= std.text.str_width_range(text, tail, tn)
+            tail = tn
+        }
+    }
+    tail
+}
+
+/// Draws a path with its directory in `muted` and its file name in `name_style`, keeping the
+/// tail of a long directory so the name stays readable.
+priv fn draw_path(
+    mut g: terminal.Grid,
+    t: phig.theme.Theme,
+    x: u64,
+    y: u64,
+    max_cols: u64,
+    path: str,
+    name_style: terminal.Style,
+    query: str,
+) -> u64 {
+    if max_cols == 0 { return x }
+    let slash = NO_ROW
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        if path.byte(i) == '/' {
+            slash = i
+            break
+        }
+    }
+    let dir_style = on(t.muted, name_style.bg)
+    if slash == NO_ROW {
+        return put_fitted(mut g, t, x, y, max_cols, path, name_style, query)
+    }
+    let dir: view str = path[..slash + 1]
+    let name: view str = path[slash + 1..]
+    if name.len() == 0 {
+        return put_fitted(mut g, t, x, y, max_cols, dir, dir_style, query)
+    }
+    let name_w = std.text.str_width(name)
+    if name_w >= max_cols {
+        return put_fitted(mut g, t, x, y, max_cols, name, name_style, query)
+    }
+    let dir_room = max_cols - name_w
+    let dir_w = std.text.str_width(dir)
+    if dir_w <= dir_room {
+        let _ = paint_all(mut g, t, x, y, dir_room, dir, dir_style, query)
+        return paint_all(mut g, t, x + dir_w, y, name_w, name, name_style, query)
+    }
+    if dir_room > 1 {
+        phig.view.paint.glyph(mut g, x, y, t.glyphs.ellipsis, dir_style)
+        let start = suffix_start(dir, dir_room - 1)
+        let _ = paint_text(mut g, t, x + 1, y, dir_room - 1, dir, start, dir.len(), dir_style, false, [], [], .Default, query)
+    }
+    paint_all(mut g, t, x + dir_room, y, name_w, name, name_style, query)
+}
+
+priv fn compressed_rename(old: str, new: str, arrow: str) -> Option<str> {
+    if old.len() == 0 || new.len() == 0 || old == new { return .None }
+    let minlen = std.num.min(old.len(), new.len())
+    let common: u64 = 0
+    while common < minlen && old.byte(common) == new.byte(common) { common += 1 }
+    let prefix_end: u64 = 0
+    for i in 0..common {
+        if old.byte(i) == '/' { prefix_end = i + 1 }
+    }
+    let max_suf = std.num.min(old.len() - prefix_end, new.len() - prefix_end)
+    let suf: u64 = 0
+    while suf < max_suf && old.byte(old.len() - 1 - suf) == new.byte(new.len() - 1 - suf) { suf += 1 }
+    if suf == old.len() - prefix_end && suf == new.len() - prefix_end { return .None }
+    while suf > 0 && old.byte(old.len() - suf) != '/' { suf -= 1 }
+    let old_end = old.len() - suf
+    let new_end = new.len() - suf
+    if old_end <= prefix_end || new_end <= prefix_end { return .None }
+    let prefix: view str = old[..prefix_end]
+    let old_mid: view str = old[prefix_end..old_end]
+    let new_mid: view str = new[prefix_end..new_end]
+    let suffix: view str = old[old_end..]
+    let out = ""
+    out.push(prefix)
+    out.push("{")
+    out.push(old_mid)
+    out.push(" ")
+    out.push(arrow)
+    out.push(" ")
+    out.push(new_mid)
+    out.push("}")
+    out.push(suffix)
+    let full = "${old} ${arrow} ${new}"
+    if std.text.str_width(out) < std.text.str_width(full) { .Some(out) } else { .None }
+}
+
+priv fn draw_file_path(
+    mut g: terminal.Grid,
+    t: phig.theme.Theme,
+    x: u64,
+    y: u64,
+    max_cols: u64,
+    f: phig.domain.DiffFile,
+    name_style: terminal.Style,
+    query: str,
+) -> u64 {
+    if max_cols == 0 { return x }
+    let arrow = arrow_text(t)
+    let muted = on(t.muted, name_style.bg)
+    if f.old_path is .Some(old) && f.new_path is .Some(new) && old.display != new.display {
+        let compressed = compressed_rename(old.display, new.display, arrow)
+        if compressed is .Some(c) {
+            return draw_path(mut g, t, x, y, max_cols, c, name_style, query)
+        }
+        let col = put_fitted(mut g, t, x, y, max_cols, old.display, muted, query)
+        let arrow_w = glyph_width(t.glyphs.arrow)
+        let sep_w = 1 + arrow_w + 1
+        if col < x + max_cols && max_cols - (col - x) > sep_w {
+            let at = col
+            put_blank(mut g, at, y, 1, muted)
+            at += 1
+            phig.view.paint.glyph(mut g, at, y, t.glyphs.arrow, muted)
+            at += arrow_w
+            put_blank(mut g, at, y, 1, muted)
+            at += 1
+            return draw_path(mut g, t, at, y, x + max_cols - at, new.display, name_style, query)
+        }
+        return col
+    }
+    if f.new_path is .Some(p) {
+        return draw_path(mut g, t, x, y, max_cols, p.display, name_style, query)
+    }
+    if f.old_path is .Some(p) {
+        return draw_path(mut g, t, x, y, max_cols, p.display, name_style, query)
+    }
+    x
+}
+
+
+priv fn put_piece(
+    mut g: terminal.Grid,
+    t: phig.theme.Theme,
+    x: u64,
+    y: u64,
+    right: u64,
+    text: str,
+    style: terminal.Style,
+    bg: terminal.Color,
+    query: str,
+) -> u64 {
+    if x >= right || text.len() == 0 { return x }
+    paint_all(mut g, t, x, y, right - x, text, on(style, bg), query)
+}
+
+priv fn advance_clamped(x: u64, n: u64, right: u64) -> u64 {
+    if x >= right { return right }
+    std.num.min(x + n, right)
+}
+
+priv fn draw_deco_badge(
+    mut g: terminal.Grid,
+    t: phig.theme.Theme,
+    at: u64,
+    y: u64,
+    right: u64,
+    kind: u8,
+    name: str,
+    bg: terminal.Color,
+    query: str,
+) -> u64 {
+    if kind == 0 {
+        return put_piece(mut g, t, at, y, right, "HEAD", t.ref_head, bg, query)
+    }
+    if kind == 1 {
+        let at1 = put_piece(mut g, t, at, y, right, "HEAD", t.ref_head, bg, query)
+        if at1 >= right { return at1 }
+        phig.view.paint.glyph(mut g, at1, y, t.glyphs.arrow, on(t.muted, bg))
+        let at2 = at1 + 1
+        if at2 >= right { return at2 }
+        return put_piece(mut g, t, at2, y, right, safe(name), t.ref_head, bg, query)
+    }
+    if kind == 2 {
+        return put_piece(mut g, t, at, y, right, safe(name), t.ref_local, bg, query)
+    }
+    if kind == 3 {
+        return put_piece(mut g, t, at, y, right, safe(name), t.ref_remote, bg, query)
+    }
+    if kind == 4 {
+        let at1 = put_piece(mut g, t, at, y, right, "tag:", t.ref_tag, bg, query)
+        if at1 < right {
+            return put_piece(mut g, t, at1, y, right, safe(name), t.ref_tag, bg, query)
+        }
+        return at1
+    }
+    put_piece(mut g, t, at, y, right, safe(name), t.muted, bg, query)
+}
+
+priv fn classify_deco(
+    d: view str,
+    mut kind: u8,
+    mut start: u64,
+    mut end: u64,
+) -> bool {
+    if d == "HEAD" {
+        kind = 0
+        return true
+    }
+    if d.starts_with("HEAD -> ") {
+        let raw_rest: view str = d[8..]
+        let rest: view str = std.text.trim_view(raw_rest)
+        let lead = raw_rest.len() - rest.len()
+        if rest.len() == 0 { kind = 0; return true }
+        let strip: u64 = 0
+        if rest.starts_with("refs/heads/") {
+            if rest.len() == 11 { kind = 0; return true }
+            strip = 11
+        }
+        kind = 1
+        start = 8 + lead + strip
+        end = d.len()
+        return true
+    }
+    if d.starts_with("tag: ") {
+        let raw_rest: view str = d[5..]
+        let rest: view str = std.text.trim_view(raw_rest)
+        let lead = raw_rest.len() - rest.len()
+        let strip: u64 = 0
+        if rest.starts_with("refs/tags/") {
+            if rest.len() == 10 { return false }
+            strip = 10
+        }
+        if rest.len() <= strip { return false }
+        kind = 4
+        start = 5 + lead + strip
+        end = d.len()
+        return true
+    }
+    if d.starts_with("refs/heads/") {
+        if d.len() <= 11 { return false }
+        kind = 2
+        start = 11
+        end = d.len()
+        return true
+    }
+    if d.starts_with("refs/remotes/") {
+        if d.len() <= 13 { return false }
+        kind = 3
+        start = 13
+        end = d.len()
+        return true
+    }
+    if d.starts_with("refs/tags/") {
+        if d.len() <= 10 { return false }
+        kind = 4
+        start = 10
+        end = d.len()
+        return true
+    }
+    if d.starts_with("refs/") {
+        kind = 5
+        start = 0
+        end = d.len()
+        return true
+    }
+    if d.contains("/") {
+        kind = 3
+    } else {
+        kind = 2
+    }
+    start = 0
+    end = d.len()
+    true
+}
+
+priv fn draw_decorations(
+    mut g: terminal.Grid,
+    t: phig.theme.Theme,
+    x: u64,
+    y: u64,
+    right: u64,
+    decos: [str],
+    bg: terminal.Color,
+    query: str,
+) -> u64 {
+    let at = x
+    for raw in decos {
+        if at >= right { break }
+        let d: view str = std.text.trim_view(raw)
+        if d.len() == 0 { continue }
+        let kind: u8 = 2
+        let start: u64 = 0
+        let end: u64 = d.len()
+        if !classify_deco(d, mut kind, mut start, mut end) { continue }
+        let name: view str = d[start..end]
+        if kind == 3 && name.ends_with("/HEAD") { continue }
+        if at > x && at < right { at += 1 }
+        if at >= right { break }
+        at = draw_deco_badge(mut g, t, at, y, right, kind, name, bg, query)
+    }
+    at
+}
+
+priv fn draw_signature(
+    mut g: terminal.Grid,
+    t: phig.theme.Theme,
+    x: u64,
+    y: u64,
+    right: u64,
+    sig: phig.domain.Signature,
+    bg: terminal.Color,
+    now: i64,
+    prefix: str,
+    query: str,
+) -> u64 {
+    let at = x
+    if prefix.len() > 0 {
+        at = put_piece(mut g, t, at, y, right, prefix, t.muted, bg, query)
+    }
+    at = put_piece(mut g, t, at, y, right, safe(sig.name), t.strong, bg, query)
+    at = advance_clamped(at, 1, right)
+    let email = "<${safe(sig.email)}>"
+    at = put_piece(mut g, t, at, y, right, email, t.muted, bg, query)
+    at = advance_clamped(at, 2, right)
+    let age = "${safe_age(now, sig.time)} ago"
+    at = put_piece(mut g, t, at, y, right, age, t.muted, bg, query)
+    at = advance_clamped(at, 2, right)
+    let date = format_absolute(sig.time, sig.zone)
+    at = put_piece(mut g, t, at, y, right, date, t.muted, bg, query)
+    at
+}
+
+priv fn draw_parents(
+    mut g: terminal.Grid,
+    t: phig.theme.Theme,
+    x: u64,
+    y: u64,
+    right: u64,
+    d: phig.doc.Doc,
+    c: phig.domain.Commit,
+    bg: terminal.Color,
+    query: str,
+) -> u64 {
+    let at = put_piece(mut g, t, x, y, right, "parents ", t.muted, bg, query)
+    if c.parents.is_empty() {
+        return put_piece(mut g, t, at, y, right, "none", t.muted, bg, query)
+    }
+    let first = true
+    for parent in c.parents {
+        if !first { at = advance_clamped(at, 1, right) }
+        first = false
+        if at >= right { break }
+        let selected = d.parent is .Some(sel) && sel == parent
+        let style = if selected { underlines(t.id) } else { t.id }
+        let id = parent.short(7)
+        at = put_piece(mut g, t, at, y, right, id, style, bg, query)
+    }
+    if c.parents.len() > 1 {
+        at = advance_clamped(at, 2, right)
+        at = put_piece(mut g, t, at, y, right, "P next", t.muted, bg, query)
+    }
+    at
+}
+
+priv fn draw_meta_id(
+    mut g: terminal.Grid,
+    d: phig.doc.Doc,
+    t: phig.theme.Theme,
+    x: u64,
+    y: u64,
+    right: u64,
+    bg: terminal.Color,
+    query: str,
+) {
+    if d.commit is .Some(c) {
+        let at = put_piece(mut g, t, x, y, right, c.id.hex(), t.id, bg, query)
+        let gap = advance_clamped(at, 1, right)
+        let _ = draw_decorations(mut g, t, gap, y, right, c.decorations, bg, query)
+    }
+}
+
+priv fn draw_meta_sides(
+    mut g: terminal.Grid,
+    t: phig.theme.Theme,
+    x: u64,
+    y: u64,
+    right: u64,
+    cmp: phig.domain.Comparison,
+    bg: terminal.Color,
+    query: str,
+) {
+    let at = put_piece(mut g, t, x, y, right, "base ", t.muted, bg, query)
+    let at2 = put_piece(mut g, t, at, y, right, cmp.base.short(8), t.id, bg, query)
+    let at3 = advance_clamped(at2, 2, right)
+    let at4 = put_piece(mut g, t, at3, y, right, "head ", t.muted, bg, query)
+    let _ = put_piece(mut g, t, at4, y, right, cmp.head.short(8), t.id, bg, query)
+}
+
+priv fn draw_meta_ahead(
+    mut g: terminal.Grid,
+    t: phig.theme.Theme,
+    x: u64,
+    y: u64,
+    right: u64,
+    cmp: phig.domain.Comparison,
+    bg: terminal.Color,
+    query: str,
+) {
+    let at = put_piece(mut g, t, x, y, right, "${cmp.ahead} ahead", t.added, bg, query)
+    let at2 = put_piece(mut g, t, at, y, right, ", ", t.muted, bg, query)
+    let at3 = put_piece(mut g, t, at2, y, right, "${cmp.behind} behind", t.removed, bg, query)
+    if cmp.merge_base is .Some(mb) {
+        let at4 = advance_clamped(at3, 2, right)
+        let at5 = put_piece(mut g, t, at4, y, right, "merge base ", t.muted, bg, query)
+        let _ = put_piece(mut g, t, at5, y, right, mb.short(8), t.id, bg, query)
+    }
+}
+
+priv fn draw_meta_path(
+    mut g: terminal.Grid,
+    d: phig.doc.Doc,
+    t: phig.theme.Theme,
+    x: u64,
+    y: u64,
+    right: u64,
+    bg: terminal.Color,
+    query: str,
+) {
+    let room = right - x
+    match d.subject {
+        .Working { path, side: _ } => {
+            if path is .Some(p) {
+                let _ = draw_path(mut g, t, x, y, room, p.display, on(t.strong, bg), query)
+            }
+        }
+        .File { rev, path } => {
+            let at = draw_path(mut g, t, x, y, room, path.display, on(t.strong, bg), query)
+            if at < right && rev.len() > 0 {
+                let _ = put_piece(mut g, t, at, y, right, " at ${short_rev(rev)}", t.muted, bg, query)
+            }
+        }
+        .Blame { rev, path } => {
+            let at = draw_path(mut g, t, x, y, room, path.display, on(t.strong, bg), query)
+            if at < right && rev.len() > 0 {
+                let _ = put_piece(mut g, t, at, y, right, " at ${short_rev(rev)}", t.muted, bg, query)
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn draw_meta(
+    mut g: terminal.Grid,
+    d: phig.doc.Doc,
+    t: phig.theme.Theme,
+    now: i64,
+    r: phig.layout.Rect,
+    row: phig.doc.Row,
+    y: u64,
+    bg: terminal.Color,
+    query: str,
+) {
+    let x = r.x + 2
+    let right = r.x + r.w
+    if row.a == phig.doc.META_ID {
+        draw_meta_id(mut g, d, t, x, y, right, bg, query)
+    } else if row.a == phig.doc.META_AUTHOR {
+        if d.commit is .Some(c) {
+            let _ = draw_signature(mut g, t, x, y, right, c.author, bg, now, "", query)
+        }
+    } else if row.a == phig.doc.META_COMMITTER {
+        if d.commit is .Some(c) {
+            let _ = draw_signature(mut g, t, x, y, right, c.committer, bg, now, "committed by ", query)
+        }
+    } else if row.a == phig.doc.META_PARENTS {
+        if d.commit is .Some(c) {
+            let _ = draw_parents(mut g, t, x, y, right, d, c, bg, query)
+        }
+    } else if row.a == phig.doc.META_SIDES {
+        if d.comparison is .Some(cmp) {
+            draw_meta_sides(mut g, t, x, y, right, cmp, bg, query)
+        }
+    } else if row.a == phig.doc.META_AHEAD {
+        if d.comparison is .Some(cmp) {
+            draw_meta_ahead(mut g, t, x, y, right, cmp, bg, query)
+        }
+    } else if row.a == phig.doc.META_PATH {
+        draw_meta_path(mut g, d, t, x, y, right, bg, query)
+    }
+}
+
+priv fn segment_range(text: str, cols: u64, seg: u32, wrap: bool) -> (u64, u64) {
+    if wrap { return phig.doc.wrap_span(text, cols, seg) }
+    if seg == 0 { (0, text.len()) } else { (0, 0) }
+}
+
+priv fn glyph_width(c: u32) -> u64 {
+    let s = glyph_text(c)
+    std.text.grapheme_width(s)
+}
+
+priv fn put_arrow(
+    mut g: terminal.Grid,
+    t: phig.theme.Theme,
+    x: u64,
+    y: u64,
+    right: u64,
+    style: terminal.Style,
+) -> u64 {
+    if x >= right { return right }
+    phig.view.paint.glyph(mut g, x, y, t.glyphs.arrow, style)
+    std.num.min(x + glyph_width(t.glyphs.arrow), right)
+}
+
+priv fn draw_compare_title(
+    mut g: terminal.Grid,
+    t: phig.theme.Theme,
+    x: u64,
+    y: u64,
+    right: u64,
+    bg: terminal.Color,
+    query: str,
+    base: str,
+    head: str,
+    mode: phig.domain.CompareMode,
+) {
+    let at = x
+    if mode is .MergeBase {
+        let at1 = put_piece(mut g, t, at, y, right, "merge base of ", t.muted, bg, query)
+        let at2 = put_piece(mut g, t, at1, y, right, safe(base), t.strong, bg, query)
+        let at3 = put_piece(mut g, t, at2, y, right, " and ", t.muted, bg, query)
+        let at4 = put_piece(mut g, t, at3, y, right, safe(head), t.strong, bg, query)
+        let at5 = advance_clamped(at4, 1, right)
+        let at6 = put_arrow(mut g, t, at5, y, right, on(t.muted, bg))
+        let at7 = advance_clamped(at6, 1, right)
+        let _ = put_fitted(mut g, t, at7, y, right - at7, safe(head), on(t.strong, bg), query)
+    } else {
+        let at1 = put_piece(mut g, t, at, y, right, safe(base), t.strong, bg, query)
+        let at2 = advance_clamped(at1, 1, right)
+        let at3 = put_arrow(mut g, t, at2, y, right, on(t.muted, bg))
+        let at4 = advance_clamped(at3, 1, right)
+        let _ = put_fitted(mut g, t, at4, y, right - at4, safe(head), on(t.strong, bg), query)
+    }
+}
+
+priv fn draw_path_title(
+    mut g: terminal.Grid,
+    t: phig.theme.Theme,
+    x: u64,
+    y: u64,
+    right: u64,
+    bg: terminal.Color,
+    query: str,
+    path: str,
+    rev: str,
+) {
+    let at = draw_path(mut g, t, x, y, right - x, path, on(t.strong, bg), query)
+    if at < right && rev.len() > 0 {
+        let _ = put_piece(mut g, t, at, y, right, " at ${short_rev(rev)}", t.muted, bg, query)
+    }
+}
+
+priv fn draw_work_title(
+    mut g: terminal.Grid,
+    t: phig.theme.Theme,
+    x: u64,
+    y: u64,
+    right: u64,
+    bg: terminal.Color,
+    query: str,
+    path: Option<phig.domain.Path>,
+    side: phig.git.Side,
+) {
+    let label = match side {
+        .Unstaged => "Unstaged changes"
+        .Staged => "Staged changes"
+        .All => "Uncommitted changes"
+    }
+    let at = put_piece(mut g, t, x, y, right, label, t.strong, bg, query)
+    if path is .Some(p) {
+        let start = advance_clamped(at, 2, right)
+        let _ = draw_path(mut g, t, start, y, right - start, p.display, on(t.strong, bg), query)
+    }
+}
+
+priv fn draw_title(
+    mut g: terminal.Grid,
+    d: phig.doc.Doc,
+    t: phig.theme.Theme,
+    r: phig.layout.Rect,
+    y: u64,
+    bg: terminal.Color,
+    query: str,
+) {
+    let x = r.x + 2
+    let right = r.x + r.w
+    match d.subject {
+        .Commit { rev, parent: _, title } => {
+            let at = x
+            if title.len() > 0 {
+                at = put_fitted(mut g, t, at, y, right - at, safe(title), on(t.muted, bg), query)
+                at = advance_clamped(at, 1, right)
+            }
+            if d.commit is .Some(c) {
+                let _ = put_fitted(mut g, t, at, y, right - at, safe(c.subject), on(t.strong, bg), query)
+            } else {
+                let _ = put_fitted(mut g, t, at, y, right - at, safe(rev), on(t.strong, bg), query)
+            }
+        }
+        .Compare { base, head, mode } => {
+            draw_compare_title(mut g, t, x, y, right, bg, query, base, head, mode)
+        }
+        .Working { path, side } => draw_work_title(mut g, t, x, y, right, bg, query, path, side),
+        .File { rev, path } => draw_path_title(mut g, t, x, y, right, bg, query, path.display, rev),
+        .Blame { rev, path } => draw_path_title(mut g, t, x, y, right, bg, query, path.display, rev),
+    }
+}
+
+priv fn is_trailer(raw: [u8]) -> bool {
+    if raw.len() < 4 { return false }
+    let first = raw[0]
+    if !((first >= 'A' && first <= 'Z') || (first >= 'a' && first <= 'z')) { return false }
+    let i: u64 = 1
+    while i < raw.len() {
+        let b = raw[i]
+        let key = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-'
+        if !key { break }
+        i += 1
+    }
+    if i == 0 || i + 1 >= raw.len() { return false }
+    raw[i] == ':' && raw[i + 1] == ' '
+}
+
+priv fn draw_body(
+    mut g: terminal.Grid,
+    d: phig.doc.Doc,
+    t: phig.theme.Theme,
+    r: phig.layout.Rect,
+    row: phig.doc.Row,
+    y: u64,
+    bg: terminal.Color,
+    query: str,
+) {
+    if d.commit is .Some(c) {
+        let bytes: [u8] = c.body
+        let a = row.a.to_u64()
+        let b = row.b.to_u64()
+        if a <= b && b <= bytes.len() {
+            let raw = bytes[a..b]
+            let text = phig.text.visible(raw)
+            let style = if is_trailer(raw) { on(t.muted, bg) } else { on(t.text, bg) }
+            let (begin, end) = segment_range(text, r.w - 2, row.seg, d.look.wrap)
+            let _ = paint_text(mut g, t, r.x + 2, y, r.w - 2, text, begin, end, style, false, [], [], .Default, query)
+        }
+    }
+}
+
+priv fn draw_counts_at(
+    mut g: terminal.Grid,
+    t: phig.theme.Theme,
+    x: u64,
+    y: u64,
+    max_right: u64,
+    w_add: u64,
+    w_rem: u64,
+    added: u64,
+    removed: u64,
+    bg: terminal.Color,
+) -> u64 {
+    let at = x
+    if at >= max_right { return at }
+    at = paint_all(mut g, t, at, y, max_right - at, "+", on(t.added, bg), "")
+    if at + w_add <= max_right {
+        let _ = terminal.put_u64(mut g, at, y, w_add, added, on(t.added, bg))
+        at += w_add
+    } else {
+        return at
+    }
+    at = advance_clamped(at, 1, max_right)
+    if at >= max_right { return at }
+    phig.view.paint.glyph(mut g, at, y, t.glyphs.minus, on(t.removed, bg))
+    at += 1
+    if at + w_rem <= max_right {
+        let _ = terminal.put_u64(mut g, at, y, w_rem, removed, on(t.removed, bg))
+        at += w_rem
+    }
+    at
+}
+
+priv fn draw_stat(
+    mut g: terminal.Grid,
+    d: phig.doc.Doc,
+    t: phig.theme.Theme,
+    r: phig.layout.Rect,
+    y: u64,
+    bg: terminal.Color,
+    query: str,
+) {
+    let files = d.diff.files.len()
+    let label = if files == 1 { "1 file changed" } else { "${files} files changed" }
+    let x = r.x + 2
+    let right = r.x + r.w
+    let at = put_piece(mut g, t, x, y, right, label, t.muted, bg, query)
+    let start = advance_clamped(at, 2, right)
+    let added = d.diff.added()
+    let removed = d.diff.removed()
+    let w_add = decimal_digits(added)
+    let w_rem = decimal_digits(removed)
+    let _ = draw_counts_at(mut g, t, start, y, right, w_add, w_rem, added, removed, bg)
+}
+
+@derive(Copy)
+struct CountWidths {
+    add: u64
+    rem: u64
+}
+
+@derive(Copy)
+struct Cols {
+    gutter: u64
+    text: u64
+}
+
+priv fn count_widths(d: phig.doc.Doc) -> CountWidths {
+    let aw: u64 = 1
+    let rw: u64 = 1
+    for f in d.diff.files {
+        aw = std.num.max(aw, decimal_digits(f.added.to_u64()))
+        rw = std.num.max(rw, decimal_digits(f.removed.to_u64()))
+    }
+    CountWidths { add: aw, rem: rw }
+}
+
+priv fn bar_cells(added: u64, removed: u64) -> (u64, u64) {
+    let total = added + removed
+    if total == 0 { return (0, 0) }
+    let ac = (added * BAR_CELLS + total / 2) / total
+    if added > 0 && ac == 0 { ac = 1 }
+    if removed > 0 && ac >= BAR_CELLS { ac = BAR_CELLS - 1 }
+    let rc = BAR_CELLS - ac
+    (ac, rc)
+}
+
+priv fn draw_filestat(
+    mut g: terminal.Grid,
+    d: phig.doc.Doc,
+    t: phig.theme.Theme,
+    r: phig.layout.Rect,
+    row: phig.doc.Row,
+    y: u64,
+    bg: terminal.Color,
+    cw: CountWidths,
+    query: str,
+) {
+    let idx = row.a.to_u64()
+    if idx >= d.diff.files.len() { return }
+    let f = d.diff.files[idx]
+    let x = r.x + 2
+    let right = r.x + r.w
+    let letter_style = on(change_style(t, f.change), bg)
+    let _ = paint_all(mut g, t, x, y, 1, f.change.letter(), letter_style, "")
+    let path_x = x + 2
+    let count_w = 1 + cw.add + 1 + 1 + cw.rem
+    let bar_x = sub_clamped(right, BAR_CELLS)
+    let counts_right = sub_clamped(bar_x, 1)
+    let counts_x = sub_clamped(counts_right, count_w)
+    let path_max = if counts_x > path_x + 1 { counts_x - 1 - path_x } else { 0 }
+    if path_max > 0 {
+        let _ = draw_file_path(mut g, t, path_x, y, path_max, f, on(t.text, bg), query)
+    }
+    if counts_x >= x && counts_x + count_w <= right && counts_right <= right {
+        let _ = draw_counts_at(mut g, t, counts_x, y, counts_right, cw.add, cw.rem, f.added.to_u64(), f.removed.to_u64(), bg)
+    }
+    if bar_x >= x && bar_x + BAR_CELLS <= right {
+        let (ac, rc) = bar_cells(f.added.to_u64(), f.removed.to_u64())
+        for j in 0..BAR_CELLS {
+            if j < ac + rc {
+                let style = if j < ac { on(t.added, bg) } else { on(t.removed, bg) }
+                phig.view.paint.glyph(mut g, bar_x + j, y, t.glyphs.bar, style)
+            }
+        }
+    }
+}
+
+priv fn draw_banner(
+    mut g: terminal.Grid,
+    d: phig.doc.Doc,
+    t: phig.theme.Theme,
+    r: phig.layout.Rect,
+    file_idx: u64,
+    y: u64,
+    bg: terminal.Color,
+    cw: CountWidths,
+    query: str,
+) {
+    if file_idx >= d.diff.files.len() { return }
+    let f = d.diff.files[file_idx]
+    let x = r.x + 2
+    let right = r.x + r.w
+    let folded = file_idx < d.folded.len() && d.folded[file_idx]
+    let fold = if folded { t.glyphs.folded } else { t.glyphs.unfolded }
+    phig.view.paint.glyph(mut g, x, y, fold, on(t.muted, bg))
+    let letter_x = x + 2
+    if letter_x < right {
+        let _ = paint_all(mut g, t, letter_x, y, 1, f.change.letter(), on(change_style(t, f.change), bg), "")
+    }
+    let path_x = letter_x + 2
+    let count_w = 1 + cw.add + 1 + 1 + cw.rem
+    let counts_x = sub_clamped(right, count_w)
+    if counts_x >= x && counts_x + count_w <= right {
+        let path_max = if counts_x > path_x + 1 { counts_x - 1 - path_x } else { 0 }
+        if path_max > 0 {
+            let _ = draw_file_path(mut g, t, path_x, y, path_max, f, on(t.strong, bg), query)
+        }
+        let _ = draw_counts_at(mut g, t, counts_x, y, right, cw.add, cw.rem, f.added.to_u64(), f.removed.to_u64(), bg)
+    }
+}
+
+priv fn hunk_context(d: phig.domain.Diff, header_line: u64) -> str {
+    if header_line >= d.lines.len() { return "" }
+    let bytes = phig.domain.Diff.line_text(d, header_line)
+    let search = 2
+    let found = NO_ROW
+    if bytes.len() >= 2 {
+        let i: u64 = search
+        while i + 1 < bytes.len() {
+            if bytes[i] == '@' && bytes[i + 1] == '@' {
+                found = i
+                break
+            }
+            i += 1
+        }
+    }
+    if found == NO_ROW { return "" }
+    let start = found + 2
+    let from = start
+    while from < bytes.len() && (bytes[from] == ' ' || bytes[from] == '\t') { from += 1 }
+    if from >= bytes.len() { return "" }
+    phig.text.visible_tabs(bytes[from..], 4)
+}
+
+priv fn draw_hunk(
+    mut g: terminal.Grid,
+    d: phig.doc.Doc,
+    t: phig.theme.Theme,
+    r: phig.layout.Rect,
+    row: phig.doc.Row,
+    y: u64,
+    bg: terminal.Color,
+    query: str,
+) {
+    let idx = row.a.to_u64()
+    if idx >= d.diff.hunks.len() { return }
+    let h = d.diff.hunks[idx]
+    let line_no = if h.new_start > 0 { h.new_start.to_u64() } else { h.old_start.to_u64() }
+    let x = r.x + 2
+    let right = r.x + r.w
+    let label = "line ${line_no}"
+    let at = put_piece(mut g, t, x, y, right, label, t.faint, bg, query)
+    let context = hunk_context(d.diff, h.header.to_u64())
+    if context.len() > 0 && at < right {
+        let start = advance_clamped(at, 2, right)
+        let _ = put_piece(mut g, t, start, y, right, context, t.hunk, bg, query)
+    }
+}
+
+priv fn draw_hidden(
+    mut g: terminal.Grid,
+    t: phig.theme.Theme,
+    r: phig.layout.Rect,
+    row: phig.doc.Row,
+    y: u64,
+    bg: terminal.Color,
+) {
+    let x = r.x + 2
+    let right = r.x + r.w
+    if x >= right { return }
+    let style = on(t.faint, bg)
+    phig.view.paint.glyph(mut g, x, y, t.glyphs.ellipsis, style)
+    let gw = glyph_width(t.glyphs.ellipsis)
+    let start = std.num.min(x + gw, right)
+    let n = row.a.to_u64()
+    let unit = if n == 1 { "unchanged line" } else { "unchanged lines" }
+    let text = " ${n} ${unit}"
+    let _ = paint_all(mut g, t, start, y, right - start, text, style, "")
+}
+
+
+priv fn diff_line_kind(d: phig.doc.Doc, idx: u64) -> phig.domain.LineKind {
+    if idx < d.diff.lines.len() { d.diff.lines[idx].kind } else { .Metadata }
+}
+
+priv fn printable_ascii(raw: [u8]) -> bool {
+    for i in 0..raw.len() {
+        let b = raw[i]
+        if b < 32 || b >= 127 { return false }
+    }
+    true
+}
+
+/// `phig.text.visible_tabs` with a one-copy fast path for plain printable ASCII lines.
+priv fn display_tabs(raw: [u8]) -> str {
+    if raw.len() == 0 { return "" }
+    if !printable_ascii(raw) { return phig.text.visible_tabs(raw, 4) }
+    std.bytes.to_str_ascii(raw) catch { std.Malformed { .. } => phig.text.visible_tabs(raw, 4) }
+}
+
+priv fn diff_display_bytes(d: phig.doc.Doc, idx: u64) -> [u8] {
+    if idx >= d.diff.lines.len() { return d.diff.text[0..0] }
+    let bytes = phig.domain.Diff.line_text(d.diff, idx)
+    let line = d.diff.lines[idx]
+    if line.kind is .Added || line.kind is .Removed || line.kind is .Context {
+        if bytes.len() > 0 { return bytes[1..] }
+        return d.diff.text[0..0]
+    }
+    bytes
+}
+
+priv fn diff_display_text(d: phig.doc.Doc, idx: u64) -> str {
+    display_tabs(diff_display_bytes(d, idx))
+}
+
+priv fn fill_ascii(mut out: str, raw: [u8]) {
+    std.text.clear(mut out)
+    for i in 0..raw.len() {
+        let b = raw[i]
+        if b < 128 { out.push_byte(b) } else { out.push_scalar(b.to_u32()) }
+    }
+}
+
+priv fn source_line_text(d: phig.doc.Doc, idx: u64) -> str {
+    if idx >= d.source.len() { return "" }
+    if d.blob is .Some(blob) {
+        let span = d.source[idx]
+        let bytes: [u8] = blob.bytes
+        let start = span.start.to_u64()
+        let end = span.end.to_u64()
+        if start <= end && end <= bytes.len() {
+            return display_tabs(bytes[start..end])
+        }
+    }
+    ""
+}
+
+priv fn blame_line_text(d: phig.doc.Doc, idx: u64) -> str {
+    if idx >= d.blame.len() { return "" }
+    let bytes: [u8] = d.blame[idx].content
+    display_tabs(bytes)
+}
+
+priv fn hunk_of(d: phig.domain.Diff, line_idx: u64) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = d.hunks.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if d.hunks[mid].header.to_u64() < line_idx { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 { return .None }
+    .Some(lo - 1)
+}
+
+priv fn hunk_lang(d: phig.doc.Doc, hunk_idx: u64) -> str {
+    if hunk_idx >= d.diff.hunks.len() { return "" }
+    let file_idx = d.diff.hunks[hunk_idx].file.to_u64()
+    if file_idx >= d.diff.files.len() { return "" }
+    if d.diff.files[file_idx].path() is .Some(p) {
+        return phig.highlight.language(p.display)
+    }
+    ""
+}
+
+priv fn subject_lang(d: phig.doc.Doc) -> str {
+    match d.subject {
+        .File { path, rev: _ } => phig.highlight.language(path.display)
+        .Blame { path, rev: _ } => phig.highlight.language(path.display)
+        _ => ""
+    }
+}
+
+priv fn SideState.advance(mut st: SideState, text: str, idx: u64, keep: bool) {
+    syntax.lex_line(mut st.lexer, text, mut st.spans)
+    st.last = idx
+    st.cached = if keep { idx } else { NO_ROW }
+}
+
+priv fn feed_diff_line(mut st: SideState, d: phig.doc.Doc, idx: u64, is_old: bool, mut scratch: str) {
+    let kind = diff_line_kind(d, idx)
+    let relevant = if is_old { kind is .Removed || kind is .Context } else { kind is .Added || kind is .Context }
+    if !relevant { return }
+    let raw = diff_display_bytes(d, idx)
+    if printable_ascii(raw) {
+        fill_ascii(mut scratch, raw)
+        st.advance(scratch, idx, false)
+    } else {
+        st.advance(phig.text.visible_tabs(raw, 4), idx, false)
+    }
+}
+
+priv fn SideState.init_diff_before(mut st: SideState, d: phig.doc.Doc, hunk_idx: u64, is_old: bool, idx: u64, lang: str) {
+    st.lexer = syntax.start(lang)
+    st.lang = lang.clone()
+    st.group = hunk_idx
+    st.spans.clear()
+    st.cached = NO_ROW
+    if hunk_idx >= d.diff.hunks.len() {
+        st.last = NO_ROW
+        return
+    }
+    let start = d.diff.hunks[hunk_idx].header.to_u64() + 1
+    let from = if idx <= start { idx } else if idx - start > LOOKBACK { idx - LOOKBACK } else { start }
+    if idx > from {
+        let scratch = std.text.with_capacity(128)
+        for i in from..idx { feed_diff_line(mut st, d, i, is_old, mut scratch) }
+    }
+    st.last = if idx > 0 { idx - 1 } else { NO_ROW }
+}
+
+priv fn SideState.ensure_diff_before(mut st: SideState, d: phig.doc.Doc, hunk_idx: u64, is_old: bool, idx: u64, lang: str) {
+    let same = st.group == hunk_idx && st.lang == lang
+    if !same || st.last == NO_ROW || idx <= st.last || idx - st.last > LOOKBACK + 1 {
+        st.init_diff_before(d, hunk_idx, is_old, idx, lang)
+        return
+    }
+    if idx > st.last + 1 {
+        let scratch = std.text.with_capacity(128)
+        for i in st.last + 1..idx { feed_diff_line(mut st, d, i, is_old, mut scratch) }
+    }
+    st.last = if idx > 0 { idx - 1 } else { NO_ROW }
+}
+
+priv fn lex_diff_side(mut hl: Highlighter, d: phig.doc.Doc, is_old: bool, idx: u64, text: str) -> bool {
+    let hopt = hunk_of(d.diff, idx)
+    if hopt is .None { return false }
+    let .Some(h) = hopt else { return false }
+    let lang = hunk_lang(d, h)
+    if lang.len() == 0 { return false }
+    if is_old {
+        if hl.old.cached != idx {
+            hl.old.ensure_diff_before(d, h, true, idx, lang)
+            hl.old.advance(text, idx, true)
+        }
+    } else {
+        if hl.new.cached != idx {
+            hl.new.ensure_diff_before(d, h, false, idx, lang)
+            hl.new.advance(text, idx, true)
+        }
+    }
+    true
+}
+
+priv fn run_bounds(d: phig.doc.Doc, idx: u64, kind: phig.domain.LineKind) -> Option<(u64, u64)> {
+    if idx >= d.diff.lines.len() || d.diff.lines[idx].kind != kind { return .None }
+    let start = idx
+    let back: u64 = 0
+    while start > 0 && d.diff.lines[start - 1].kind == kind {
+        if back >= PAIR_RUN_CAP { return .None }
+        start -= 1
+        back += 1
+    }
+    let count: u64 = 0
+    let j = start
+    while j < d.diff.lines.len() && d.diff.lines[j].kind == kind {
+        if count >= PAIR_RUN_CAP { return .None }
+        count += 1
+        j += 1
+    }
+    .Some((start, count))
+}
+
+priv fn paired_removed(d: phig.doc.Doc, idx: u64) -> Option<(u64, u64)> {
+    let Some((rstart, rlen)) = run_bounds(d, idx, .Removed) else { return .None }
+    let added_start = rstart + rlen
+    if added_start >= d.diff.lines.len() || !(d.diff.lines[added_start].kind is .Added) { return .None }
+    let Some((astart, alen)) = run_bounds(d, added_start, .Added) else { return .None }
+    if alen != rlen { return .None }
+    let off = idx - rstart
+    .Some((rstart + off, astart + off))
+}
+
+priv fn paired_added(d: phig.doc.Doc, idx: u64) -> Option<(u64, u64)> {
+    let Some((astart, alen)) = run_bounds(d, idx, .Added) else { return .None }
+    if astart == 0 || !(d.diff.lines[astart - 1].kind is .Removed) { return .None }
+    let Some((rstart, rlen)) = run_bounds(d, astart - 1, .Removed) else { return .None }
+    if rlen != alen { return .None }
+    let off = idx - astart
+    .Some((rstart + off, astart + off))
+}
+
+priv fn paired_run(d: phig.doc.Doc, idx: u64) -> Option<(u64, u64)> {
+    if idx >= d.diff.lines.len() { return .None }
+    let kind = d.diff.lines[idx].kind
+    if kind is .Removed { return paired_removed(d, idx) }
+    if kind is .Added { return paired_added(d, idx) }
+    .None
+}
+
+priv fn marks_for_line(d: phig.doc.Doc, idx: u64) -> Vec<(u64, u64)> {
+    let kind = diff_line_kind(d, idx)
+    if kind is .Removed || kind is .Added {
+        let paired = paired_run(d, idx)
+        if paired is .Some(pair) {
+            let old_text = diff_display_text(d, pair.0)
+            let new_text = diff_display_text(d, pair.1)
+            let (old_marks, new_marks) = phig.words.changed(old_text, new_text)
+            if kind is .Removed { return old_marks }
+            return new_marks
+        }
+    }
+    []
+}
+
+priv fn SideState.ensure_source_line(mut st: SideState, d: phig.doc.Doc, idx: u64, lang: str, is_blame: bool) {
+    if st.cached == idx { return }
+    let group = if is_blame { BLAME_REGION } else { SOURCE_REGION }
+    let same = st.group == group && st.lang == lang
+    let needs_init = !same || st.last == NO_ROW || idx <= st.last || idx - st.last > LOOKBACK + 1
+    if needs_init {
+        st.lexer = syntax.start(lang)
+        st.lang = lang.clone()
+        st.group = group
+        st.spans.clear()
+        st.cached = NO_ROW
+        let from = if idx > LOOKBACK { idx - LOOKBACK } else { 0 }
+        for i in from..idx {
+            let text = if is_blame { blame_line_text(d, i) } else { source_line_text(d, i) }
+            st.advance(text, i, false)
+        }
+        st.last = if idx > 0 { idx - 1 } else { NO_ROW }
+    } else {
+        for i in st.last + 1..idx {
+            let text = if is_blame { blame_line_text(d, i) } else { source_line_text(d, i) }
+            st.advance(text, i, false)
+        }
+        st.last = if idx > 0 { idx - 1 } else { NO_ROW }
+    }
+    let text = if is_blame { blame_line_text(d, idx) } else { source_line_text(d, idx) }
+    st.advance(text, idx, true)
+}
+
+priv fn text_style_for_diff(t: phig.theme.Theme, kind: phig.domain.LineKind, bg: terminal.Color) -> (terminal.Style, bool) {
+    let mono_added = kind is .Added && bg_default(t.added_bg)
+    let mono_removed = kind is .Removed && bg_default(t.removed_bg)
+    if mono_added { return (on(t.added, bg), true) }
+    if mono_removed { return (on(t.removed, bg), true) }
+    (on(t.text, bg), false)
+}
+
+priv fn paint_diff_text(
+    mut g: terminal.Grid,
+    t: phig.theme.Theme,
+    x: u64,
+    y: u64,
+    max_cols: u64,
+    text: str,
+    begin: u64,
+    end: u64,
+    base: terminal.Style,
+    syntax_on: bool,
+    spans: [syntax.Span],
+    marks: [(u64, u64)],
+    word_bg: terminal.Color,
+    query: str,
+) {
+    let _ = paint_text(mut g, t, x, y, max_cols, text, begin, end, base, syntax_on, spans, marks, word_bg, query)
+}
+
+
+priv fn line_bg(t: phig.theme.Theme, kind: phig.domain.LineKind) -> terminal.Color {
+    match kind {
+        .Added => t.added_bg
+        .Removed => t.removed_bg
+        _ => .Default
+    }
+}
+
+priv fn draw_unified_gutter(
+    mut g: terminal.Grid,
+    t: phig.theme.Theme,
+    x: u64,
+    y: u64,
+    right: u64,
+    gcols: u64,
+    line: phig.domain.DiffLine,
+    kind: phig.domain.LineKind,
+    seg: u32,
+    bg: terminal.Color,
+) {
+    let text_x = std.num.min(x + gcols, right)
+    if seg > 0 {
+        let arrow_x = text_x - 2
+        if arrow_x >= x && arrow_x < right {
+            phig.view.paint.glyph(mut g, arrow_x, y, t.glyphs.arrow, on(t.faint, bg))
+        }
+        return
+    }
+    let digits = if gcols >= 4 { (gcols - 4) / 2 } else { 0 }
+    if digits == 0 || x + 2 * digits + 1 > right { return }
+    let num_style = on(t.faint, bg)
+    put_number(mut g, x, y, digits, line.old_no.to_u64(), num_style)
+    put_number(mut g, x + digits + 1, y, digits, line.new_no.to_u64(), num_style)
+    let sign_x = x + 2 * digits + 2
+    if sign_x < right {
+        if kind is .Added {
+            let _ = paint_all(mut g, t, sign_x, y, 1, "+", on(t.added, bg), "")
+        } else if kind is .Removed {
+            let _ = paint_all(mut g, t, sign_x, y, 1, "-", on(t.removed, bg), "")
+        }
+    }
+}
+
+priv fn paint_unified_text(
+    mut g: terminal.Grid,
+    mut hl: Highlighter,
+    d: phig.doc.Doc,
+    s: phig.view.paint.Scene,
+    idx: u64,
+    kind: phig.domain.LineKind,
+    text: str,
+    begin: u64,
+    end: u64,
+    base: terminal.Style,
+    mono: bool,
+    marks: [(u64, u64)],
+    word_bg: terminal.Color,
+    text_x: u64,
+    y: u64,
+    max_cols: u64,
+    query: str,
+) {
+    if kind is .Removed {
+        let ok = s.syntax && !mono && lex_diff_side(mut hl, d, true, idx, text)
+        if ok {
+            paint_diff_text(mut g, s.theme, text_x, y, max_cols, text, begin, end, base, true, hl.old.spans, marks, word_bg, query)
+        } else {
+            paint_diff_text(mut g, s.theme, text_x, y, max_cols, text, begin, end, base, false, [], marks, word_bg, query)
+        }
+    } else if kind is .Added {
+        let ok = s.syntax && !mono && lex_diff_side(mut hl, d, false, idx, text)
+        if ok {
+            paint_diff_text(mut g, s.theme, text_x, y, max_cols, text, begin, end, base, true, hl.new.spans, marks, word_bg, query)
+        } else {
+            paint_diff_text(mut g, s.theme, text_x, y, max_cols, text, begin, end, base, false, [], marks, word_bg, query)
+        }
+    } else {
+        let ok_old = s.syntax && !mono && lex_diff_side(mut hl, d, true, idx, text)
+        let ok = ok_old && lex_diff_side(mut hl, d, false, idx, text)
+        if ok {
+            paint_diff_text(mut g, s.theme, text_x, y, max_cols, text, begin, end, base, true, hl.new.spans, marks, word_bg, query)
+        } else {
+            paint_diff_text(mut g, s.theme, text_x, y, max_cols, text, begin, end, base, false, [], marks, word_bg, query)
+        }
+    }
+}
+
+priv fn draw_unified_line(
+    mut g: terminal.Grid,
+    mut hl: Highlighter,
+    d: phig.doc.Doc,
+    s: phig.view.paint.Scene,
+    r: phig.layout.Rect,
+    row: phig.doc.Row,
+    y: u64,
+    bg: terminal.Color,
+    query: str,
+    cols: Cols,
+) {
+    let idx = row.a.to_u64()
+    if idx >= d.diff.lines.len() { return }
+    let line = d.diff.lines[idx]
+    let kind = line.kind
+    let text = diff_display_text(d, idx)
+    let (begin, end) = segment_range(text, cols.text, row.seg, d.look.wrap)
+    let (base, mono) = text_style_for_diff(s.theme, kind, bg)
+    let x = r.x + 2
+    let right = r.x + r.w
+    draw_unified_gutter(mut g, s.theme, x, y, right, cols.gutter, line, kind, row.seg, bg)
+    let text_x = std.num.min(x + cols.gutter, right)
+    if text_x >= right { return }
+    let marks = if kind is .Added || kind is .Removed { marks_for_line(d, idx) } else { [] }
+    let word_bg = if kind is .Removed { s.theme.removed_word_bg } else { s.theme.added_word_bg }
+    paint_unified_text(mut g, mut hl, d, s, idx, kind, text, begin, end, base, mono, marks, word_bg, text_x, y, right - text_x, query)
+}
+
+priv fn draw_pair_gutter(
+    mut g: terminal.Grid,
+    t: phig.theme.Theme,
+    x: u64,
+    y: u64,
+    right: u64,
+    gcols: u64,
+    line: phig.domain.DiffLine,
+    kind: phig.domain.LineKind,
+    is_old: bool,
+    seg: u32,
+    bg: terminal.Color,
+) {
+    let text_x = std.num.min(x + gcols, right)
+    if seg > 0 {
+        let arrow_x = text_x - 2
+        if arrow_x >= x && arrow_x < right {
+            phig.view.paint.glyph(mut g, arrow_x, y, t.glyphs.arrow, on(t.faint, bg))
+        }
+        return
+    }
+    let digits = if gcols >= 3 { gcols - 3 } else { 0 }
+    if digits > 0 && x + digits <= right {
+        let number = if is_old { line.old_no.to_u64() } else { line.new_no.to_u64() }
+        put_number(mut g, x, y, digits, number, on(t.faint, bg))
+    }
+    let sign_x = x + digits + 1
+    if sign_x < right {
+        if kind is .Added {
+            let _ = paint_all(mut g, t, sign_x, y, 1, "+", on(t.added, bg), "")
+        } else if kind is .Removed {
+            let _ = paint_all(mut g, t, sign_x, y, 1, "-", on(t.removed, bg), "")
+        }
+    }
+}
+
+priv fn paint_pair_text(
+    mut g: terminal.Grid,
+    mut hl: Highlighter,
+    d: phig.doc.Doc,
+    s: phig.view.paint.Scene,
+    idx: u64,
+    is_old: bool,
+    text: str,
+    begin: u64,
+    end: u64,
+    base: terminal.Style,
+    mono: bool,
+    marks: [(u64, u64)],
+    word_bg: terminal.Color,
+    text_x: u64,
+    y: u64,
+    max_cols: u64,
+    query: str,
+) {
+    let ok = s.syntax && !mono && lex_diff_side(mut hl, d, is_old, idx, text)
+    if ok {
+        if is_old {
+            paint_diff_text(mut g, s.theme, text_x, y, max_cols, text, begin, end, base, true, hl.old.spans, marks, word_bg, query)
+        } else {
+            paint_diff_text(mut g, s.theme, text_x, y, max_cols, text, begin, end, base, true, hl.new.spans, marks, word_bg, query)
+        }
+    } else {
+        paint_diff_text(mut g, s.theme, text_x, y, max_cols, text, begin, end, base, false, [], marks, word_bg, query)
+    }
+}
+
+priv fn draw_pair_side(
+    mut g: terminal.Grid,
+    mut hl: Highlighter,
+    d: phig.doc.Doc,
+    s: phig.view.paint.Scene,
+    x: u64,
+    w: u64,
+    is_old: bool,
+    idx: u64,
+    seg: u32,
+    y: u64,
+    bg: terminal.Color,
+    marks: [(u64, u64)],
+    word_bg: terminal.Color,
+    query: str,
+    cols: Cols,
+) {
+    if w == 0 || idx >= d.diff.lines.len() { return }
+    let right = x + w
+    let line = d.diff.lines[idx]
+    let kind = line.kind
+    let text = diff_display_text(d, idx)
+    let text_x = std.num.min(x + cols.gutter, right)
+    let (begin, end) = segment_range(text, cols.text, seg, d.look.wrap)
+    let (base, mono) = text_style_for_diff(s.theme, kind, bg)
+    draw_pair_gutter(mut g, s.theme, x, y, right, cols.gutter, line, kind, is_old, seg, bg)
+    if text_x >= right { return }
+    paint_pair_text(mut g, mut hl, d, s, idx, is_old, text, begin, end, base, mono, marks, word_bg, text_x, y, right - text_x, query)
+}
+
+priv fn pair_word_marks(
+    d: phig.doc.Doc,
+    old_ok: bool,
+    new_ok: bool,
+    old_idx: u64,
+    new_idx: u64,
+) -> (Vec<(u64, u64)>, Vec<(u64, u64)>) {
+    let old_marks: Vec<(u64, u64)> = []
+    let new_marks: Vec<(u64, u64)> = []
+    if old_ok && new_ok && diff_line_kind(d, old_idx) is .Removed && diff_line_kind(d, new_idx) is .Added {
+        let old_text = diff_display_text(d, old_idx)
+        let new_text = diff_display_text(d, new_idx)
+        let (om, nm) = phig.words.changed(old_text, new_text)
+        old_marks = om
+        new_marks = nm
+    }
+    (old_marks, new_marks)
+}
+
+priv fn draw_pair_content(
+    mut g: terminal.Grid,
+    mut hl: Highlighter,
+    d: phig.doc.Doc,
+    s: phig.view.paint.Scene,
+    r: phig.layout.Rect,
+    row: phig.doc.Row,
+    y: u64,
+    left_bg: terminal.Color,
+    right_bg: terminal.Color,
+    divider_bg: terminal.Color,
+    query: str,
+    cols: Cols,
+) {
+    let width = r.w - 2
+    if width == 0 { return }
+    let content_x = r.x + 2
+    let right = r.x + r.w
+    let left_w = (width - 1) / 2
+    let right_w = width - left_w - 1
+    let divider_x = content_x + left_w
+    let right_x = divider_x + 1
+    phig.view.paint.glyph(mut g, divider_x, y, s.theme.glyphs.vline, on(s.theme.faint, divider_bg))
+    let old_ok = row.a != phig.doc.NONE && row.a.to_u64() < d.diff.lines.len()
+    let new_ok = row.b != phig.doc.NONE && row.b.to_u64() < d.diff.lines.len()
+    let old_idx = row.a.to_u64()
+    let new_idx = row.b.to_u64()
+    let (old_marks, new_marks) = pair_word_marks(d, old_ok, new_ok, old_idx, new_idx)
+    if old_ok {
+        draw_pair_side(mut g, mut hl, d, s, content_x, left_w, true, old_idx, row.seg, y, left_bg, old_marks, s.theme.removed_word_bg, query, cols)
+    }
+    if new_ok && right_w > 0 && right_x < right {
+        draw_pair_side(mut g, mut hl, d, s, right_x, right_w, false, new_idx, row.seg, y, right_bg, new_marks, s.theme.added_word_bg, query, cols)
+    }
+}
+
+priv fn draw_source_row(
+    mut g: terminal.Grid,
+    mut hl: Highlighter,
+    d: phig.doc.Doc,
+    s: phig.view.paint.Scene,
+    r: phig.layout.Rect,
+    row: phig.doc.Row,
+    y: u64,
+    bg: terminal.Color,
+    query: str,
+    cols: Cols,
+) {
+    let idx = row.a.to_u64()
+    let x = r.x + 2
+    let right = r.x + r.w
+    let gcols = cols.gutter
+    let digits = if gcols >= 2 { gcols - 2 } else { 0 }
+    let text_x = std.num.min(x + gcols, right)
+    let text = source_line_text(d, idx)
+    let (begin, end) = segment_range(text, cols.text, row.seg, d.look.wrap)
+    if row.seg > 0 {
+        let arrow_x = text_x - 2
+        if arrow_x >= x && arrow_x < right {
+            phig.view.paint.glyph(mut g, arrow_x, y, s.theme.glyphs.arrow, on(s.theme.faint, bg))
+        }
+    } else if digits > 0 && x + digits <= right {
+        put_number(mut g, x, y, digits, idx + 1, on(s.theme.faint, bg))
+    }
+    if text_x >= right { return }
+    let lang = subject_lang(d)
+    let active = s.syntax && lang.len() > 0
+    let base = on(s.theme.text, bg)
+    if active {
+        hl.src.ensure_source_line(d, idx, lang, false)
+        let _ = paint_text(mut g, s.theme, text_x, y, right - text_x, text, begin, end, base, true, hl.src.spans, [], .Default, query)
+    } else {
+        let _ = paint_text(mut g, s.theme, text_x, y, right - text_x, text, begin, end, base, false, [], [], .Default, query)
+    }
+}
+
+priv fn draw_blame_attribution(
+    mut g: terminal.Grid,
+    t: phig.theme.Theme,
+    x: u64,
+    y: u64,
+    right: u64,
+    line: phig.domain.BlameLine,
+    attr: u64,
+    now: i64,
+    bg: terminal.Color,
+    query: str,
+) {
+    let room = if right > x { std.num.min(attr, right - x) } else { 0 }
+    if room == 0 { return }
+    let id_cols = if attr >= 30 { 8 } else { 7 }
+    let age_cols: u64 = 4
+    let author_cols = if room > id_cols + 1 + age_cols + 1 { room - id_cols - 1 - age_cols - 1 } else { 0 }
+    let at = x
+    let id = line.id.short(id_cols)
+    at = put_piece(mut g, t, at, y, right, id, t.id, bg, query)
+    if at >= right { return }
+    at += 1
+    if line.author_time is .Some(time) && at < right {
+        let age = safe_age(now, time)
+        let age_w = std.text.str_width(age)
+        let age_room = std.num.min(age_cols, right - at)
+        if age_w < age_cols {
+            at = advance_clamped(at, age_cols - age_w, right)
+        }
+        let _ = paint_all(mut g, t, at, y, age_room, age, on(t.muted, bg), query)
+        at = advance_clamped(at, std.num.min(age_w, age_cols), right)
+    } else if line.author_time is .None {
+        at = advance_clamped(at, age_cols, right)
+    }
+    if at >= right { return }
+    at += 1
+    if author_cols > 0 && at < right {
+        let _ = put_fitted(mut g, t, at, y, std.num.min(author_cols, right - at), safe(line.author), on(t.text, bg), query)
+    }
+}
+
+priv fn blame_repeats(d: phig.doc.Doc, row_index: u64, line: phig.domain.BlameLine) -> bool {
+    if row_index == 0 { return false }
+    let prev = d.rows[row_index - 1]
+    if !(prev.kind is .Blame) || prev.a.to_u64() >= d.blame.len() { return false }
+    d.blame[prev.a.to_u64()].id == line.id
+}
+
+priv fn draw_blame_gutter(
+    mut g: terminal.Grid,
+    d: phig.doc.Doc,
+    s: phig.view.paint.Scene,
+    r: phig.layout.Rect,
+    row_index: u64,
+    row: phig.doc.Row,
+    line: phig.domain.BlameLine,
+    x: u64,
+    right: u64,
+    attr: u64,
+    digits: u64,
+    text_x: u64,
+    y: u64,
+    bg: terminal.Color,
+    query: str,
+) {
+    if row.seg > 0 {
+        let arrow_x = text_x - 2
+        if arrow_x >= x && arrow_x < right {
+            phig.view.paint.glyph(mut g, arrow_x, y, s.theme.glyphs.arrow, on(s.theme.faint, bg))
+        }
+        return
+    }
+    if !blame_repeats(d, row_index, line) {
+        draw_blame_attribution(mut g, s.theme, x, y, right, line, attr, s.now, bg, query)
+    }
+    let num_x = x + attr
+    if digits > 0 && num_x + digits <= right {
+        put_number(mut g, num_x, y, digits, line.final_line, on(s.theme.faint, bg))
+    }
+}
+
+priv fn draw_blame_row(
+    mut g: terminal.Grid,
+    mut hl: Highlighter,
+    d: phig.doc.Doc,
+    s: phig.view.paint.Scene,
+    r: phig.layout.Rect,
+    row_index: u64,
+    row: phig.doc.Row,
+    y: u64,
+    bg: terminal.Color,
+    query: str,
+    cols: Cols,
+) {
+    let idx = row.a.to_u64()
+    if idx >= d.blame.len() { return }
+    let line = d.blame[idx]
+    let x = r.x + 2
+    let right = r.x + r.w
+    let attr: u64 = if d.width < 90 { 18 } else { 30 }
+    let gcols = cols.gutter
+    let digits = if gcols > attr + 2 { gcols - attr - 2 } else { 0 }
+    let text_x = std.num.min(x + gcols, right)
+    let text = blame_line_text(d, idx)
+    let (begin, end) = segment_range(text, cols.text, row.seg, d.look.wrap)
+    draw_blame_gutter(mut g, d, s, r, row_index, row, line, x, right, attr, digits, text_x, y, bg, query)
+    if text_x >= right { return }
+    let lang = subject_lang(d)
+    let base = on(s.theme.text, bg)
+    if s.syntax && lang.len() > 0 {
+        hl.src.ensure_source_line(d, idx, lang, true)
+        let _ = paint_text(mut g, s.theme, text_x, y, right - text_x, text, begin, end, base, true, hl.src.spans, [], .Default, query)
+    } else {
+        let _ = paint_text(mut g, s.theme, text_x, y, right - text_x, text, begin, end, base, false, [], [], .Default, query)
+    }
+}
+
+priv fn draw_note(
+    mut g: terminal.Grid,
+    d: phig.doc.Doc,
+    s: phig.view.paint.Scene,
+    r: phig.layout.Rect,
+    row: phig.doc.Row,
+    y: u64,
+    bg: terminal.Color,
+    query: str,
+    cols: Cols,
+) {
+    let idx = row.a.to_u64()
+    if idx >= d.diff.lines.len() { return }
+    let bytes = phig.domain.Diff.line_text(d.diff, idx)
+    let text = display_tabs(bytes)
+    let x = r.x + 2
+    let right = r.x + r.w
+    let text_x = std.num.min(x + cols.gutter, right)
+    let (begin, end) = segment_range(text, cols.text, row.seg, d.look.wrap)
+    if row.seg > 0 {
+        let arrow_x = text_x - 2
+        if arrow_x >= x && arrow_x < right {
+            phig.view.paint.glyph(mut g, arrow_x, y, s.theme.glyphs.arrow, on(s.theme.faint, bg))
+        }
+    }
+    if text_x >= right { return }
+    let _ = paint_text(mut g, s.theme, text_x, y, right - text_x, text, begin, end, on(s.theme.muted, bg), false, [], [], .Default, query)
+}
+
+
+priv fn draw_marker(mut g: terminal.Grid, t: phig.theme.Theme, x: u64, y: u64, focused: bool, bg: terminal.Color) {
+    let style = if focused { on(t.accent, bg) } else { on(t.muted, bg) }
+    phig.view.paint.glyph(mut g, x, y, t.glyphs.cursor, style)
+}
+
+priv fn draw_banner_row(
+    mut g: terminal.Grid,
+    d: phig.doc.Doc,
+    s: phig.view.paint.Scene,
+    r: phig.layout.Rect,
+    file_idx: u64,
+    y: u64,
+    cursor: bool,
+    focused: bool,
+    cw: CountWidths,
+    query: str,
+) {
+    clear_row(mut g, r, y)
+    fill_bg(mut g, r.x, y, r.w, s.theme.banner_bg)
+    if cursor {
+        let cursor_color = if focused { s.theme.cursor_bg } else { s.theme.idle_bg }
+        let marker_bg: terminal.Color = if !bg_default(cursor_color) { cursor_color } else { s.theme.banner_bg }
+        draw_marker(mut g, s.theme, r.x, y, focused, marker_bg)
+    }
+    draw_banner(mut g, d, s.theme, r, file_idx, y, s.theme.banner_bg, cw, query)
+}
+
+priv fn file_of_line(d: phig.doc.Doc, line_idx: u64) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = d.diff.files.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if d.diff.files[mid].header.to_u64() <= line_idx { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 { return .None }
+    let idx = lo - 1
+    if line_idx < d.diff.files[idx].end.to_u64() { .Some(idx) } else { .None }
+}
+
+priv fn previous_file_index(d: phig.doc.Doc, row_index: u64) -> Option<u64> {
+    let i = row_index
+    let steps: u64 = 0
+    while i > 0 && steps < 64 {
+        i -= 1
+        steps += 1
+        let row = d.rows[i]
+        if row.kind is .Hidden { continue }
+        if row.kind is .File {
+            if row.a.to_u64() < d.diff.files.len() { return .Some(row.a.to_u64()) }
+            return .None
+        }
+        if row.kind is .Hunk {
+            if row.a.to_u64() < d.diff.hunks.len() { return .Some(d.diff.hunks[row.a.to_u64()].file.to_u64()) }
+            return .None
+        }
+        if row.kind is .Line || row.kind is .Note {
+            if row.a.to_u64() < d.diff.lines.len() { return file_of_line(d, row.a.to_u64()) }
+            return .None
+        }
+        if row.kind is .Pair {
+            if row.a != phig.doc.NONE && row.a.to_u64() < d.diff.lines.len() {
+                return file_of_line(d, row.a.to_u64())
+            }
+            if row.b != phig.doc.NONE && row.b.to_u64() < d.diff.lines.len() {
+                return file_of_line(d, row.b.to_u64())
+            }
+            return .None
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn top_file_index(d: phig.doc.Doc) -> Option<u64> {
+    if d.top >= d.rows.len() { return .None }
+    let row = d.rows[d.top]
+    match row.kind {
+        .Hunk => {
+            if row.a.to_u64() < d.diff.hunks.len() { .Some(d.diff.hunks[row.a.to_u64()].file.to_u64()) } else { .None }
+        }
+        .Line | .Note => {
+            if row.a.to_u64() < d.diff.lines.len() { file_of_line(d, row.a.to_u64()) } else { .None }
+        }
+        .Pair => {
+            if row.a != phig.doc.NONE && row.a.to_u64() < d.diff.lines.len() {
+                file_of_line(d, row.a.to_u64())
+            } else if row.b != phig.doc.NONE && row.b.to_u64() < d.diff.lines.len() {
+                file_of_line(d, row.b.to_u64())
+            } else {
+                .None
+            }
+        }
+        .Hidden => previous_file_index(d, d.top),
+        _ => .None
+    }
+}
+
+priv fn human_size(bytes: u64) -> str {
+    if bytes < 1024 { return "${bytes} B" }
+    let value = bytes.to_f64()
+    let unit: u64 = 0
+    while value >= 1024.0 && unit < 5 {
+        value = value / 1024.0
+        unit += 1
+    }
+    let tenths = (value * 10.0 + 0.5).to_u64()
+    "${tenths / 10}.${tenths % 10} ${SIZE_UNITS[unit - 1]}"
+}
+
+priv fn explanation_message(d: phig.doc.Doc) -> Option<str> {
+    match d.subject {
+        .File { path: _, rev: _ } => {
+            if d.blob is .Some(b) {
+                if b.binary is .Some(flag) && flag {
+                    return .Some("Binary file, ${human_size(b.size)}")
+                }
+                if b.bytes.is_empty() {
+                    return .Some("Empty file")
+                }
+            }
+            .None
+        }
+        .Blame { path: _, rev: _ } => {
+            if d.blame.is_empty() { .Some("No blame lines") } else { .None }
+        }
+        .Commit { .. } | .Compare { .. } | .Working { .. } => {
+            if d.diff.files.is_empty() { .Some("No changes") } else { .None }
+        }
+    }
+}
+
+priv fn draw_pair_row(
+    mut g: terminal.Grid,
+    mut hl: Highlighter,
+    d: phig.doc.Doc,
+    s: phig.view.paint.Scene,
+    r: phig.layout.Rect,
+    row: phig.doc.Row,
+    cursor: bool,
+    focused: bool,
+    y: u64,
+    query: str,
+    cols: Cols,
+) {
+    let cursor_color = if focused { s.theme.cursor_bg } else { s.theme.idle_bg }
+    clear_row(mut g, r, y)
+    let old_ok = row.a != phig.doc.NONE && row.a.to_u64() < d.diff.lines.len()
+    let new_ok = row.b != phig.doc.NONE && row.b.to_u64() < d.diff.lines.len()
+    let old_kind: phig.domain.LineKind = if old_ok { diff_line_kind(d, row.a.to_u64()) } else { .Metadata }
+    let new_kind: phig.domain.LineKind = if new_ok { diff_line_kind(d, row.b.to_u64()) } else { .Metadata }
+    let left_bg: terminal.Color = if old_ok && old_kind is .Removed { s.theme.removed_bg } else { .Default }
+    let right_bg: terminal.Color = if new_ok && new_kind is .Added { s.theme.added_bg } else { .Default }
+    let left_fill: terminal.Color = if bg_default(left_bg) && cursor { cursor_color } else { left_bg }
+    let right_fill: terminal.Color = if bg_default(right_bg) && cursor { cursor_color } else { right_bg }
+    let content_x = r.x + 2
+    let width = r.w - 2
+    let left_w = if width > 1 { (width - 1) / 2 } else { 0 }
+    let right_w = if width > left_w + 1 { width - left_w - 1 } else { 0 }
+    let divider_x = content_x + left_w
+    fill_bg(mut g, content_x, y, left_w, left_fill)
+    fill_bg(mut g, divider_x + 1, y, right_w, right_fill)
+    let divider_bg: terminal.Color = if cursor && !bg_default(cursor_color) { cursor_color } else { .Default }
+    if !bg_default(divider_bg) { fill_bg(mut g, divider_x, y, 1, divider_bg) }
+    if cursor {
+        if !bg_default(cursor_color) { fill_bg(mut g, r.x, y, std.num.min(2, r.w), cursor_color) }
+        let marker_bg: terminal.Color = if !bg_default(cursor_color) { cursor_color } else { .Default }
+        draw_marker(mut g, s.theme, r.x, y, focused, marker_bg)
+    }
+    draw_pair_content(mut g, mut hl, d, s, r, row, y, left_fill, right_fill, divider_bg, query, cols)
+}
+
+priv fn prepare_row_bg(
+    mut g: terminal.Grid,
+    t: phig.theme.Theme,
+    r: phig.layout.Rect,
+    y: u64,
+    base_bg: terminal.Color,
+    cursor: bool,
+    focused: bool,
+) -> terminal.Color {
+    let cursor_color = if focused { t.cursor_bg } else { t.idle_bg }
+    if !bg_default(base_bg) {
+        fill_bg(mut g, r.x + 2, y, r.w - 2, base_bg)
+    }
+    if cursor && !bg_default(cursor_color) {
+        if bg_default(base_bg) {
+            fill_bg(mut g, r.x, y, r.w, cursor_color)
+        } else {
+            fill_bg(mut g, r.x, y, std.num.min(2, r.w), cursor_color)
+        }
+    }
+    if cursor {
+        let marker_bg: terminal.Color = if !bg_default(cursor_color) { cursor_color } else { .Default }
+        draw_marker(mut g, t, r.x, y, focused, marker_bg)
+    }
+    if !bg_default(base_bg) {
+        base_bg
+    } else if cursor && !bg_default(cursor_color) {
+        cursor_color
+    } else {
+        .Default
+    }
+}
+
+priv fn text_cols_for(d: phig.doc.Doc, gutter: u64) -> u64 {
+    let is_diff = d.subject is .Commit { .. } || d.subject is .Compare { .. } || d.subject is .Working { .. }
+    let split = is_diff && d.look.split && d.width >= phig.doc.SPLIT_MIN_COLS
+    let room: u64 = if split {
+        if d.width > 1 { (d.width - 1) / 2 } else { 0 }
+    } else {
+        d.width
+    }
+    if room <= gutter { 0 } else { room - gutter }
+}
+
+priv fn draw_row(
+    mut g: terminal.Grid,
+    mut hl: Highlighter,
+    d: phig.doc.Doc,
+    a: phig.app.App,
+    s: phig.view.paint.Scene,
+    r: phig.layout.Rect,
+    row_index: u64,
+    y: u64,
+    focused: bool,
+    cw: CountWidths,
+    cols: Cols,
+) {
+    if row_index >= d.rows.len() { return }
+    let row = d.rows[row_index]
+    let query = a.search.query
+    let cursor = row_index == d.cursor
+    if row.kind is .File {
+        draw_banner_row(mut g, d, s, r, row.a.to_u64(), y, cursor, focused, cw, query)
+        return
+    }
+    if row.kind is .Pair {
+        draw_pair_row(mut g, mut hl, d, s, r, row, cursor, focused, y, query, cols)
+        return
+    }
+    clear_row(mut g, r, y)
+    let base_bg: terminal.Color = if row.kind is .Line {
+        line_bg(s.theme, diff_line_kind(d, row.a.to_u64()))
+    } else {
+        .Default
+    }
+    let content_bg = prepare_row_bg(mut g, s.theme, r, y, base_bg, cursor, focused)
+    match row.kind {
+        .Blank => ()
+        .Title => draw_title(mut g, d, s.theme, r, y, content_bg, query)
+        .Meta => draw_meta(mut g, d, s.theme, s.now, r, row, y, content_bg, query)
+        .Body => draw_body(mut g, d, s.theme, r, row, y, content_bg, query)
+        .Stat => draw_stat(mut g, d, s.theme, r, y, content_bg, query)
+        .FileStat => draw_filestat(mut g, d, s.theme, r, row, y, content_bg, cw, query)
+        .Hunk => draw_hunk(mut g, d, s.theme, r, row, y, content_bg, query)
+        .Line => draw_unified_line(mut g, mut hl, d, s, r, row, y, content_bg, query, cols)
+        .Note => draw_note(mut g, d, s, r, row, y, content_bg, query, cols)
+        .Hidden => draw_hidden(mut g, s.theme, r, row, y, content_bg)
+        .Source => draw_source_row(mut g, mut hl, d, s, r, row, y, content_bg, query, cols)
+        .Blame => draw_blame_row(mut g, mut hl, d, s, r, row_index, row, y, content_bg, query, cols)
+        .File | .Pair => ()
+    }
+}
+
+priv fn draw_truncated_notice(
+    mut g: terminal.Grid,
+    d: phig.doc.Doc,
+    s: phig.view.paint.Scene,
+    r: phig.layout.Rect,
+    query: str,
+) {
+    let y = r.y + r.h - 1
+    clear_row(mut g, r, y)
+    let msg = if d.diff.truncated { "diff truncated at configured limit" } else { "file truncated at configured limit" }
+    let _ = paint_all(mut g, s.theme, r.x + 2, y, r.w - 2, msg, on(s.theme.warning, .Default), query)
+}
+
+priv fn draw_explanation(
+    mut g: terminal.Grid,
+    d: phig.doc.Doc,
+    s: phig.view.paint.Scene,
+    r: phig.layout.Rect,
+    avail: u64,
+    drawn: u64,
+    query: str,
+) {
+    if explanation_message(d) is .Some(msg) {
+        if drawn < avail && d.top + drawn >= d.rows.len() {
+            let y = r.y + drawn
+            clear_row(mut g, r, y)
+            let _ = paint_all(mut g, s.theme, r.x + 2, y, r.w - 2, msg, on(s.theme.muted, .Default), query)
+        }
+    }
+}
+
+pub fn draw(mut g: terminal.Grid, d: phig.doc.Doc, a: phig.app.App, s: phig.view.paint.Scene, r: phig.layout.Rect, focused: bool) {
+    if r.w == 0 || r.h == 0 { return }
+    if d.loading {
+        phig.view.chrome.blank(mut g, s, r, "Loading", "")
+        return
+    }
+    if d.failure is .Some(f) {
+        phig.view.chrome.blank(mut g, s, r, "Could not ${f.what}", f.detail)
+        return
+    }
+    if r.w < 3 { return }
+    let query = a.search.query
+    let hl = highlighter()
+    let cw = count_widths(d)
+    let gutter = phig.doc.Doc.gutter_cols(d)
+    let cols = Cols { gutter, text: text_cols_for(d, gutter) }
+    let trunc_diff = d.diff.truncated
+    let trunc_blob = d.blob is .Some(b) && b.truncated
+    let truncated = trunc_diff || trunc_blob
+    let avail = if truncated && r.h > 1 { r.h - 1 } else { r.h }
+    let sticky = top_file_index(d)
+    let drawn: u64 = 0
+    for i in 0..avail {
+        let y = r.y + i
+        if i == 0 && sticky is .Some(f) {
+            draw_banner_row(mut g, d, s, r, f, y, d.cursor == d.top, focused, cw, query)
+            drawn += 1
+            continue
+        }
+        let ri = d.top + i
+        if ri >= d.rows.len() { break }
+        draw_row(mut g, mut hl, d, a, s, r, ri, y, focused, cw, cols)
+        drawn += 1
+    }
+    if truncated && r.h > 1 { draw_truncated_notice(mut g, d, s, r, query) }
+    draw_explanation(mut g, d, s, r, avail, drawn, query)
+}

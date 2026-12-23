@@ -1,0 +1,1560 @@
+namespace phig.view.document
+
+priv fn color(idx: u8) -> terminal.Color { terminal.Color.Palette { idx } }
+
+priv fn fg(idx: u8) -> terminal.Style {
+    terminal.Style { fg: color(idx), bg: .Default, attr: terminal.ATTR_NONE }
+}
+
+priv fn glyphs(ascii: bool) -> phig.theme.Glyphs {
+    if ascii {
+        phig.theme.Glyphs {
+            cursor: '>'
+            vline: '|'
+            hline: '-'
+            ellipsis: '~'
+            folded: '>'
+            unfolded: 'v'
+            commit: '*'
+            merge: 'M'
+            root: 'o'
+            more_lanes: '~'
+            edges: [32; 16]
+            bar: '#'
+            tree_branch: '|'
+            tree_last: '`'
+            bullet: '*'
+            arrow: '>'
+            minus: '-'
+        }
+    } else {
+        phig.theme.Glyphs {
+            cursor: '>'
+            vline: 0x2502u32
+            hline: 0x2500u32
+            ellipsis: 0x2026u32
+            folded: 0x25b8u32
+            unfolded: 0x25beu32
+            commit: 0x25cfu32
+            merge: 'M'
+            root: 'o'
+            more_lanes: '~'
+            edges: [32; 16]
+            bar: 0x2588u32
+            tree_branch: 0x251cu32
+            tree_last: 0x2514u32
+            bullet: '*'
+            arrow: 0x2192u32
+            minus: 0x2212u32
+        }
+    }
+}
+
+priv fn make_theme(ascii: bool, mono: bool, quiet_bg: bool) -> phig.theme.Theme {
+    let cb: terminal.Color = if quiet_bg && !mono { color(100) } else { .Default }
+    let ib: terminal.Color = if quiet_bg && !mono { color(101) } else { .Default }
+    let bb: terminal.Color = if quiet_bg && !mono { color(102) } else { .Default }
+    let ab: terminal.Color = if quiet_bg && !mono { color(103) } else { .Default }
+    let rb: terminal.Color = if quiet_bg && !mono { color(104) } else { .Default }
+    let awb: terminal.Color = if quiet_bg && !mono { color(105) } else { .Default }
+    let rwb: terminal.Color = if quiet_bg && !mono { color(106) } else { .Default }
+    let found = terminal.Style { fg: color(70), bg: .Default, attr: terminal.ATTR_UNDERLINE }
+    phig.theme.Theme {
+        dark: true
+        mono
+        ascii
+        glyphs: glyphs(ascii)
+        text: fg(1)
+        strong: fg(2)
+        muted: fg(3)
+        faint: fg(4)
+        accent: fg(5)
+        added: fg(6)
+        removed: fg(7)
+        warning: fg(8)
+        error: fg(9)
+        found
+        hunk: fg(11)
+        id: fg(12)
+        ref_head: fg(13)
+        ref_local: fg(14)
+        ref_remote: fg(15)
+        ref_tag: fg(16)
+        cursor_bg: cb
+        idle_bg: ib
+        banner_bg: bb
+        added_bg: ab
+        removed_bg: rb
+        added_word_bg: awb
+        removed_word_bg: rwb
+        overlay_bg: color(107)
+        lanes: [color(108)]
+    }
+}
+
+priv fn scene_at(now: i64, ascii: bool, mono: bool, quiet_bg: bool) -> phig.view.paint.Scene {
+    phig.view.paint.Scene {
+        theme: make_theme(ascii, mono, quiet_bg)
+        dates: .Relative
+        now
+        utc_offset: 0
+        syntax: true
+    }
+}
+
+priv fn scene(ascii: bool, mono: bool, quiet_bg: bool) -> phig.view.paint.Scene {
+    scene_at(1_800_000_000, ascii, mono, quiet_bg)
+}
+
+priv fn path_of(s: str) -> phig.domain.Path {
+    let bytes: [u8] = s
+    phig.domain.Path.of(bytes)
+}
+
+priv fn oid(hex: str) -> phig.domain.Oid {
+    let bytes: [u8] = hex
+    let parsed = phig.domain.Oid.parse(bytes)
+    if parsed is .Some(id) { return id }
+    phig.domain.Oid { len: 20, raw: [0u8; 32] }
+}
+
+priv fn test_app(query: str) -> phig.app.App {
+    let repo = phig.domain.Repository {
+        root: path_of("/repo")
+        git_dir: path_of("/repo/.git")
+        bare: false
+        format: .Sha1
+        git_version: "2.45.0"
+        head: .None
+        branch: .None
+    }
+    let range = phig.domain.Range { rev: .None }
+    let history = phig.app.History { range, graph: phig.graph.Graph {} }
+    let a = phig.app.App {
+        repo
+        options: phig.app.Options {}
+        bindings: phig.keys.Bindings { by_key: Map.new() }
+        commands: []
+        history
+        cols: 120
+        rows: 30
+    }
+    a.search.query = query.clone()
+    a
+}
+
+struct LineSpec {
+    kind: phig.domain.LineKind
+    old_no: u32 = 0
+    new_no: u32 = 0
+    text: str
+}
+
+priv fn diff_from(specs: [LineSpec]) -> phig.domain.Diff {
+    let buf = std.bytes.Bytes.new()
+    let lines: Vec<phig.domain.DiffLine> = []
+    for spec in specs {
+        let start = buf.len()
+        buf.push_str(spec.text)
+        let end = buf.len()
+        lines.push(phig.domain.DiffLine {
+            kind: spec.kind
+            start: start.to_u32()
+            end: end.to_u32()
+            old_no: spec.old_no
+            new_no: spec.new_no
+        })
+    }
+    phig.domain.Diff { text: buf.into_vec(), lines, files: [], hunks: [], truncated: false }
+}
+
+priv fn file_new(header: u32, end: u32, path: str, change: phig.domain.Change, added: u32, removed: u32) -> phig.domain.DiffFile {
+    phig.domain.DiffFile {
+        header
+        end
+        old_path: .None
+        new_path: .Some(path_of(path))
+        change
+        binary: false
+        added
+        removed
+        first_hunk: 0
+        end_hunk: 0
+    }
+}
+
+priv fn file_both(header: u32, end: u32, old: str, new: str, change: phig.domain.Change, added: u32, removed: u32) -> phig.domain.DiffFile {
+    phig.domain.DiffFile {
+        header
+        end
+        old_path: .Some(path_of(old))
+        new_path: .Some(path_of(new))
+        change
+        binary: false
+        added
+        removed
+        first_hunk: 0
+        end_hunk: 0
+    }
+}
+
+priv fn hunk_at(header: u32, file: u32, old_start: u32, old_lines: u32, new_start: u32, new_lines: u32) -> phig.domain.Hunk {
+    phig.domain.Hunk { header, file, old_start, old_lines, new_start, new_lines }
+}
+
+priv fn make_doc(move subject: phig.doc.Subject, width: u64, rows: [phig.doc.Row]) -> phig.doc.Doc {
+    let d = phig.doc.Doc { subject, loading: false, width, diff: phig.domain.Diff.empty() }
+    for row in rows { d.rows.push(row) }
+    d
+}
+
+priv fn make_spans(s: str) -> Vec<phig.doc.TextSpan> {
+    let bytes: [u8] = s
+    let out: Vec<phig.doc.TextSpan> = []
+    let start: u64 = 0
+    for i in 0..bytes.len() {
+        if bytes[i] == '\n' {
+            out.push(phig.doc.TextSpan { start: start.to_u32(), end: i.to_u32() })
+            start = i + 1
+        }
+    }
+    if start < bytes.len() {
+        out.push(phig.doc.TextSpan { start: start.to_u32(), end: bytes.len().to_u32() })
+    }
+    out
+}
+
+priv fn make_blob(text: str, binary: bool, truncated: bool) -> phig.domain.Blob {
+    let bytes = std.bytes.of_str(text)
+    phig.domain.Blob {
+        id: oid("1111111111111111111111111111111111111111")
+        path: .None
+        bytes
+        size: text.len()
+        binary: .Some(binary)
+        truncated
+    }
+}
+
+priv fn blame_line(
+    final_line: u64,
+    id: phig.domain.Oid,
+    author: str,
+    time: Option<i64>,
+    content: str,
+) -> phig.domain.BlameLine {
+    let bytes: [u8] = content
+    phig.domain.BlameLine {
+        final_line
+        original_line: final_line
+        id
+        author: author.clone()
+        author_mail: "a@x"
+        author_time: time
+        summary: "subject"
+        filename: path_of("src/main.rs")
+        content: bytes.to_vec()
+        boundary: false
+        previous: .None
+    }
+}
+
+priv fn sentinel(mut g: terminal.Grid) {
+    let style = terminal.Style { fg: color(200), bg: color(201), attr: terminal.ATTR_BOLD }
+    for y in 0..g.rows {
+        for x in 0..g.cols {
+            terminal.put_char(mut g, x, y, std.text.Char('X'), style)
+        }
+    }
+}
+
+priv fn assert_sentinel_outside(g: terminal.Grid, r: phig.layout.Rect) {
+    let style = terminal.Style { fg: color(200), bg: color(201), attr: terminal.ATTR_BOLD }
+    for y in 0..g.rows {
+        for x in 0..g.cols {
+            if !(x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h) {
+                assert terminal.cell_text(g, x, y) == "X"
+                assert terminal.cell_style(g, x, y) == style
+            }
+        }
+    }
+}
+
+priv fn row_span(g: terminal.Grid, from: u64, count: u64, y: u64) -> str {
+    let out = ""
+    for c in from..from + count { out.push(terminal.cell_text(g, c, y)) }
+    out
+}
+
+priv fn row_trim(g: terminal.Grid, cols: u64, y: u64) -> str {
+    let out = ""
+    for c in 0..cols { out.push(terminal.cell_text(g, c, y)) }
+    std.text.trim_end(out)
+}
+
+priv fn with_bg(style: terminal.Style, bg: terminal.Color) -> terminal.Style {
+    phig.view.paint.on(style, bg)
+}
+
+priv fn mono_theme_scene() -> phig.view.paint.Scene { scene(false, true, false) }
+priv fn color_scene() -> phig.view.paint.Scene { scene(false, false, true) }
+priv fn ascii_scene() -> phig.view.paint.Scene { scene(true, false, true) }
+
+test "commit title is strong and ellipsized, and stash titles come first" {
+    let s = color_scene()
+    let c = phig.domain.Commit {
+        id: oid("0123456789abcdef0123456789abcdef01234567")
+        parents: []
+        author: phig.domain.Signature { name: "A", email: "a@x", time: 1_700_000_000, zone: "+0000" }
+        committer: phig.domain.Signature { name: "A", email: "a@x", time: 1_700_000_000, zone: "+0000" }
+        decorations: []
+        subject: "Fix the thing carefully"
+        body: ""
+    }
+    let d = make_doc(move .Commit { rev: "HEAD", parent: 0, title: "" }, 30, [
+        phig.doc.Row { kind: .Title },
+    ])
+    d.commit = .Some(c)
+    let a = test_app("")
+    let g = terminal.new_grid(40, 3)
+    draw(mut g, d, a, s, phig.layout.Rect { x: 0, y: 0, w: 32, h: 3 }, true)
+    assert std.text.trim_end(row_span(g, 2, 30, 0)) == "Fix the thing carefully"
+    let cb = s.theme.cursor_bg
+    assert terminal.cell_style(g, 2, 0) == with_bg(s.theme.strong, cb)
+    assert terminal.cell_style(g, 0, 0) == with_bg(s.theme.accent, cb)
+    assert terminal.cell_text(g, 0, 0) == ">"
+}
+
+priv fn signature(name: str, email: str, time: i64, zone: str) -> phig.domain.Signature {
+    phig.domain.Signature { name: name.clone(), email: email.clone(), time, zone: zone.clone() }
+}
+
+priv fn simple_commit(id_hex: str, subject: str) -> phig.domain.Commit {
+    phig.domain.Commit {
+        id: oid(id_hex)
+        parents: []
+        author: signature("Alice Smith", "alice@example.com", 1_798_033_380, "+0200")
+        committer: signature("Alice Smith", "alice@example.com", 1_798_033_380, "+0200")
+        decorations: []
+        subject: subject.clone()
+        body: ""
+    }
+}
+
+test "title: stash title muted before subject, and long subjects ellipsize" {
+    let s = color_scene()
+    let a = test_app("")
+    let d = make_doc(move .Commit { rev: "HEAD", parent: 0, title: "" }, 16, [
+        phig.doc.Row { kind: .Title },
+    ])
+    d.commit = .Some(simple_commit("0123456789abcdef0123456789abcdef01234567", "Fix the thing carefully"))
+    d.cursor = 99
+    let g = terminal.new_grid(20, 2)
+    draw(mut g, d, a, s, phig.layout.Rect { x: 0, y: 0, w: 18, h: 2 }, true)
+    assert row_span(g, 2, 16, 0) == "Fix the thing c…"
+    assert terminal.cell_style(g, 2, 0) == s.theme.strong
+    assert terminal.cell_style(g, 17, 0) == s.theme.strong
+
+    let d2 = make_doc(move .Commit { rev: "HEAD", parent: 0, title: "stash@{0}" }, 60, [
+        phig.doc.Row { kind: .Title },
+    ])
+    d2.commit = .Some(simple_commit("0123456789abcdef0123456789abcdef01234567", "WIP"))
+    d2.cursor = 99
+    let g2 = terminal.new_grid(62, 2)
+    draw(mut g2, d2, a, s, phig.layout.Rect { x: 0, y: 0, w: 60, h: 2 }, true)
+    assert std.text.trim_end(row_span(g2, 2, 58, 0)) == "stash@{0} WIP"
+    assert terminal.cell_style(g2, 2, 0) == s.theme.muted
+    assert terminal.cell_style(g2, 12, 0) == s.theme.strong
+}
+
+test "title: compare labels, working sides and file path labels" {
+    let s = color_scene()
+    let a = test_app("")
+    let g = terminal.new_grid(70, 6)
+    let exact = make_doc(move .Compare { base: "main", head: "feature", mode: .Exact }, 68, [
+        phig.doc.Row { kind: .Title },
+    ])
+    exact.cursor = 99
+    draw(mut g, exact, a, s, phig.layout.Rect { x: 0, y: 0, w: 70, h: 1 }, true)
+    assert std.text.trim_end(row_span(g, 2, 68, 0)) == "main → feature"
+    assert terminal.cell_style(g, 2, 0) == s.theme.strong
+    assert terminal.cell_style(g, 7, 0) == s.theme.muted
+    assert terminal.cell_style(g, 9, 0) == s.theme.strong
+
+    let merged = make_doc(move .Compare { base: "main", head: "feature", mode: .MergeBase }, 68, [
+        phig.doc.Row { kind: .Title },
+    ])
+    merged.cursor = 99
+    draw(mut g, merged, a, s, phig.layout.Rect { x: 0, y: 1, w: 70, h: 1 }, true)
+    assert std.text.trim_end(row_span(g, 2, 68, 1)) == "merge base of main and feature → feature"
+
+    let w1 = make_doc(move .Working { path: .None, side: phig.git.Side.All }, 68, [
+        phig.doc.Row { kind: .Title },
+    ])
+    w1.cursor = 99
+    draw(mut g, w1, a, s, phig.layout.Rect { x: 0, y: 2, w: 70, h: 1 }, true)
+    assert std.text.trim_end(row_span(g, 2, 68, 2)) == "Uncommitted changes"
+    assert terminal.cell_style(g, 2, 2) == s.theme.strong
+
+    let w2 = make_doc(move .Working { path: .Some(path_of("src/lib.rs")), side: phig.git.Side.Staged }, 68, [
+        phig.doc.Row { kind: .Title },
+    ])
+    w2.cursor = 99
+    draw(mut g, w2, a, s, phig.layout.Rect { x: 0, y: 3, w: 70, h: 1 }, true)
+    assert std.text.trim_end(row_span(g, 2, 68, 3)) == "Staged changes  src/lib.rs"
+    assert terminal.cell_style(g, 2, 3) == s.theme.strong
+    assert terminal.cell_style(g, 18, 3) == s.theme.muted
+    assert terminal.cell_style(g, 22, 3) == s.theme.strong
+
+    let w3 = make_doc(move .Working { path: .None, side: phig.git.Side.Unstaged }, 68, [
+        phig.doc.Row { kind: .Title },
+    ])
+    w3.cursor = 99
+    draw(mut g, w3, a, s, phig.layout.Rect { x: 0, y: 4, w: 70, h: 1 }, true)
+    assert std.text.trim_end(row_span(g, 2, 68, 4)) == "Unstaged changes"
+
+    let f = make_doc(move .File {
+        rev: "0123456789abcdef0123456789abcdef01234567"
+        path: path_of("src/main.rs")
+    }, 68, [phig.doc.Row { kind: .Title }])
+    f.cursor = 99
+    draw(mut g, f, a, s, phig.layout.Rect { x: 0, y: 5, w: 70, h: 1 }, true)
+    assert std.text.trim_end(row_span(g, 2, 68, 5)) == "src/main.rs at 01234567"
+    assert terminal.cell_style(g, 2, 5) == s.theme.muted
+    assert terminal.cell_style(g, 6, 5) == s.theme.strong
+    assert terminal.cell_style(g, 14, 5) == s.theme.muted
+}
+
+test "meta: id with ref badges, author and committer signatures, parents and compare rows" {
+    let now = 1_798_033_380 + 3 * 86_400
+    let s = scene_at(now, false, false, true)
+    let a = test_app("")
+    let p1 = oid("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    let p2 = oid("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    let c = simple_commit("0123456789abcdef0123456789abcdef01234567", "Subject")
+    c.parents.push(p1)
+    c.parents.push(p2)
+    c.decorations.push("HEAD -> refs/heads/main")
+    c.decorations.push("refs/heads/topic")
+    c.decorations.push("origin/main")
+    c.decorations.push("tag: refs/tags/v1")
+    c.decorations.push("refs/remotes/origin/HEAD")
+    c.committer = signature("Bob", "bob@x", 1_798_033_380, "-0500")
+    let rows = [
+        phig.doc.Row { kind: .Meta, a: phig.doc.META_ID },
+        phig.doc.Row { kind: .Meta, a: phig.doc.META_AUTHOR },
+        phig.doc.Row { kind: .Meta, a: phig.doc.META_COMMITTER },
+        phig.doc.Row { kind: .Meta, a: phig.doc.META_PARENTS },
+    ]
+    let d = make_doc(move .Commit { rev: "HEAD", parent: 1, title: "" }, 110, rows)
+    d.commit = .Some(c)
+    d.parent = .Some(p2)
+    d.cursor = 99
+    let g = terminal.new_grid(112, 5)
+    draw(mut g, d, a, s, phig.layout.Rect { x: 0, y: 0, w: 112, h: 5 }, true)
+
+    let id_line = std.text.trim_end(row_span(g, 2, 110, 0))
+    assert id_line == "0123456789abcdef0123456789abcdef01234567 HEAD→main topic origin/main tag:v1"
+    assert terminal.cell_style(g, 2, 0) == s.theme.id
+    assert terminal.cell_style(g, 43, 0) == s.theme.ref_head
+    assert terminal.cell_style(g, 47, 0) == s.theme.muted
+    assert terminal.cell_style(g, 48, 0) == s.theme.ref_head
+    assert terminal.cell_style(g, 53, 0) == s.theme.ref_local
+    assert terminal.cell_style(g, 59, 0) == s.theme.ref_remote
+    assert terminal.cell_style(g, 71, 0) == s.theme.ref_tag
+
+    assert std.text.trim_end(row_span(g, 2, 110, 1)) == "Alice Smith <alice@example.com>  3d ago  Wed 23 Dec 2026 15:43 +0200"
+    assert terminal.cell_style(g, 2, 1) == s.theme.strong
+    assert terminal.cell_style(g, 12, 1) == s.theme.strong
+    assert terminal.cell_style(g, 14, 1) == s.theme.muted
+    assert terminal.cell_style(g, 35, 1) == s.theme.muted
+
+    assert std.text.trim_end(row_span(g, 2, 110, 2)) == "committed by Bob <bob@x>  3d ago  Wed 23 Dec 2026 08:43 -0500"
+    assert terminal.cell_style(g, 2, 2) == s.theme.muted
+    assert terminal.cell_style(g, 15, 2) == s.theme.strong
+
+    assert std.text.trim_end(row_span(g, 2, 110, 3)) == "parents aaaaaaa bbbbbbb  P next"
+    assert terminal.cell_style(g, 10, 3) == s.theme.id
+    assert terminal.attr_has(terminal.cell_style(g, 10, 3).attr, terminal.ATTR_UNDERLINE) == false
+    assert terminal.attr_has(terminal.cell_style(g, 18, 3).attr, terminal.ATTR_UNDERLINE)
+    assert terminal.cell_style(g, 27, 3) == s.theme.muted
+}
+
+test "meta: compare sides, ahead/behind and merge base" {
+    let s = color_scene()
+    let a = test_app("")
+    let cmp = phig.domain.Comparison {
+        mode: .MergeBase
+        requested_base: "main"
+        requested_head: "topic"
+        base: oid("1111111111111111111111111111111111111111")
+        head: oid("2222222222222222222222222222222222222222")
+        merge_base: .Some(oid("3333333333333333333333333333333333333333"))
+        ahead: 4
+        behind: 2
+    }
+    let d = make_doc(move .Compare { base: "main", head: "topic", mode: .MergeBase }, 100, [
+        phig.doc.Row { kind: .Meta, a: phig.doc.META_SIDES },
+        phig.doc.Row { kind: .Meta, a: phig.doc.META_AHEAD },
+    ])
+    d.comparison = .Some(cmp)
+    d.cursor = 99
+    let g = terminal.new_grid(102, 3)
+    draw(mut g, d, a, s, phig.layout.Rect { x: 0, y: 0, w: 102, h: 3 }, true)
+    assert std.text.trim_end(row_span(g, 2, 100, 0)) == "base 11111111  head 22222222"
+    assert terminal.cell_style(g, 2, 0) == s.theme.muted
+    assert terminal.cell_style(g, 7, 0) == s.theme.id
+    assert terminal.cell_style(g, 22, 0) == s.theme.id
+    assert std.text.trim_end(row_span(g, 2, 100, 1)) == "4 ahead, 2 behind  merge base 33333333"
+    assert terminal.cell_style(g, 2, 1) == s.theme.added
+    assert terminal.cell_style(g, 11, 1) == s.theme.removed
+    assert terminal.cell_style(g, 21, 1) == s.theme.muted
+    assert terminal.cell_style(g, 32, 1) == s.theme.id
+}
+
+test "body: normal lines keep URLs and issue numbers, trailers are muted, and wrapping follows segments" {
+    let s = color_scene()
+    let a = test_app("")
+    let body = "See https://example.com and #123\nCo-authored-by: Bob <bob@x>\nalpha beta gamma\n"
+    let d = make_doc(move .Commit { rev: "HEAD", parent: 0, title: "" }, 40, [
+        phig.doc.Row { kind: .Body, a: 0, b: 32 },
+        phig.doc.Row { kind: .Body, a: 33, b: 60 },
+    ])
+    let c = simple_commit("0123456789abcdef0123456789abcdef01234567", "Subject")
+    c.body = body.clone()
+    d.commit = .Some(c)
+    d.cursor = 99
+    let g = terminal.new_grid(42, 3)
+    draw(mut g, d, a, s, phig.layout.Rect { x: 0, y: 0, w: 42, h: 3 }, true)
+    assert std.text.trim_end(row_span(g, 2, 40, 0)) == "See https://example.com and #123"
+    assert terminal.cell_style(g, 2, 0) == s.theme.text
+    assert std.text.trim_end(row_span(g, 2, 40, 1)) == "Co-authored-by: Bob <bob@x>"
+    assert terminal.cell_style(g, 2, 1) == s.theme.muted
+
+    let d2 = make_doc(move .Commit { rev: "HEAD", parent: 0, title: "" }, 10, [
+        phig.doc.Row { kind: .Body, a: 61, b: 77, seg: 0 },
+        phig.doc.Row { kind: .Body, a: 61, b: 77, seg: 1 },
+    ])
+    let c2 = simple_commit("0123456789abcdef0123456789abcdef01234567", "Subject")
+    c2.body = body.clone()
+    d2.commit = .Some(c2)
+    d2.cursor = 99
+    let g2 = terminal.new_grid(12, 3)
+    draw(mut g2, d2, a, s, phig.layout.Rect { x: 0, y: 0, w: 12, h: 3 }, true)
+    assert std.text.trim_end(row_span(g2, 2, 10, 0)) == "alpha beta"
+    assert std.text.trim_end(row_span(g2, 2, 10, 1)) == " gamma"
+}
+
+test "stat: file count and added/removed totals, singular and ASCII minus" {
+    let s = color_scene()
+    let a = test_app("")
+    let d = make_doc(move .Commit { rev: "HEAD", parent: 0, title: "" }, 80, [
+        phig.doc.Row { kind: .Stat },
+    ])
+    d.diff.files.push(file_new(0, 1, "a", .Modified, 6, 1))
+    d.diff.files.push(file_new(1, 2, "b", .Added, 3, 1))
+    d.diff.files.push(file_new(2, 3, "c", .Deleted, 1, 0))
+    d.cursor = 99
+    let g = terminal.new_grid(82, 2)
+    draw(mut g, d, a, s, phig.layout.Rect { x: 0, y: 0, w: 82, h: 2 }, true)
+    assert std.text.trim_end(row_span(g, 2, 80, 0)) == "3 files changed  +10 −2"
+    assert terminal.cell_style(g, 2, 0) == s.theme.muted
+    assert terminal.cell_style(g, 19, 0) == s.theme.added
+    assert terminal.cell_style(g, 20, 0) == s.theme.added
+    assert terminal.cell_style(g, 23, 0) == s.theme.removed
+    assert terminal.cell_style(g, 24, 0) == s.theme.removed
+
+    let d1 = make_doc(move .Commit { rev: "HEAD", parent: 0, title: "" }, 80, [
+        phig.doc.Row { kind: .Stat },
+    ])
+    d1.diff.files.push(file_new(0, 1, "a", .Added, 1, 0))
+    d1.cursor = 99
+    let g1 = terminal.new_grid(82, 2)
+    draw(mut g1, d1, a, s, phig.layout.Rect { x: 0, y: 0, w: 82, h: 2 }, true)
+    assert std.text.trim_end(row_span(g1, 2, 80, 0)) == "1 file changed  +1 −0"
+
+    let sa = ascii_scene()
+    let g2 = terminal.new_grid(82, 2)
+    draw(mut g2, d, a, sa, phig.layout.Rect { x: 0, y: 0, w: 82, h: 2 }, true)
+    assert std.text.trim_end(row_span(g2, 2, 80, 0)) == "3 files changed  +10 -2"
+}
+
+test "file stat: change letter, path, compressed rename, right-aligned counts and bar" {
+    let s = color_scene()
+    let a = test_app("")
+    let d = make_doc(move .Commit { rev: "HEAD", parent: 0, title: "" }, 78, [
+        phig.doc.Row { kind: .FileStat, a: 0 },
+        phig.doc.Row { kind: .FileStat, a: 1 },
+        phig.doc.Row { kind: .FileStat, a: 2 },
+    ])
+    d.diff.files.push(file_new(0, 1, "src/a.rs", .Modified, 10, 2))
+    d.diff.files.push(file_both(1, 2, "src/a/x.rs", "src/b/x.rs", .Renamed, 1, 0))
+    d.diff.files.push(phig.domain.DiffFile {
+        header: 2
+        end: 3
+        old_path: .Some(path_of("old.txt"))
+        new_path: .None
+        change: .Deleted
+        binary: false
+        added: 0
+        removed: 0
+        first_hunk: 0
+        end_hunk: 0
+    })
+    d.cursor = 99
+    let g = terminal.new_grid(80, 4)
+    draw(mut g, d, a, s, phig.layout.Rect { x: 0, y: 0, w: 80, h: 4 }, true)
+
+    assert row_span(g, 2, 1, 0) == "M"
+    assert terminal.cell_style(g, 2, 0) == s.theme.warning
+    assert row_span(g, 4, 8, 0) == "src/a.rs"
+    assert terminal.cell_style(g, 4, 0) == s.theme.muted
+    assert terminal.cell_style(g, 8, 0) == s.theme.text
+    assert row_span(g, 63, 6, 0) == "+10 −2"
+    assert terminal.cell_style(g, 63, 0) == s.theme.added
+    assert terminal.cell_style(g, 64, 0) == s.theme.added
+    assert terminal.cell_style(g, 67, 0) == s.theme.removed
+    assert terminal.cell_style(g, 68, 0) == s.theme.removed
+    assert row_span(g, 69, 1, 0) == " "
+    assert row_span(g, 70, 10, 0) == "██████████"
+    assert terminal.cell_style(g, 70, 0) == s.theme.added
+    assert terminal.cell_style(g, 77, 0) == s.theme.added
+    assert terminal.cell_style(g, 78, 0) == s.theme.removed
+    assert terminal.cell_style(g, 79, 0) == s.theme.removed
+
+    assert row_span(g, 2, 1, 1) == "R"
+    assert terminal.cell_style(g, 2, 1) == s.theme.accent
+    assert row_span(g, 4, 16, 1) == "src/{a → b}/x.rs"
+    assert terminal.cell_style(g, 4, 1) == s.theme.muted
+    assert terminal.cell_style(g, 16, 1) == s.theme.text
+    assert row_span(g, 63, 6, 1) == "+ 1 −0"
+    assert row_span(g, 70, 10, 1) == "██████████"
+    assert terminal.cell_style(g, 79, 1) == s.theme.added
+
+    assert row_span(g, 2, 1, 2) == "D"
+    assert terminal.cell_style(g, 2, 2) == s.theme.removed
+    assert std.text.trim_end(row_span(g, 4, 20, 2)) == "old.txt"
+    assert row_span(g, 63, 6, 2) == "+ 0 −0"
+    assert row_span(g, 70, 10, 2) == "          "
+
+    let sa = ascii_scene()
+    let g2 = terminal.new_grid(80, 2)
+    draw(mut g2, d, a, sa, phig.layout.Rect { x: 0, y: 0, w: 80, h: 2 }, true)
+    assert row_span(g2, 4, 16, 1) == "src/{a > b}/x.rs"
+    assert row_span(g2, 63, 6, 1) == "+ 1 -0"
+}
+
+test "file banner: gains banner background across the row, fold glyph, strong path and counts" {
+    let s = color_scene()
+    let a = test_app("")
+    let d = make_doc(move .Commit { rev: "HEAD", parent: 0, title: "" }, 78, [
+        phig.doc.Row { kind: .File, a: 0 },
+    ])
+    d.diff.files.push(file_new(0, 1, "src/main.rs", .Modified, 3, 1))
+    d.cursor = 99
+    let g = terminal.new_grid(80, 2)
+    draw(mut g, d, a, s, phig.layout.Rect { x: 0, y: 0, w: 80, h: 2 }, true)
+    let bg = s.theme.banner_bg
+    assert row_span(g, 2, 1, 0) == "▾"
+    assert terminal.cell_style(g, 2, 0) == with_bg(s.theme.muted, bg)
+    assert row_span(g, 4, 1, 0) == "M"
+    assert terminal.cell_style(g, 4, 0) == with_bg(s.theme.warning, bg)
+    assert row_span(g, 6, 11, 0) == "src/main.rs"
+    assert terminal.cell_style(g, 6, 0) == with_bg(s.theme.muted, bg)
+    assert terminal.cell_style(g, 10, 0) == with_bg(s.theme.strong, bg)
+    assert terminal.cell_style(g, 0, 0) == terminal.Style { fg: .Default, bg, attr: terminal.ATTR_NONE }
+    assert terminal.cell_style(g, 70, 0) == terminal.Style { fg: .Default, bg, attr: terminal.ATTR_NONE }
+    assert row_span(g, 75, 5, 0) == "+3 −1"
+    assert terminal.cell_style(g, 75, 0) == with_bg(s.theme.added, bg)
+    assert terminal.cell_style(g, 78, 0) == with_bg(s.theme.removed, bg)
+
+    d.folded.push(true)
+    let g2 = terminal.new_grid(80, 2)
+    draw(mut g2, d, a, s, phig.layout.Rect { x: 0, y: 0, w: 80, h: 2 }, true)
+    assert row_span(g2, 2, 1, 0) == "▸"
+
+    let d2 = make_doc(move .Commit { rev: "HEAD", parent: 0, title: "" }, 78, [
+        phig.doc.Row { kind: .File, a: 0 },
+    ])
+    d2.diff.files.push(file_both(0, 1, "oldfile.rs", "newfile.rs", .Renamed, 1, 0))
+    d2.cursor = 99
+    let g3 = terminal.new_grid(80, 2)
+    draw(mut g3, d2, a, s, phig.layout.Rect { x: 0, y: 0, w: 80, h: 2 }, true)
+    let renamed = std.text.trim_end(row_span(g3, 6, 40, 0))
+    assert renamed == "oldfile.rs → newfile.rs"
+    assert terminal.cell_style(g3, 6 + 11, 0) == with_bg(s.theme.muted, bg)
+    assert terminal.cell_style(g3, 6 + 14, 0) == with_bg(s.theme.strong, bg)
+}
+
+test "hunk and hidden rows: quiet line number with scope, and unchanged line counts" {
+    let s = color_scene()
+    let a = test_app("")
+    let d = make_doc(move .Commit { rev: "HEAD", parent: 0, title: "" }, 78, [
+        phig.doc.Row { kind: .File, a: 0 },
+        phig.doc.Row { kind: .Hunk, a: 0 },
+        phig.doc.Row { kind: .Hidden, a: 12 },
+        phig.doc.Row { kind: .Hidden, a: 1 },
+    ])
+    d.diff = diff_from([
+        LineSpec { kind: .HunkHeader, text: "@@ -118,4 +120,5 @@ fn render()" },
+        LineSpec { kind: .Context, old_no: 118, new_no: 120, text: " context" },
+    ])
+    d.diff.files.push(file_new(0, 2, "src/lib.rs", .Modified, 1, 0))
+    d.diff.hunks.push(hunk_at(0, 0, 118, 4, 120, 5))
+    d.cursor = 99
+    let g = terminal.new_grid(80, 4)
+    draw(mut g, d, a, s, phig.layout.Rect { x: 0, y: 0, w: 80, h: 4 }, true)
+    assert std.text.trim_end(row_span(g, 2, 78, 1)) == "line 120  fn render()"
+    assert terminal.cell_style(g, 2, 1) == s.theme.faint
+    assert terminal.cell_style(g, 9, 1) == s.theme.faint
+    assert terminal.cell_style(g, 12, 1) == s.theme.hunk
+    assert std.text.trim_end(row_span(g, 2, 78, 2)) == "… 12 unchanged lines"
+    assert terminal.cell_style(g, 2, 2) == s.theme.faint
+    assert terminal.cell_style(g, 4, 2) == s.theme.faint
+    assert std.text.trim_end(row_span(g, 2, 78, 3)) == "… 1 unchanged line"
+
+    let sa = ascii_scene()
+    let g2 = terminal.new_grid(80, 4)
+    draw(mut g2, d, a, sa, phig.layout.Rect { x: 0, y: 0, w: 80, h: 4 }, true)
+    assert std.text.trim_end(row_span(g2, 2, 78, 2)) == "~ 12 unchanged lines"
+}
+
+priv fn syntax_diff_doc(width: u64, rows: [phig.doc.Row], look: phig.doc.Look) -> phig.doc.Doc {
+    let d = make_doc(move .Commit { rev: "HEAD", parent: 0, title: "" }, width, rows)
+    d.look = look
+    d.diff = diff_from([
+        LineSpec { kind: .HunkHeader, text: "@@ -10,2 +12,2 @@" },
+        LineSpec { kind: .Removed, old_no: 10, text: "-let x = 1;" },
+        LineSpec { kind: .Added, new_no: 12, text: "+let x = 2;" },
+        LineSpec { kind: .Context, old_no: 11, new_no: 13, text: " let y = 3;" },
+    ])
+    d.diff.files.push(file_new(0, 4, "src/lib.rs", .Modified, 1, 1))
+    d.diff.hunks.push(hunk_at(0, 0, 10, 2, 12, 2))
+    d.cursor = 99
+    d
+}
+
+test "unified diff lines: gutter numbers, signs, text without sign and syntax tones" {
+    let s = color_scene()
+    let a = test_app("")
+    let d = syntax_diff_doc(58, [
+        phig.doc.Row { kind: .File, a: 0 },
+        phig.doc.Row { kind: .Line, a: 1 },
+        phig.doc.Row { kind: .Line, a: 2 },
+        phig.doc.Row { kind: .Line, a: 3 },
+    ], phig.doc.Look {})
+    let g = terminal.new_grid(60, 4)
+    draw(mut g, d, a, s, phig.layout.Rect { x: 0, y: 0, w: 60, h: 4 }, true)
+    let rb = s.theme.removed_bg
+    let ab = s.theme.added_bg
+    assert row_span(g, 2, 3, 1) == " 10"
+    assert terminal.cell_style(g, 2, 1) == with_bg(s.theme.faint, rb)
+    assert row_span(g, 6, 3, 1) == "   "
+    assert row_span(g, 10, 1, 1) == "-"
+    assert terminal.cell_style(g, 10, 1) == with_bg(s.theme.removed, rb)
+    assert row_span(g, 12, 10, 1) == "let x = 1;"
+    assert terminal.cell_style(g, 12, 1) == with_bg(s.theme.tone(.Keyword), rb)
+    assert terminal.cell_style(g, 16, 1) == with_bg(s.theme.tone(.Variable), rb)
+
+    assert row_span(g, 2, 3, 2) == "   "
+    assert row_span(g, 6, 3, 2) == " 12"
+    assert row_span(g, 10, 1, 2) == "+"
+    assert terminal.cell_style(g, 10, 2) == with_bg(s.theme.added, ab)
+    assert row_span(g, 12, 10, 2) == "let x = 2;"
+    assert terminal.cell_style(g, 12, 2) == with_bg(s.theme.tone(.Keyword), ab)
+
+    assert row_span(g, 2, 3, 3) == " 11"
+    assert row_span(g, 6, 3, 3) == " 13"
+    assert row_span(g, 10, 1, 3) == " "
+    assert row_span(g, 12, 10, 3) == "let y = 3;"
+    assert terminal.cell_style(g, 12, 3) == with_bg(s.theme.tone(.Keyword), .Default)
+}
+
+test "unified diff lines: monochrome uses added/removed text colour instead of syntax" {
+    let s = mono_theme_scene()
+    let a = test_app("")
+    let d = syntax_diff_doc(58, [
+        phig.doc.Row { kind: .File, a: 0 },
+        phig.doc.Row { kind: .Line, a: 1 },
+        phig.doc.Row { kind: .Line, a: 2 },
+    ], phig.doc.Look {})
+    let g = terminal.new_grid(60, 3)
+    draw(mut g, d, a, s, phig.layout.Rect { x: 0, y: 0, w: 60, h: 3 }, true)
+    assert row_span(g, 12, 10, 1) == "let x = 1;"
+    assert terminal.cell_style(g, 12, 1) == s.theme.removed
+    assert terminal.cell_style(g, 16, 1) == s.theme.removed
+    assert row_span(g, 12, 10, 2) == "let x = 2;"
+    assert terminal.cell_style(g, 12, 2) == s.theme.added
+    assert terminal.cell_style(g, 16, 2) == s.theme.added
+    assert terminal.cell_style(g, 10, 2) == s.theme.added
+}
+
+test "unified diff lines: search hits highlight case-insensitively and continuation rows show an arrow" {
+    let s = color_scene()
+    let a = test_app("LET")
+    let d = syntax_diff_doc(58, [
+        phig.doc.Row { kind: .File, a: 0 },
+        phig.doc.Row { kind: .Line, a: 2 },
+    ], phig.doc.Look {})
+    let g = terminal.new_grid(60, 2)
+    draw(mut g, d, a, s, phig.layout.Rect { x: 0, y: 0, w: 60, h: 2 }, true)
+    let ab = s.theme.added_bg
+    assert terminal.cell_style(g, 12, 1) == with_bg(s.theme.found, ab)
+    assert terminal.cell_style(g, 13, 1) == with_bg(s.theme.found, ab)
+    assert terminal.cell_style(g, 14, 1) == with_bg(s.theme.found, ab)
+    assert terminal.cell_style(g, 15, 1) == with_bg(s.theme.tone(.Plain), ab)
+
+    let d2 = make_doc(move .Commit { rev: "HEAD", parent: 0, title: "" }, 18, [
+        phig.doc.Row { kind: .File, a: 0 },
+        phig.doc.Row { kind: .Line, a: 1, seg: 0 },
+        phig.doc.Row { kind: .Line, a: 1, seg: 1 },
+        phig.doc.Row { kind: .Line, a: 1, seg: 2 },
+    ])
+    d2.diff = diff_from([
+        LineSpec { kind: .HunkHeader, text: "@@ -1,1 +1,1 @@" },
+        LineSpec { kind: .Added, new_no: 1, text: "+abcdefghijklmnopqrstuvwxyz" },
+    ])
+    d2.diff.files.push(file_new(0, 2, "src/app.unknown", .Added, 1, 0))
+    d2.diff.hunks.push(hunk_at(0, 0, 1, 1, 1, 1))
+    d2.cursor = 99
+    let g2 = terminal.new_grid(20, 4)
+    draw(mut g2, d2, a, s, phig.layout.Rect { x: 0, y: 0, w: 20, h: 4 }, true)
+    assert row_span(g2, 12, 8, 1) == "abcdefgh"
+    assert row_span(g2, 12, 8, 2) == "ijklmnop"
+    assert row_span(g2, 12, 8, 3) == "qrstuvwx"
+    assert row_span(g2, 10, 1, 2) == "→"
+    assert terminal.cell_style(g2, 10, 2) == with_bg(s.theme.faint, s.theme.added_bg)
+    assert row_span(g2, 2, 8, 2) == "        "
+}
+
+test "split pairs: old and new sides, backgrounds, divider, empty sides and context" {
+    let s = color_scene()
+    let a = test_app("")
+    let d = syntax_diff_doc(118, [
+        phig.doc.Row { kind: .File, a: 0 },
+        phig.doc.Row { kind: .Pair, a: 1, b: 2 },
+        phig.doc.Row { kind: .Pair, a: phig.doc.NONE, b: 2 },
+        phig.doc.Row { kind: .Pair, a: 1, b: phig.doc.NONE },
+        phig.doc.Row { kind: .Pair, a: 3, b: 3 },
+    ], phig.doc.Look { split: true })
+    let g = terminal.new_grid(120, 5)
+    draw(mut g, d, a, s, phig.layout.Rect { x: 0, y: 0, w: 120, h: 5 }, true)
+    let rb = s.theme.removed_bg
+    let ab = s.theme.added_bg
+    assert row_span(g, 2, 3, 1) == " 10"
+    assert terminal.cell_style(g, 2, 1) == with_bg(s.theme.faint, rb)
+    assert row_span(g, 6, 1, 1) == "-"
+    assert terminal.cell_style(g, 6, 1) == with_bg(s.theme.removed, rb)
+    assert row_span(g, 8, 10, 1) == "let x = 1;"
+    assert terminal.cell_style(g, 8, 1) == with_bg(s.theme.tone(.Keyword), rb)
+    assert row_span(g, 60, 1, 1) == "│"
+    assert terminal.cell_style(g, 60, 1) == with_bg(s.theme.faint, .Default)
+    assert row_span(g, 61, 3, 1) == " 12"
+    assert terminal.cell_style(g, 61, 1) == with_bg(s.theme.faint, ab)
+    assert row_span(g, 65, 1, 1) == "+"
+    assert terminal.cell_style(g, 65, 1) == with_bg(s.theme.added, ab)
+    assert row_span(g, 67, 10, 1) == "let x = 2;"
+    assert terminal.cell_style(g, 67, 1) == with_bg(s.theme.tone(.Keyword), ab)
+    assert terminal.cell_style(g, 2, 1).bg == rb
+    assert terminal.cell_style(g, 59, 1).bg == rb
+    assert terminal.cell_style(g, 61, 1).bg == ab
+    assert terminal.cell_style(g, 119, 1).bg == ab
+    assert terminal.cell_style(g, 0, 1).bg == terminal.Color.Default
+
+    assert std.text.trim_end(row_span(g, 2, 58, 2)) == ""
+    assert terminal.cell_style(g, 2, 2).bg == terminal.Color.Default
+    assert row_span(g, 60, 1, 2) == "│"
+    assert row_span(g, 61, 3, 2) == " 12"
+    assert row_span(g, 67, 10, 2) == "let x = 2;"
+    assert terminal.cell_style(g, 119, 2).bg == ab
+
+    assert row_span(g, 2, 3, 3) == " 10"
+    assert terminal.cell_style(g, 2, 3).bg == rb
+    assert row_span(g, 8, 10, 3) == "let x = 1;"
+    assert std.text.trim_end(row_span(g, 61, 59, 3)) == ""
+    assert terminal.cell_style(g, 61, 3).bg == terminal.Color.Default
+
+    assert row_span(g, 2, 3, 4) == " 11"
+    assert row_span(g, 61, 3, 4) == " 13"
+    assert row_span(g, 8, 10, 4) == "let y = 3;"
+    assert row_span(g, 67, 10, 4) == "let y = 3;"
+    assert terminal.cell_style(g, 2, 4).bg == terminal.Color.Default
+    assert terminal.cell_style(g, 61, 4).bg == terminal.Color.Default
+}
+
+priv fn source_doc(width: u64, text: str, path: str, rows: [phig.doc.Row]) -> phig.doc.Doc {
+    let d = make_doc(move .File { rev: "HEAD", path: path_of(path) }, width, rows)
+    d.blob = .Some(make_blob(text, false, false))
+    d.source = make_spans(text)
+    d.cursor = 99
+    d
+}
+
+test "source rows: faint line numbers, highlighted text and continuation arrow" {
+    let s = color_scene()
+    let a = test_app("")
+    let text = "fn main() {\n    let x = 42;\n}\n"
+    let d = source_doc(58, text, "src/main.rs", [
+        phig.doc.Row { kind: .Source, a: 0 },
+        phig.doc.Row { kind: .Source, a: 1 },
+        phig.doc.Row { kind: .Source, a: 2 },
+    ])
+    let g = terminal.new_grid(60, 3)
+    draw(mut g, d, a, s, phig.layout.Rect { x: 0, y: 0, w: 60, h: 3 }, true)
+    assert row_span(g, 2, 3, 0) == "  1"
+    assert terminal.cell_style(g, 2, 0) == s.theme.faint
+    assert row_span(g, 7, 11, 0) == "fn main() {"
+    assert terminal.cell_style(g, 7, 0) == with_bg(s.theme.tone(.Keyword), .Default)
+    assert row_span(g, 2, 3, 1) == "  2"
+    assert row_span(g, 7, 15, 1) == "    let x = 42;"
+    assert terminal.cell_style(g, 11, 1) == with_bg(s.theme.tone(.Keyword), .Default)
+    assert row_span(g, 2, 3, 2) == "  3"
+    assert row_span(g, 7, 1, 2) == "}"
+
+    let long = "abcdefghijklmnopqrstuvwxyz"
+    let d2 = source_doc(18, long, "src/app.unknown", [
+        phig.doc.Row { kind: .Source, a: 0, seg: 0 },
+        phig.doc.Row { kind: .Source, a: 0, seg: 1 },
+    ])
+    let g2 = terminal.new_grid(20, 2)
+    draw(mut g2, d2, a, s, phig.layout.Rect { x: 0, y: 0, w: 20, h: 2 }, true)
+    assert row_span(g2, 2, 3, 0) == "  1"
+    assert row_span(g2, 7, 13, 0) == "abcdefghijklm"
+    assert row_span(g2, 2, 3, 1) == "   "
+    assert row_span(g2, 5, 1, 1) == "→"
+    assert terminal.cell_style(g2, 5, 1) == s.theme.faint
+    assert row_span(g2, 7, 13, 1) == "nopqrstuvwxyz"
+}
+
+test "source rows: block-comment state carries across lines from the lookback" {
+    let s = color_scene()
+    let a = test_app("")
+    let text = "/* open\nstill comment\n*/ let x = 1;\n"
+    let d = source_doc(58, text, "src/main.rs", [
+        phig.doc.Row { kind: .Source, a: 1 },
+        phig.doc.Row { kind: .Source, a: 2 },
+    ])
+    let g = terminal.new_grid(60, 2)
+    draw(mut g, d, a, s, phig.layout.Rect { x: 0, y: 0, w: 60, h: 2 }, true)
+    assert row_span(g, 7, 13, 0) == "still comment"
+    assert terminal.cell_style(g, 7, 0) == with_bg(s.theme.tone(.Comment), .Default)
+    assert row_span(g, 7, 13, 1) == "*/ let x = 1;"
+    assert terminal.cell_style(g, 7, 1) == with_bg(s.theme.tone(.Comment), .Default)
+    assert terminal.cell_style(g, 10, 1) == with_bg(s.theme.tone(.Keyword), .Default)
+}
+
+test "blame rows: attribution once per run, fitted author, age and line numbers" {
+    let now = 1_800_000_000
+    let s = scene_at(now, false, false, true)
+    let a = test_app("")
+    let id_a = oid("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    let id_b = oid("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    let d = make_doc(move .Blame { rev: "HEAD", path: path_of("src/main.rs") }, 118, [
+        phig.doc.Row { kind: .Blame, a: 0 },
+        phig.doc.Row { kind: .Blame, a: 1 },
+        phig.doc.Row { kind: .Blame, a: 2 },
+    ])
+    d.blame.push(blame_line(1, id_a, "Alice", .Some(now - 2 * 86_400), "fn main() {"))
+    d.blame.push(blame_line(2, id_a, "Alice", .Some(now - 2 * 86_400), "    let x = 1;"))
+    d.blame.push(blame_line(3, id_b, "Bob", .Some(now - 3600), "}"))
+    d.cursor = 99
+    let g = terminal.new_grid(120, 3)
+    draw(mut g, d, a, s, phig.layout.Rect { x: 0, y: 0, w: 120, h: 3 }, true)
+    assert std.text.trim_end(row_span(g, 2, 30, 0)) == "aaaaaaaa   2d Alice"
+    assert terminal.cell_style(g, 2, 0) == s.theme.id
+    assert terminal.cell_style(g, 13, 0) == s.theme.muted
+    assert terminal.cell_style(g, 16, 0) == s.theme.text
+    assert row_span(g, 32, 3, 0) == "  1"
+    assert terminal.cell_style(g, 32, 0) == s.theme.faint
+    assert row_span(g, 37, 11, 0) == "fn main() {"
+    assert terminal.cell_style(g, 37, 0) == with_bg(s.theme.tone(.Keyword), .Default)
+
+    assert std.text.trim_end(row_span(g, 2, 30, 1)) == ""
+    assert row_span(g, 32, 3, 1) == "  2"
+    assert row_span(g, 37, 14, 1) == "    let x = 1;"
+    assert terminal.cell_style(g, 41, 1) == with_bg(s.theme.tone(.Keyword), .Default)
+
+    assert std.text.trim_end(row_span(g, 2, 30, 2)) == "bbbbbbbb   1h Bob"
+    assert row_span(g, 32, 3, 2) == "  3"
+    assert row_span(g, 37, 1, 2) == "}"
+
+    let d2 = make_doc(move .Blame { rev: "HEAD", path: path_of("src/main.rs") }, 78, [
+        phig.doc.Row { kind: .Blame, a: 0 },
+    ])
+    d2.blame.push(blame_line(1, id_a, "Alice", .Some(now - 2 * 86_400), "fn main() {"))
+    d2.cursor = 99
+    let g2 = terminal.new_grid(80, 2)
+    draw(mut g2, d2, a, s, phig.layout.Rect { x: 0, y: 0, w: 80, h: 2 }, true)
+    assert std.text.trim_end(row_span(g2, 2, 18, 0)) == "aaaaaaa   2d Alice"
+    assert row_span(g2, 20, 3, 0) == "  1"
+    assert row_span(g2, 25, 11, 0) == "fn main() {"
+}
+
+test "caret row: focused and idle backgrounds, diff backgrounds kept, no hunk tint" {
+    let s = color_scene()
+    let a = test_app("")
+    let d = syntax_diff_doc(58, [
+        phig.doc.Row { kind: .File, a: 0 },
+        phig.doc.Row { kind: .Line, a: 1 },
+        phig.doc.Row { kind: .Line, a: 2 },
+        phig.doc.Row { kind: .Line, a: 3 },
+    ], phig.doc.Look {})
+    d.cursor = 3
+    let g = terminal.new_grid(60, 4)
+    draw(mut g, d, a, s, phig.layout.Rect { x: 0, y: 0, w: 60, h: 4 }, true)
+    assert terminal.cell_text(g, 0, 3) == ">"
+    assert terminal.cell_style(g, 0, 3) == with_bg(s.theme.accent, s.theme.cursor_bg)
+    assert terminal.cell_style(g, 1, 3).bg == s.theme.cursor_bg
+    assert terminal.cell_style(g, 2, 3).bg == s.theme.cursor_bg
+    assert terminal.cell_style(g, 12, 3) == with_bg(s.theme.tone(.Keyword), s.theme.cursor_bg)
+    assert terminal.cell_style(g, 0, 1).bg == terminal.Color.Default
+    assert terminal.cell_style(g, 2, 1).bg == s.theme.removed_bg
+    assert terminal.cell_style(g, 2, 2).bg == s.theme.added_bg
+
+    d.cursor = 2
+    let g2 = terminal.new_grid(60, 4)
+    draw(mut g2, d, a, s, phig.layout.Rect { x: 0, y: 0, w: 60, h: 4 }, true)
+    assert terminal.cell_text(g2, 0, 2) == ">"
+    assert terminal.cell_style(g2, 0, 2) == with_bg(s.theme.accent, s.theme.cursor_bg)
+    assert terminal.cell_style(g2, 1, 2).bg == s.theme.cursor_bg
+    assert terminal.cell_style(g2, 2, 2).bg == s.theme.added_bg
+    assert terminal.cell_style(g2, 12, 2) == with_bg(s.theme.tone(.Keyword), s.theme.added_bg)
+
+    d.cursor = 3
+    let g3 = terminal.new_grid(60, 4)
+    draw(mut g3, d, a, s, phig.layout.Rect { x: 0, y: 0, w: 60, h: 4 }, false)
+    assert terminal.cell_style(g3, 0, 3) == with_bg(s.theme.muted, s.theme.idle_bg)
+    assert terminal.cell_style(g3, 2, 3).bg == s.theme.idle_bg
+    assert terminal.cell_style(g3, 12, 3) == with_bg(s.theme.tone(.Keyword), s.theme.idle_bg)
+}
+
+test "sticky banner replaces a scrolled-off file banner on the first row" {
+    let s = color_scene()
+    let a = test_app("")
+    let d = make_doc(move .Commit { rev: "HEAD", parent: 0, title: "" }, 78, [
+        phig.doc.Row { kind: .Title },
+        phig.doc.Row { kind: .File, a: 0 },
+        phig.doc.Row { kind: .Hunk, a: 0 },
+        phig.doc.Row { kind: .Line, a: 1 },
+        phig.doc.Row { kind: .Line, a: 2 },
+        phig.doc.Row { kind: .Line, a: 3 },
+    ])
+    d.diff = diff_from([
+        LineSpec { kind: .HunkHeader, text: "@@ -10,2 +12,2 @@" },
+        LineSpec { kind: .Removed, old_no: 10, text: "-let x = 1;" },
+        LineSpec { kind: .Added, new_no: 12, text: "+let x = 2;" },
+        LineSpec { kind: .Context, old_no: 11, new_no: 13, text: " let y = 3;" },
+    ])
+    d.diff.files.push(file_new(0, 4, "src/lib.rs", .Modified, 1, 1))
+    d.diff.hunks.push(hunk_at(0, 0, 10, 2, 12, 2))
+    d.top = 3
+    d.cursor = 4
+    let g = terminal.new_grid(80, 4)
+    draw(mut g, d, a, s, phig.layout.Rect { x: 0, y: 0, w: 80, h: 4 }, true)
+    assert row_span(g, 2, 1, 0) == "▾"
+    assert row_span(g, 6, 10, 0) == "src/lib.rs"
+    assert row_span(g, 75, 5, 0) == "+1 −1"
+    assert terminal.cell_style(g, 0, 0).bg == s.theme.banner_bg
+    assert terminal.cell_style(g, 79, 0).bg == s.theme.banner_bg
+    assert terminal.cell_text(g, 0, 1) == ">"
+    assert terminal.cell_style(g, 2, 1).bg == s.theme.added_bg
+    assert row_span(g, 12, 10, 1) == "let x = 2;"
+    assert row_span(g, 12, 10, 2) == "let y = 3;"
+    assert std.text.trim_end(row_span(g, 2, 78, 3)) == ""
+
+    d.top = 1
+    d.cursor = 3
+    let g2 = terminal.new_grid(80, 3)
+    draw(mut g2, d, a, s, phig.layout.Rect { x: 0, y: 0, w: 80, h: 3 }, true)
+    assert row_span(g2, 2, 1, 0) == "▾"
+    assert std.text.trim_end(row_span(g2, 2, 78, 1)) == "line 12"
+    assert row_span(g2, 12, 10, 2) == "let x = 1;"
+}
+
+test "truncated diffs and files end with a notice row when there is space" {
+    let s = color_scene()
+    let a = test_app("")
+    let d = syntax_diff_doc(58, [
+        phig.doc.Row { kind: .File, a: 0 },
+        phig.doc.Row { kind: .Line, a: 1 },
+        phig.doc.Row { kind: .Line, a: 2 },
+    ], phig.doc.Look {})
+    d.diff.truncated = true
+    let g = terminal.new_grid(60, 4)
+    draw(mut g, d, a, s, phig.layout.Rect { x: 0, y: 0, w: 60, h: 4 }, true)
+    assert row_span(g, 12, 10, 1) == "let x = 1;"
+    assert std.text.trim_end(row_span(g, 2, 58, 3)) == "diff truncated at configured limit"
+    assert terminal.cell_style(g, 2, 3) == with_bg(s.theme.warning, .Default)
+
+    let g1 = terminal.new_grid(60, 1)
+    draw(mut g1, d, a, s, phig.layout.Rect { x: 0, y: 0, w: 60, h: 1 }, true)
+    assert row_span(g1, 2, 1, 0) == "▾"
+
+    let bd = make_doc(move .File { rev: "HEAD", path: path_of("src/blob.txt") }, 58, [
+        phig.doc.Row { kind: .Title },
+        phig.doc.Row { kind: .Source, a: 0 },
+    ])
+    bd.blob = .Some(make_blob("hello\n", false, true))
+    bd.source = make_spans("hello\n")
+    bd.cursor = 99
+    let g2 = terminal.new_grid(60, 4)
+    draw(mut g2, bd, a, s, phig.layout.Rect { x: 0, y: 0, w: 60, h: 4 }, true)
+    assert std.text.trim_end(row_span(g2, 2, 58, 3)) == "file truncated at configured limit"
+    assert terminal.cell_style(g2, 2, 3) == with_bg(s.theme.warning, .Default)
+}
+
+test "binary, empty and unchanged files explain themselves" {
+    let s = color_scene()
+    let a = test_app("")
+    let g = terminal.new_grid(80, 3)
+
+    let bd = make_doc(move .File { rev: "HEAD", path: path_of("img/logo.bin") }, 78, [
+        phig.doc.Row { kind: .Title },
+    ])
+    let bytes = std.bytes.of_str("0123456789")
+    bd.blob = .Some(phig.domain.Blob {
+        id: oid("1111111111111111111111111111111111111111")
+        path: .None
+        bytes
+        size: 12600
+        binary: .Some(true)
+        truncated: false
+    })
+    bd.cursor = 99
+    draw(mut g, bd, a, s, phig.layout.Rect { x: 0, y: 0, w: 80, h: 3 }, true)
+    assert std.text.trim_end(row_span(g, 2, 78, 0)) == "img/logo.bin at HEAD"
+    assert std.text.trim_end(row_span(g, 2, 78, 1)) == "Binary file, 12.3 KB"
+    assert terminal.cell_style(g, 2, 1) == s.theme.muted
+
+    let ed = make_doc(move .File { rev: "HEAD", path: path_of("empty.txt") }, 78, [
+        phig.doc.Row { kind: .Title },
+    ])
+    ed.blob = .Some(make_blob("", false, false))
+    ed.cursor = 99
+    draw(mut g, ed, a, s, phig.layout.Rect { x: 0, y: 0, w: 80, h: 3 }, true)
+    assert std.text.trim_end(row_span(g, 2, 78, 1)) == "Empty file"
+
+    let nd = make_doc(move .Commit { rev: "HEAD", parent: 0, title: "" }, 78, [
+        phig.doc.Row { kind: .Title },
+    ])
+    nd.commit = .Some(simple_commit("0123456789abcdef0123456789abcdef01234567", "Nothing changed"))
+    nd.cursor = 99
+    draw(mut g, nd, a, s, phig.layout.Rect { x: 0, y: 0, w: 80, h: 3 }, true)
+    assert std.text.trim_end(row_span(g, 2, 78, 0)) == "Nothing changed"
+    assert std.text.trim_end(row_span(g, 2, 78, 1)) == "No changes"
+
+    let bl = make_doc(move .Blame { rev: "HEAD", path: path_of("src/main.rs") }, 78, [])
+    bl.cursor = 99
+    let g2 = terminal.new_grid(80, 2)
+    draw(mut g2, bl, a, s, phig.layout.Rect { x: 0, y: 0, w: 80, h: 2 }, true)
+    assert std.text.trim_end(row_span(g2, 2, 78, 0)) == "No blame lines"
+}
+
+test "loading and failed documents leave the pane to the blank helper instead of painting stale rows" {
+    let s = color_scene()
+    let a = test_app("")
+    let d = make_doc(move .Commit { rev: "HEAD", parent: 0, title: "" }, 78, [
+        phig.doc.Row { kind: .Title },
+    ])
+    d.commit = .Some(simple_commit("0123456789abcdef0123456789abcdef01234567", "Hidden"))
+    d.loading = true
+    let g = terminal.new_grid(80, 2)
+    draw(mut g, d, a, s, phig.layout.Rect { x: 0, y: 0, w: 80, h: 2 }, true)
+    assert std.text.trim_end(row_span(g, 2, 78, 0)) == ""
+
+    d.loading = false
+    d.failure = .Some(phig.git.Failure { kind: .Io, what: "read history", detail: "boom" })
+    let g2 = terminal.new_grid(80, 2)
+    draw(mut g2, d, a, s, phig.layout.Rect { x: 0, y: 0, w: 80, h: 2 }, true)
+    assert std.text.trim_end(row_span(g2, 2, 78, 0)) == ""
+}
+
+test "drawing into a non-origin rect stays inside it and handles wide characters" {
+    let s = color_scene()
+    let a = test_app("")
+    let d = make_doc(move .Commit { rev: "HEAD", parent: 0, title: "" }, 28, [
+        phig.doc.Row { kind: .Title },
+    ])
+    d.commit = .Some(simple_commit("0123456789abcdef0123456789abcdef01234567", "Hi 界!"))
+    d.cursor = 99
+    let g = terminal.new_grid(50, 10)
+    sentinel(mut g)
+    let rect = phig.layout.Rect { x: 5, y: 3, w: 30, h: 4 }
+    draw(mut g, d, a, s, rect, true)
+    assert_sentinel_outside(g, rect)
+    assert row_span(g, 7, 6, 3) == "Hi 界!"
+    assert terminal.cell_text(g, 10, 3) == "界"
+    assert terminal.cell_width(g, 10, 3) == 2
+    assert terminal.cell_text(g, 11, 3) == ""
+    assert terminal.cell_text(g, 12, 3) == "!"
+    assert terminal.cell_style(g, 7, 3) == s.theme.strong
+    assert terminal.cell_style(g, 10, 3) == s.theme.strong
+    assert terminal.cell_style(g, 11, 3) == s.theme.strong
+    assert terminal.cell_style(g, 12, 3) == s.theme.strong
+
+    let sd = source_doc(14, "12345678界x", "src/app.unknown", [
+        phig.doc.Row { kind: .Source, a: 0 },
+    ])
+    let g2 = terminal.new_grid(20, 2)
+    sentinel(mut g2)
+    let rect2 = phig.layout.Rect { x: 0, y: 0, w: 16, h: 1 }
+    draw(mut g2, sd, a, s, rect2, true)
+    assert_sentinel_outside(g2, rect2)
+    assert row_span(g2, 7, 8, 0) == "12345678"
+    assert terminal.cell_text(g2, 15, 0) == " "
+}
+
+test "changed-word marks paint with word backgrounds or bold underline on mono" {
+    let s = color_scene()
+    let base = with_bg(s.theme.text, .Default)
+    let marks = [(2u64, 5u64)]
+    let g = terminal.new_grid(8, 1)
+    paint_diff_text(mut g, s.theme, 0, 0, 8, "abcdef", 0, 6, base, false, [], marks, s.theme.added_word_bg, "")
+    assert terminal.cell_style(g, 1, 0) == base
+    assert terminal.cell_style(g, 2, 0) == with_bg(s.theme.text, s.theme.added_word_bg)
+    assert terminal.cell_style(g, 4, 0) == with_bg(s.theme.text, s.theme.added_word_bg)
+    assert terminal.cell_style(g, 5, 0) == base
+
+    let m = mono_theme_scene()
+    let g2 = terminal.new_grid(8, 1)
+    let base2 = with_bg(m.theme.removed, .Default)
+    paint_diff_text(mut g2, m.theme, 0, 0, 8, "abcdef", 0, 6, base2, false, [], marks, m.theme.removed_word_bg, "")
+    assert terminal.cell_style(g2, 1, 0) == base2
+    let marked = terminal.cell_style(g2, 2, 0)
+    assert marked.fg == m.theme.removed.fg
+    assert marked.bg == terminal.Color.Default
+    assert terminal.attr_has(marked.attr, terminal.ATTR_BOLD)
+    assert terminal.attr_has(marked.attr, terminal.ATTR_UNDERLINE)
+    assert terminal.attr_has(terminal.cell_style(g2, 4, 0).attr, terminal.ATTR_BOLD)
+    assert terminal.cell_style(g2, 5, 0) == base2
+}
+
+test "paired runs match only equally sized adjacent removed and added runs" {
+    let d = make_doc(move .Commit { rev: "HEAD", parent: 0, title: "" }, 40, [])
+    d.diff = diff_from([
+        LineSpec { kind: .Removed, old_no: 1, text: "-a" },
+        LineSpec { kind: .Removed, old_no: 2, text: "-b" },
+        LineSpec { kind: .Added, new_no: 1, text: "+x" },
+        LineSpec { kind: .Added, new_no: 2, text: "+y" },
+    ])
+    assert paired_run(d, 0) is .Some((0, 2))
+    assert paired_run(d, 1) is .Some((1, 3))
+    assert paired_run(d, 2) is .Some((0, 2))
+    assert paired_run(d, 3) is .Some((1, 3))
+
+    let u = make_doc(move .Commit { rev: "HEAD", parent: 0, title: "" }, 40, [])
+    u.diff = diff_from([
+        LineSpec { kind: .Removed, old_no: 1, text: "-only one" },
+        LineSpec { kind: .Added, new_no: 1, text: "+one" },
+        LineSpec { kind: .Added, new_no: 2, text: "+two" },
+    ])
+    assert paired_run(u, 0) is .None
+    assert paired_run(u, 1) is .None
+    assert paired_run(u, 2) is .None
+}
+
+test "diff highlighting keeps old and new lexer state separately across a hunk" {
+    let s = color_scene()
+    let a = test_app("")
+    let d = make_doc(move .Commit { rev: "HEAD", parent: 0, title: "" }, 78, [
+        phig.doc.Row { kind: .File, a: 0 },
+        phig.doc.Row { kind: .Line, a: 1 },
+        phig.doc.Row { kind: .Line, a: 2 },
+        phig.doc.Row { kind: .Line, a: 3 },
+        phig.doc.Row { kind: .Line, a: 4 },
+        phig.doc.Row { kind: .Line, a: 5 },
+        phig.doc.Row { kind: .Line, a: 6 },
+    ])
+    d.diff = diff_from([
+        LineSpec { kind: .HunkHeader, text: "@@ -1,4 +1,4 @@" },
+        LineSpec { kind: .Context, old_no: 1, new_no: 1, text: " /* open" },
+        LineSpec { kind: .Removed, old_no: 2, text: "-still old */" },
+        LineSpec { kind: .Added, new_no: 2, text: "+new starts" },
+        LineSpec { kind: .Context, old_no: 3, new_no: 3, text: " let x = 1;" },
+        LineSpec { kind: .Removed, old_no: 4, text: "-let y = 2;" },
+        LineSpec { kind: .Added, new_no: 4, text: "+more" },
+    ])
+    d.diff.files.push(file_new(0, 7, "src/lib.rs", .Modified, 2, 2))
+    d.diff.hunks.push(hunk_at(0, 0, 1, 4, 1, 4))
+    d.cursor = 99
+    let g = terminal.new_grid(80, 7)
+    draw(mut g, d, a, s, phig.layout.Rect { x: 0, y: 0, w: 80, h: 7 }, true)
+    assert row_span(g, 12, 7, 1) == "/* open"
+    assert terminal.cell_style(g, 12, 1) == with_bg(s.theme.tone(.Comment), .Default)
+    assert row_span(g, 12, 12, 2) == "still old */"
+    assert terminal.cell_style(g, 12, 2) == with_bg(s.theme.tone(.Comment), s.theme.removed_bg)
+    assert row_span(g, 12, 10, 3) == "new starts"
+    assert terminal.cell_style(g, 12, 3) == with_bg(s.theme.tone(.Comment), s.theme.added_bg)
+    assert row_span(g, 12, 10, 4) == "let x = 1;"
+    assert terminal.cell_style(g, 12, 4) == with_bg(s.theme.tone(.Comment), .Default)
+    assert row_span(g, 12, 10, 5) == "let y = 2;"
+    assert terminal.cell_style(g, 12, 5) == with_bg(s.theme.tone(.Keyword), s.theme.removed_bg)
+    assert row_span(g, 12, 4, 6) == "more"
+    assert terminal.cell_style(g, 12, 6) == with_bg(s.theme.tone(.Comment), s.theme.added_bg)
+}
+
+test "unified and split layouts fit 80, 120 and 160 columns without drawing outside" {
+    let s = color_scene()
+    let a = test_app("")
+    let body = ""
+    for _ in 0..10 { body.push("abcdefghijklmnopqrstuvwxyz0123456789") }
+    let removed_line = "-"
+    removed_line.push(body)
+    for w in [80u64, 120u64, 160u64] {
+        let d = make_doc(move .Commit { rev: "HEAD", parent: 0, title: "" }, w - 2, [
+            phig.doc.Row { kind: .File, a: 0 },
+            phig.doc.Row { kind: .Line, a: 1 },
+        ])
+        d.diff = diff_from([
+            LineSpec { kind: .HunkHeader, text: "@@ -10,2 +12,2 @@" },
+            LineSpec { kind: .Removed, old_no: 10, text: removed_line.clone() },
+            LineSpec { kind: .Added, new_no: 12, text: "+let x = 2;" },
+            LineSpec { kind: .Context, old_no: 11, new_no: 13, text: " let y = 3;" },
+        ])
+        d.diff.files.push(file_new(0, 4, "src/lib.rs", .Modified, 1, 1))
+        d.diff.hunks.push(hunk_at(0, 0, 10, 2, 12, 2))
+        d.cursor = 99
+        let g = terminal.new_grid(w + 4, 3)
+        sentinel(mut g)
+        let rect = phig.layout.Rect { x: 0, y: 0, w, h: 2 }
+        draw(mut g, d, a, s, rect, true)
+        assert_sentinel_outside(g, rect)
+        let visible = w - 12
+        assert row_span(g, 12, visible, 1) == body[..visible]
+        assert row_span(g, w - 1, 1, 1) == body[visible - 1..visible]
+    }
+
+    for w in [120u64, 160u64] {
+        let d = syntax_diff_doc(w - 2, [
+            phig.doc.Row { kind: .File, a: 0 },
+            phig.doc.Row { kind: .Pair, a: 1, b: 2 },
+        ], phig.doc.Look { split: true })
+        let g = terminal.new_grid(w + 4, 3)
+        sentinel(mut g)
+        let rect = phig.layout.Rect { x: 0, y: 0, w, h: 2 }
+        draw(mut g, d, a, s, rect, true)
+        assert_sentinel_outside(g, rect)
+        let width = w - 2
+        let left_w = (width - 1) / 2
+        let divider = 2 + left_w
+        let right_x = divider + 1
+        assert row_span(g, divider, 1, 1) == "│"
+        assert row_span(g, 8, 10, 1) == "let x = 1;"
+        assert row_span(g, right_x + 6, 10, 1) == "let x = 2;"
+        assert terminal.cell_style(g, right_x + 6, 1).bg == s.theme.added_bg
+        assert terminal.cell_style(g, w - 1, 1).bg == s.theme.added_bg
+    }
+}
+
+test "ascii glyphs and monochrome split fallbacks" {
+    let sa = ascii_scene()
+    let a = test_app("")
+    let cmp = make_doc(move .Compare { base: "a", head: "b", mode: .Exact }, 40, [
+        phig.doc.Row { kind: .Title },
+    ])
+    cmp.cursor = 99
+    let g = terminal.new_grid(42, 1)
+    draw(mut g, cmp, a, sa, phig.layout.Rect { x: 0, y: 0, w: 42, h: 1 }, true)
+    assert std.text.trim_end(row_span(g, 2, 40, 0)) == "a > b"
+
+    let d = make_doc(move .Commit { rev: "HEAD", parent: 0, title: "" }, 18, [
+        phig.doc.Row { kind: .File, a: 0 },
+        phig.doc.Row { kind: .Line, a: 1, seg: 1 },
+    ])
+    d.diff = diff_from([
+        LineSpec { kind: .HunkHeader, text: "@@ -1,1 +1,1 @@" },
+        LineSpec { kind: .Added, new_no: 1, text: "+abcdefghijklmnopqrstuvwxyz" },
+    ])
+    d.diff.files.push(file_new(0, 2, "src/app.unknown", .Added, 1, 0))
+    d.diff.hunks.push(hunk_at(0, 0, 1, 1, 1, 1))
+    d.cursor = 99
+    let g2 = terminal.new_grid(20, 2)
+    draw(mut g2, d, a, sa, phig.layout.Rect { x: 0, y: 0, w: 20, h: 2 }, true)
+    assert row_span(g2, 10, 1, 1) == ">"
+    assert row_span(g2, 2, 1, 0) == "v"
+
+    let sm = mono_theme_scene()
+    let ds = syntax_diff_doc(118, [
+        phig.doc.Row { kind: .File, a: 0 },
+        phig.doc.Row { kind: .Pair, a: 1, b: 2 },
+    ], phig.doc.Look { split: true })
+    let g3 = terminal.new_grid(120, 3)
+    draw(mut g3, ds, a, sm, phig.layout.Rect { x: 0, y: 0, w: 120, h: 3 }, true)
+    assert terminal.cell_style(g3, 8, 1) == sm.theme.removed
+    assert terminal.cell_style(g3, 67, 1) == sm.theme.added
+    assert terminal.cell_style(g3, 8, 1).bg == terminal.Color.Default
+    assert terminal.cell_style(g3, 67, 1).bg == terminal.Color.Default
+}
+
+test "note rows and path metadata rows" {
+    let s = color_scene()
+    let a = test_app("")
+    let d = make_doc(move .Commit { rev: "HEAD", parent: 0, title: "" }, 58, [
+        phig.doc.Row { kind: .File, a: 0 },
+        phig.doc.Row { kind: .Note, a: 1 },
+    ])
+    d.diff = diff_from([
+        LineSpec { kind: .HunkHeader, text: "@@ -1,1 +1,1 @@" },
+        LineSpec { kind: .Metadata, text: "old mode 100644" },
+    ])
+    d.diff.files.push(file_new(0, 2, "src/lib.rs", .Modified, 0, 0))
+    d.diff.hunks.push(hunk_at(0, 0, 1, 1, 1, 1))
+    d.cursor = 99
+    let g = terminal.new_grid(60, 2)
+    draw(mut g, d, a, s, phig.layout.Rect { x: 0, y: 0, w: 60, h: 2 }, true)
+    assert row_span(g, 2, 10, 1) == "          "
+    assert row_span(g, 12, 15, 1) == "old mode 100644"
+    assert terminal.cell_style(g, 12, 1) == s.theme.muted
+
+    let w = make_doc(move .Working { path: .Some(path_of("src/lib.rs")), side: phig.git.Side.Unstaged }, 58, [
+        phig.doc.Row { kind: .Meta, a: phig.doc.META_PATH },
+    ])
+    w.cursor = 99
+    let g2 = terminal.new_grid(60, 1)
+    draw(mut g2, w, a, s, phig.layout.Rect { x: 0, y: 0, w: 60, h: 1 }, true)
+    assert std.text.trim_end(row_span(g2, 2, 58, 0)) == "src/lib.rs"
+    assert terminal.cell_style(g2, 2, 0) == s.theme.muted
+    assert terminal.cell_style(g2, 6, 0) == s.theme.strong
+
+    let f = make_doc(move .File { rev: "abcdef0123456789", path: path_of("a/b.txt") }, 58, [
+        phig.doc.Row { kind: .Meta, a: phig.doc.META_PATH },
+    ])
+    f.cursor = 99
+    let g3 = terminal.new_grid(60, 1)
+    draw(mut g3, f, a, s, phig.layout.Rect { x: 0, y: 0, w: 60, h: 1 }, true)
+    assert std.text.trim_end(row_span(g3, 2, 58, 0)) == "a/b.txt at abcdef01"
+}
+
+test "split continuation rows and the focused cursor in split view keep side backgrounds" {
+    let s = color_scene()
+    let a = test_app("")
+    let body = ""
+    for _ in 0..2 { body.push("abcdefghijklmnopqrstuvwxyz0123456789") }
+    let old_line = "-"
+    old_line.push(body)
+    let new_line = "+"
+    new_line.push(body)
+    let d = make_doc(move .Commit { rev: "HEAD", parent: 0, title: "" }, 118, [
+        phig.doc.Row { kind: .File, a: 0 },
+        phig.doc.Row { kind: .Pair, a: 1, b: 2, seg: 0 },
+        phig.doc.Row { kind: .Pair, a: 1, b: 2, seg: 1 },
+        phig.doc.Row { kind: .Pair, a: 3, b: 3 },
+    ])
+    d.look = phig.doc.Look { split: true }
+    d.diff = diff_from([
+        LineSpec { kind: .HunkHeader, text: "@@ -1,2 +1,2 @@" },
+        LineSpec { kind: .Removed, old_no: 1, text: old_line },
+        LineSpec { kind: .Added, new_no: 1, text: new_line },
+        LineSpec { kind: .Context, old_no: 2, new_no: 2, text: " ctx" },
+    ])
+    d.diff.files.push(file_new(0, 4, "src/app.unknown", .Modified, 1, 1))
+    d.diff.hunks.push(hunk_at(0, 0, 1, 2, 1, 2))
+    d.cursor = 99
+    let g = terminal.new_grid(120, 4)
+    draw(mut g, d, a, s, phig.layout.Rect { x: 0, y: 0, w: 120, h: 4 }, true)
+    assert row_span(g, 2, 3, 1) == "  1"
+    assert row_span(g, 8, 52, 1) == body[..52]
+    assert row_span(g, 61, 3, 1) == "  1"
+    assert row_span(g, 67, 52, 1) == body[..52]
+    assert row_span(g, 6, 1, 2) == "→"
+    assert terminal.cell_style(g, 6, 2) == with_bg(s.theme.faint, s.theme.removed_bg)
+    assert row_span(g, 65, 1, 2) == "→"
+    assert terminal.cell_style(g, 65, 2) == with_bg(s.theme.faint, s.theme.added_bg)
+    assert row_span(g, 2, 4, 2) == "    "
+    assert row_span(g, 8, 18, 2) == body[52..70]
+    assert row_span(g, 61, 4, 2) == "    "
+    assert row_span(g, 67, 18, 2) == body[52..70]
+
+    d.cursor = 1
+    let g2 = terminal.new_grid(120, 4)
+    draw(mut g2, d, a, s, phig.layout.Rect { x: 0, y: 0, w: 120, h: 4 }, true)
+    assert terminal.cell_text(g2, 0, 1) == ">"
+    assert terminal.cell_style(g2, 0, 1) == with_bg(s.theme.accent, s.theme.cursor_bg)
+    assert terminal.cell_style(g2, 1, 1).bg == s.theme.cursor_bg
+    assert terminal.cell_style(g2, 2, 1).bg == s.theme.removed_bg
+    assert terminal.cell_style(g2, 60, 1).bg == s.theme.cursor_bg
+    assert terminal.cell_style(g2, 61, 1).bg == s.theme.added_bg
+    assert terminal.cell_style(g2, 119, 1).bg == s.theme.added_bg
+
+    d.cursor = 3
+    let g3 = terminal.new_grid(120, 4)
+    draw(mut g3, d, a, s, phig.layout.Rect { x: 0, y: 0, w: 120, h: 4 }, true)
+    assert terminal.cell_style(g3, 2, 3).bg == s.theme.cursor_bg
+    assert terminal.cell_style(g3, 60, 3).bg == s.theme.cursor_bg
+    assert terminal.cell_style(g3, 61, 3).bg == s.theme.cursor_bg
+}
+
+test "default added/removed backgrounds on a colour terminal still colour text by change" {
+    let s = scene(false, false, false)
+    let a = test_app("")
+    let d = syntax_diff_doc(58, [
+        phig.doc.Row { kind: .File, a: 0 },
+        phig.doc.Row { kind: .Line, a: 1 },
+        phig.doc.Row { kind: .Line, a: 2 },
+    ], phig.doc.Look {})
+    let g = terminal.new_grid(60, 3)
+    draw(mut g, d, a, s, phig.layout.Rect { x: 0, y: 0, w: 60, h: 3 }, true)
+    assert terminal.cell_style(g, 12, 1) == s.theme.removed
+    assert terminal.cell_style(g, 12, 2) == s.theme.added
+    assert terminal.cell_style(g, 12, 2).bg == terminal.Color.Default
+}
+
+test "blank rows stay empty and blame titles name their path and revision" {
+    let s = color_scene()
+    let a = test_app("")
+    let d = make_doc(move .Blame { rev: "abcdef0123456789", path: path_of("src/main.rs") }, 58, [
+        phig.doc.Row { kind: .Blank },
+        phig.doc.Row { kind: .Title },
+    ])
+    d.cursor = 0
+    let g = terminal.new_grid(60, 2)
+    draw(mut g, d, a, s, phig.layout.Rect { x: 0, y: 0, w: 60, h: 2 }, true)
+    assert std.text.trim_end(row_span(g, 1, 59, 0)) == ""
+    assert terminal.cell_text(g, 0, 0) == ">"
+    assert terminal.cell_style(g, 0, 0) == with_bg(s.theme.accent, s.theme.cursor_bg)
+    assert std.text.trim_end(row_span(g, 2, 58, 1)) == "src/main.rs at abcdef01"
+    assert terminal.cell_style(g, 2, 1) == s.theme.muted
+    assert terminal.cell_style(g, 6, 1) == s.theme.strong
+}
+
+test "hidden rows at the top still show the file's sticky banner" {
+    let s = color_scene()
+    let a = test_app("")
+    let d = make_doc(move .Commit { rev: "HEAD", parent: 0, title: "" }, 78, [
+        phig.doc.Row { kind: .File, a: 0 },
+        phig.doc.Row { kind: .Hunk, a: 0 },
+        phig.doc.Row { kind: .Hidden, a: 5 },
+        phig.doc.Row { kind: .Line, a: 1 },
+    ])
+    d.diff = diff_from([
+        LineSpec { kind: .HunkHeader, text: "@@ -10,2 +12,2 @@" },
+        LineSpec { kind: .Removed, old_no: 10, text: "-let x = 1;" },
+        LineSpec { kind: .Added, new_no: 12, text: "+let x = 2;" },
+    ])
+    d.diff.files.push(file_new(0, 3, "src/lib.rs", .Modified, 1, 1))
+    d.diff.hunks.push(hunk_at(0, 0, 10, 2, 12, 2))
+    d.top = 2
+    d.cursor = 3
+    let g = terminal.new_grid(80, 2)
+    draw(mut g, d, a, s, phig.layout.Rect { x: 0, y: 0, w: 80, h: 2 }, true)
+    assert row_span(g, 2, 1, 0) == "▾"
+    assert row_span(g, 6, 10, 0) == "src/lib.rs"
+    assert terminal.cell_text(g, 0, 1) == ">"
+    assert row_span(g, 12, 10, 1) == "let x = 1;"
+}
+
+test "split preference falls back to unified below 100 columns" {
+    let s = color_scene()
+    let a = test_app("")
+    let d = syntax_diff_doc(78, [
+        phig.doc.Row { kind: .File, a: 0 },
+        phig.doc.Row { kind: .Line, a: 1 },
+    ], phig.doc.Look { split: true })
+    assert phig.doc.Doc.gutter_cols(d) == 10
+    assert phig.doc.Doc.text_cols(d) == 68
+    let g = terminal.new_grid(80, 2)
+    draw(mut g, d, a, s, phig.layout.Rect { x: 0, y: 0, w: 80, h: 2 }, true)
+    assert row_span(g, 2, 3, 1) == " 10"
+    assert row_span(g, 10, 1, 1) == "-"
+    assert row_span(g, 12, 10, 1) == "let x = 1;"
+}

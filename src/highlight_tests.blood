@@ -1,0 +1,84 @@
+namespace phig.highlight
+
+test "known extensions map to their syntax language" {
+    assert language("src/main.rs") == "rust"
+    assert language("src/main.blood") == "blood"
+    assert language("web/app.ts") == "ts"
+    assert language("web/app.tsx") == "tsx"
+    assert language("web/app.mts") == "ts"
+    assert language("web/app.cts") == "ts"
+    assert language("web/app.js") == "js"
+    assert language("web/app.jsx") == "jsx"
+    assert language("web/app.mjs") == "js"
+    assert language("web/app.cjs") == "js"
+    assert language("tools/run.py") == "python"
+    assert language("tools/run.py3") == "python"
+    assert language("tools/stub.pyi") == "python"
+    assert language("bin/setup.sh") == "shell"
+    assert language("bin/setup.bash") == "shell"
+    assert language("bin/setup.zsh") == "shell"
+    assert language("bin/setup.ksh") == "shell"
+    assert language("bin/setup.fish") == "shell"
+    assert language("data/package.json") == "json"
+    assert language("data/tsconfig.jsonc") == "json"
+    assert language("lib/a.c") == "c"
+    assert language("lib/a.h") == "c"
+    assert language("lib/a.m") == "c"
+    assert language("lib/a.mm") == "c"
+    assert language("lib/a.cc") == "c"
+    assert language("lib/a.cpp") == "c"
+    assert language("lib/a.cxx") == "c"
+    assert language("lib/a.c++") == "c"
+    assert language("lib/a.hpp") == "c"
+    assert language("lib/a.hxx") == "c"
+    assert language("query.sql") == "sql"
+    assert language("query.postgresql") == "sql"
+    assert language("query.sqlite3") == "sql"
+    assert language("patches/fix.diff") == "diff"
+    assert language("patches/fix.patch") == "diff"
+    assert language("patches/fix.udiff") == "diff"
+}
+
+test "extension matching ignores case and uses the last path component" {
+    assert language("SRC/MAIN.RS") == "rust"
+    assert language("App.TSX") == "tsx"
+    assert language("dir.rs/README") == ""
+    assert language("dir.json/notes") == ""
+    assert language("file.rs.txt") == ""
+    assert language("a.rs/") == ""
+    assert language("") == ""
+    assert language("noextension") == ""
+    assert language(".rs") == ""
+}
+
+test "well-known names map or stay plain" {
+    assert language("Dockerfile") == "shell"
+    assert language("deploy/Dockerfile") == "shell"
+    assert language("deploy/Dockerfile.prod") == "shell"
+    assert language("Containerfile") == "shell"
+    assert language("deploy/Containerfile.ci") == "shell"
+    assert language(".bashrc") == "shell"
+    assert language("/home/u/.zshrc") == "shell"
+    assert language(".profile") == "shell"
+    assert language("Makefile") == ""
+    assert language("GNUmakefile") == ""
+    assert language("deploy/makefile") == ""
+    assert language("Makefile.am") == ""
+    assert language("CMakeLists.txt") == ""
+    assert language("README") == ""
+}
+
+test "every returned language is accepted by the syntax package" {
+    assert syntax.lang_from_name(language("a.rs")) is .Rust
+    assert syntax.lang_from_name(language("a.blood")) is .Blood
+    assert syntax.lang_from_name(language("a.ts")) is .WebScript
+    assert syntax.lang_from_name(language("a.tsx")) is .WebScript
+    assert syntax.lang_from_name(language("a.py")) is .Python
+    assert syntax.lang_from_name(language("a.sh")) is .Shell
+    assert syntax.lang_from_name(language("Dockerfile")) is .Shell
+    assert syntax.lang_from_name(language("a.json")) is .Json
+    assert syntax.lang_from_name(language("a.c")) is .C
+    assert syntax.lang_from_name(language("a.sql")) is .Sql
+    assert syntax.lang_from_name(language("a.diff")) is .Diff
+    assert syntax.lang_from_name(language("a.unknown")) is .Plain
+}
