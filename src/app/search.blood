@@ -39,15 +39,13 @@ priv fn oid_hex_matches(id: phig.domain.Oid, query: str) -> bool {
     if n == 0 || n > total { return false }
     let hex: [u8; 16] = b"0123456789abcdef"
     for start in 0..=total - n {
-        let ok = true
-        for k in 0..n {
+        let ok = for k in 0..n {
             let at = start + k
             let b = id.raw[at / 2]
             let nibble: u8 = if at % 2 == 0 { b >> 4 } else { b & 15 }
-            if fold_byte(query.byte(k)) != hex[nibble.to_u64()] {
-                ok = false
-                break
-            }
+            if fold_byte(query.byte(k)) != hex[nibble.to_u64()] { break false }
+        } else {
+            true
         }
         if ok { return true }
     }

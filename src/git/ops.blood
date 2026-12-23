@@ -151,7 +151,7 @@ priv fn commit_patch_args(c: phig.git.Client, target: str) -> Vec<std.bytes.Byte
     ]
     add_diff_flags(mut args, c, "--patch")
     args.push(arg("--end-of-options"))
-    args.push(arg(target.clone()))
+    args.push(arg(target))
     args.push(arg("--"))
     args
 }
@@ -956,7 +956,7 @@ priv fn load_commit_together(c: phig.git.Client, repo: phig.domain.Repository, t
     let (meta_raw, patch_raw): (phig.git.process.Output, phig.git.process.Output) =
         phig.git.process.run_pair(c, cwd, meta_args.view_of(), patch_args.view_of(), c.output_bytes, max_u64(1u64, c.patch_bytes), "open the commit", "read the commit diff")?
     if meta_raw.truncated || meta_raw.code != 0 { return Option.None }
-    let commit: phig.domain.Commit = phig.git.parse.commit(meta_raw.stdout.view_of()) catch { _ => return Option.None }
+    let commit: phig.domain.Commit = phig.git.parse.commit(meta_raw.stdout.view_of()) catch { phig.git.parse.Bad { .. } => return Option.None }
     if patch_raw.truncated || patch_raw.code == 0 {
         let truncated: bool = patch_raw.truncated
         let diff: phig.domain.Diff = phig.git.patch.parse(patch_raw.stdout, truncated)

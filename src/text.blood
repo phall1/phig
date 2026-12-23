@@ -60,7 +60,7 @@ priv fn scalar_at(b: [u8], i: u64, size: u64) -> u32 {
 
 pub fn visible(bytes: [u8]) -> str {
     if all_printable_ascii(bytes) {
-        return std.bytes.to_str_ascii(bytes) catch { std.Malformed { .. } => "" }
+        return std.Result.unwrap_or(try std.bytes.to_str_ascii(bytes), "")
     }
     let out = std.bytes.Bytes.with_capacity(bytes.len())
     push_visible(mut out, bytes)
