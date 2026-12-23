@@ -51,6 +51,8 @@ jobs:
             echo "::error::RELEASE_PLEASE_TOKEN is required to push a tag that starts the Release workflow."
             exit 1
           fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git tag -a "${tag}" -m "phig ${version}"
           git push "https://x-access-token:${RELEASE_TAG_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" \
             "refs/tags/${tag}"
