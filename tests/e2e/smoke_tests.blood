@@ -1,0 +1,23 @@
+/// Version-neutral smoke test: works against phig 1 (Rust) and phig 2 (Blood).
+namespace phig.e2e
+
+test "smoke: opens, shows a commit subject, quits, and restores the terminal" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.sys.SleepSys } {
+        let .Some(bin) = require_bin() else { return }
+        let r: Repo = Repo.linear("phig-e2e-smoke")?
+        defer Repo.close_quiet(move r)
+        let root: str = Repo.path(r)
+        let s: Session = Session.open(bin, [], root, 100u64, 28u64)?
+        defer Session.close_quiet(move s)
+        s.expect_text("third commit", 5000u64)?
+        s.key("q")
+        let code: u64 = s.wait_exit(5000u64)?
+        if code != 0u64 {
+            fail failure_for(s, "expected exit code 0, got $code")
+        }
+        s.expect_restored()?
+        if !s.saw_alt_screen() {
+            fail failure_for(s, "expected phig to enter the alternate screen")
+        }
+    }
+}

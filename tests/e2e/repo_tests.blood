@@ -1,0 +1,117 @@
+/// Repository shapes and content edge cases: empty, bare, detached, SHA-256, unicode, renames,
+/// binary files, and a non-UTF-8 path.
+namespace phig.e2e
+
+test "unicode commit subject and diff render" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.sys.SleepSys } {
+        let .Some(bin) = require_bin() else { return }
+        let r: Repo = Repo.unicode("phig-e2e-unicode")?
+        defer Repo.close_quiet(move r)
+        let root: str = Repo.path(r)
+        let s: Session = Session.open(bin, [], root, 120u64, 24u64)?
+        defer Session.close_quiet(move s)
+
+        s.expect_text("caf\u{e9}", 5000u64)?
+        s.expect_text("\u{65e5}\u{672c}\u{8a9e}", 1500u64)?
+        s.key("enter")
+        s.expect_text("unicode change marker", 3000u64)?
+    }
+}
+
+test "rename and binary file commit render safely" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.sys.SleepSys } {
+        let .Some(bin) = require_bin() else { return }
+        let r: Repo = Repo.renamed_binary("phig-e2e-rename")?
+        defer Repo.close_quiet(move r)
+        let root: str = Repo.path(r)
+        let s: Session = Session.open(bin, [], root, 120u64, 24u64)?
+        defer Session.close_quiet(move s)
+
+        s.expect_text("rename and add binary", 5000u64)?
+        s.key("enter")
+        s.expect_text("new-name.txt", 3000u64)?
+        s.expect_text("image.bin", 3000u64)?
+        s.expect_that(!s.screen_text().contains("\u{0}"), "binary NUL byte was painted to the screen")?
+    }
+}
+
+test "empty repository opens without crashing and exits cleanly" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.sys.SleepSys } {
+        let .Some(bin) = require_bin() else { return }
+        let r: Repo = Repo.empty("phig-e2e-empty")?
+        defer Repo.close_quiet(move r)
+        let root: str = Repo.path(r)
+        let s: Session = Session.open(bin, [], root, 80u64, 20u64)?
+        defer Session.close_quiet(move s)
+
+        s.expect_that(s.wait_any_content(4000u64), "empty repository painted nothing")?
+        s.key("q")
+        s.expect_exit(0u64, 5000u64)?
+        s.expect_restored()?
+    }
+}
+
+test "bare repository opens its history" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.sys.SleepSys } {
+        let .Some(bin) = require_bin() else { return }
+        let r: Repo = Repo.bare("phig-e2e-bare")?
+        defer Repo.close_quiet(move r)
+        let root: str = Repo.path(r)
+        let s: Session = Session.open(bin, [], root, 100u64, 24u64)?
+        defer Session.close_quiet(move s)
+
+        s.expect_text("bare commit", 5000u64)?
+        s.key("enter")
+        s.expect_text("bare commit line", 3000u64)?
+        s.key("q")
+        s.expect_exit(0u64, 5000u64)?
+        s.expect_restored()?
+    }
+}
+
+test "detached HEAD opens the detached commit history" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.sys.SleepSys } {
+        let .Some(bin) = require_bin() else { return }
+        let r: Repo = Repo.detached("phig-e2e-detached")?
+        defer Repo.close_quiet(move r)
+        let root: str = Repo.path(r)
+        let s: Session = Session.open(bin, [], root, 100u64, 24u64)?
+        defer Session.close_quiet(move s)
+
+        s.expect_text("detached base", 5000u64)?
+        s.expect_no_text("detached second")?
+        s.key("q")
+        s.expect_exit(0u64, 5000u64)?
+        s.expect_restored()?
+    }
+}
+
+test "SHA-256 repository opens and diffs its history" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.sys.SleepSys } {
+        let .Some(bin) = require_bin() else { return }
+        let r: Repo = Repo.sha256("phig-e2e-sha256")?
+        defer Repo.close_quiet(move r)
+        let root: str = Repo.path(r)
+        let s: Session = Session.open(bin, [], root, 100u64, 24u64)?
+        defer Session.close_quiet(move s)
+
+        s.expect_text("sha256 commit", 5000u64)?
+        s.key("enter")
+        s.expect_text("sha256 content", 3000u64)?
+    }
+}
+
+test "non-UTF-8 path is escaped in the Changes tab" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.sys.SleepSys } {
+        let .Some(bin) = require_bin() else { return }
+        let r: Repo = Repo.non_utf8("phig-e2e-rawpath")?
+        defer Repo.close_quiet(move r)
+        let root: str = Repo.path(r)
+        let s: Session = Session.open(bin, [], root, 100u64, 24u64)?
+        defer Session.close_quiet(move s)
+
+        s.expect_text("Uncommitted changes", 5000u64)?
+        s.key("3")
+        s.expect_text("\\x", 3000u64)?
+    }
+}

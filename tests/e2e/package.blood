@@ -1,0 +1,11 @@
+/// End-to-end tests for phig: the real binary driven through a pseudo-terminal and emulated
+/// screen, plus the machine-mode commands. Own package, separate from the application build.
+Package {
+    name: "phig.e2e"
+    src: "."
+    deps: [
+        Dep { name: "pty", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "032e1c4ae9e4f613381895612f519292c8dff3a8", path: "pkg/pty" }, allow_ffi: true }
+        Dep { name: "vt", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "032e1c4ae9e4f613381895612f519292c8dff3a8", path: "pkg/vt" } }
+    ]
+    ffi: Ffi {}
+}

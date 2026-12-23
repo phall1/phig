@@ -1,0 +1,663 @@
+/// Drives the real phig binary behind a pseudo-terminal with an emulated screen.
+/// Every wait polls the emulated screen and answers the terminal's protocol queries.
+namespace phig.e2e
+
+/// A failed end-to-end assertion, after its full-screen report has been recorded.
+@derive(Show)
+pub struct Failure { pub message: str }
+
+/// The binary named by `PHIG_BIN`, or a printed skip notice and `None`.
+pub fn require_bin() -> Option<str> needs { std.sys.Env, std.sys.Stdio } {
+    match std.sys.Env.var("PHIG_BIN") {
+        .Some(v) if v.len > 0u64 => .Some(v),
+        _ => {
+            std.sys.Stdio.eprintln("phig e2e: skipped (set PHIG_BIN to the phig binary path)")
+            .None
+        },
+    }
+}
+
+/// A pseudo-terminal running phig plus the terminal emulator the output is fed into.
+pub struct Session {
+    priv handle: pty.Pty,
+    priv term: vt.Terminal,
+    priv rows_v: u64,
+    priv cols_v: u64,
+    priv exited: Option<u64>,
+    priv ever_alt: bool,
+    priv ever_mouse: bool,
+}
+
+/// Starts phig with an isolated environment: only PATH from the caller plus fixed defaults.
+pub fn Session.open(
+    binary: str,
+    args: [str],
+    cwd: str,
+    cols: u64,
+    rows: u64,
+) -> Session needs { pty.PtySys, std.sys.Env } fails { std.sys.IoError } {
+    Session.open_env(binary, args, cwd, [], cols, rows)?
+}
+
+/// Starts phig with `env` overriding the isolated defaults.
+pub fn Session.open_env(
+    binary: str,
+    args: [str],
+    cwd: str,
+    env: [(str, str)],
+    cols: u64,
+    rows: u64,
+) -> Session needs { pty.PtySys, std.sys.Env } fails { std.sys.IoError } {
+    let entries: Vec<(str, str)> = session_env(env)
+    let options: pty.SpawnOptions = pty.SpawnOptions {
+        cwd: cwd.clone()
+        env: .Clear(move entries)
+        size: pty.WinSize.new(rows.to_u16(), cols.to_u16())
+    }
+    let handle: pty.Pty = pty.Pty.spawn(binary, args, options)?
+    Session {
+        handle: move handle
+        term: vt.Terminal.new(rows, cols)
+        rows_v: rows
+        cols_v: cols
+        exited: .None
+        ever_alt: false
+        ever_mouse: false
+    }
+}
+
+/// Starts the binary through `/bin/sh` with stdout and stderr redirected to files, so the
+/// pseudo-terminal carries only the UI (`select` opens `/dev/tty`). The shell `exec`s phig.
+pub fn Session.open_captured(
+    binary: str,
+    args: [str],
+    cwd: str,
+    env: [(str, str)],
+    cols: u64,
+    rows: u64,
+    stdout_path: str,
+    stderr_path: str,
+) -> Session needs { pty.PtySys, std.sys.Env } fails { std.sys.IoError } {
+    let extra_env: Vec<(str, str)> = [
+        ("PHIG_E2E_OUT", stdout_path.clone()),
+        ("PHIG_E2E_ERR", stderr_path.clone()),
+    ]
+    for pair in env { extra_env.push((pair.0.clone(), pair.1.clone())) }
+    let entries: Vec<(str, str)> = session_env(extra_env.view_of())
+    let sh_args: Vec<str> = [
+        "-c",
+        "exec \"$$@\" > \"$$PHIG_E2E_OUT\" 2> \"$$PHIG_E2E_ERR\"",
+        "sh",
+        binary.clone(),
+    ]
+    for arg in args { sh_args.push(arg.clone()) }
+    let options: pty.SpawnOptions = pty.SpawnOptions {
+        cwd: cwd.clone()
+        env: .Clear(move entries)
+        size: pty.WinSize.new(rows.to_u16(), cols.to_u16())
+    }
+    let handle: pty.Pty = pty.Pty.spawn("/bin/sh", sh_args, options)?
+    Session {
+        handle: move handle
+        term: vt.Terminal.new(rows, cols)
+        rows_v: rows
+        cols_v: cols
+        exited: .None
+        ever_alt: false
+        ever_mouse: false
+    }
+}
+
+priv fn env_set(mut entries: Vec<(str, str)>, key: str, value: str) {
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if entries[i].0 == key {
+            entries[i] = (key.clone(), value.clone())
+            return
+        }
+        i += 1u64
+    }
+    entries.push((key.clone(), value.clone()))
+}
+
+priv fn session_env(extra: [(str, str)]) -> Vec<(str, str)> needs { std.sys.Env } {
+    let path_v: str = std.sys.Env.var("PATH") ?? "/usr/local/bin:/usr/bin:/bin"
+    let entries: Vec<(str, str)> = []
+    env_set(mut entries, "PATH", path_v)
+    env_set(mut entries, "HOME", "/nonexistent-phig-e2e-home")
+    env_set(mut entries, "XDG_CONFIG_HOME", "/nonexistent-phig-e2e-xdg")
+    env_set(mut entries, "TERM", "xterm-256color")
+    env_set(mut entries, "COLORTERM", "truecolor")
+    env_set(mut entries, "LANG", "C.UTF-8")
+    env_set(mut entries, "LC_ALL", "C.UTF-8")
+    env_set(mut entries, "GIT_CONFIG_NOSYSTEM", "1")
+    env_set(mut entries, "GIT_CONFIG_GLOBAL", "/dev/null")
+    env_set(mut entries, "GIT_TERMINAL_PROMPT", "0")
+    env_set(mut entries, "GIT_PAGER", "cat")
+    for pair in extra {
+        env_set(mut entries, pair.0, pair.1)
+    }
+    entries
+}
+
+/// The same environment as a `Command.env` list ("KEY=VALUE").
+pub fn session_env_strings(extra: [(str, str)]) -> Vec<str> needs { std.sys.Env } {
+    let pairs: Vec<(str, str)> = session_env(extra)
+    let out: Vec<str> = Vec.with_capacity<str>(pairs.len())
+    for pair in pairs {
+        let line: str = "${pair.0}=${pair.1}"
+        out.push(line)
+    }
+    out
+}
+
+/// Closes the session, killing a still-running child so a failed test never hangs cleanup.
+pub fn Session.close_quiet(move s: Session) needs { pty.PtySys, std.os.Libc } {
+    let _ = s.handle.kill_and_close()
+}
+
+/// Reads whatever the child wrote, feeds it to the emulated terminal, answers protocol queries.
+pub fn Session.pump(mut s: Session, wait_ms: u64) -> u64 needs { pty.PtySys, std.os.Libc } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    let n: u64 = try {
+        s.handle.read_within(mut buf, std.time.millis(wait_ms.to_i64()))?
+    } catch {
+        std.sys.IoError { kind, .. } => if kind is .TimedOut { 0u64 } else { 0u64 },
+    }
+    if n > 0u64 {
+        s.term.feed(buf.view_of())
+        let events: Vec<vt.Event> = Vec.new<vt.Event>()
+        s.term.drain_events(mut events)
+        for ev in move events {
+            match move ev {
+                .Reply(bytes) => {
+                    if bytes.len() > 0u64 {
+                        let sent: bool = try {
+                            s.handle.write_all(bytes.view_of())?
+                            true
+                        } catch {
+                            std.sys.IoError { .. } => false
+                        }
+                        let _ = sent
+                    }
+                },
+                _ => (),
+            }
+        }
+        if s.term.is_alt_screen() { s.ever_alt = true }
+        if !(s.term.modes().mouse_tracking is .None) { s.ever_mouse = true }
+    }
+    n
+}
+
+pub fn Session.rows(s: Session) -> u64 { s.rows_v }
+
+pub fn Session.cols(s: Session) -> u64 { s.cols_v }
+
+pub fn Session.saw_alt_screen(s: Session) -> bool { s.ever_alt }
+
+/// Writes raw bytes to the pseudo-terminal input; ignores a closed child.
+pub fn Session.write_bytes(mut s: Session, data: [u8]) needs { pty.PtySys, std.os.Libc } {
+    let sent: bool = try {
+        s.handle.write_all(data)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    let _ = sent
+}
+
+/// Encodes each Unicode scalar of `text` as a key press under the terminal's current modes.
+pub fn Session.keys(mut s: Session, text: str) needs { pty.PtySys, std.os.Libc } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len)
+    for c: u32 in text.chars() {
+        let ev: vt.KeyEvent = vt.KeyEvent { key: .Char(c) }
+        let encoded: std.bytes.Bytes = s.term.encode_key(ev, vt.OptionAsAlt.None)
+        out.push_bytes(encoded.view_of())
+    }
+    s.write_bytes(out.view_of())
+}
+
+priv fn key_from_name(name: str) -> Option<(vt.Key, vt.KeyMods)> {
+    let none: vt.KeyMods = vt.KeyMods.none()
+    match name {
+        "enter" => .Some((.Enter, none)),
+        "esc" | "escape" => .Some((.Escape, none)),
+        "tab" => .Some((.Tab, none)),
+        "backtab" | "shift-tab" | "shift+tab" => .Some((.Tab, vt.KeyMods { shift: true, ..none })),
+        "backspace" => .Some((.Backspace, none)),
+        "delete" | "del" => .Some((.Delete, none)),
+        "insert" => .Some((.Insert, none)),
+        "left" => .Some((.Left, none)),
+        "right" => .Some((.Right, none)),
+        "up" => .Some((.Up, none)),
+        "down" => .Some((.Down, none)),
+        "home" => .Some((.Home, none)),
+        "end" => .Some((.End, none)),
+        "pageup" | "pgup" => .Some((.PageUp, none)),
+        "pagedown" | "pgdn" => .Some((.PageDown, none)),
+        "space" => .Some((.Char(32u32), none)),
+        _ => parsed_key_fallback(name, none),
+    }
+}
+
+priv fn parsed_key_fallback(name: str, none: vt.KeyMods) -> Option<(vt.Key, vt.KeyMods)> {
+    if name.len == 1u64 && name.byte(0u64) < 128u8 {
+        return .Some((.Char(name.byte(0u64).to_u32()), none))
+    }
+    if name.starts_with("ctrl-") && name.len == 6u64 {
+        let c: u8 = name.byte(5u64)
+        if c >= 65u8 && c <= 90u8 {
+            return .Some((.Char((c + 32u8).to_u32()), vt.KeyMods { ctrl: true, ..none }))
+        }
+        return .Some((.Char(c.to_u32()), vt.KeyMods { ctrl: true, ..none }))
+    }
+    if name.starts_with("ctrl+") && name.len == 6u64 {
+        let c: u8 = name.byte(5u64)
+        return .Some((.Char(c.to_u32()), vt.KeyMods { ctrl: true, ..none }))
+    }
+    key_from_fname(name)
+}
+
+priv fn key_from_fname(name: str) -> Option<(vt.Key, vt.KeyMods)> {
+    if name.len < 2u64 || name.byte(0u64) != 'f' { return .None }
+    let digits: str = name[1u64..name.len]
+    let n: u64 = try {
+        std.text.parse_u64(digits)?
+    } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    if n >= 1u64 && n <= 24u64 {
+        .Some((.F(n.to_u8()), vt.KeyMods.none()))
+    } else {
+        .None
+    }
+}
+
+/// Presses one key named as in configuration: `enter`, `esc`, `ctrl-c`, `shift-tab`, `f5`, `j`.
+pub fn Session.key(mut s: Session, name: str) needs { pty.PtySys, std.os.Libc } {
+    match key_from_name(name) {
+        .Some(pair) => {
+            let ev: vt.KeyEvent = vt.KeyEvent { key: pair.0, mods: pair.1 }
+            let encoded: std.bytes.Bytes = s.term.encode_key(ev, vt.OptionAsAlt.None)
+            s.write_bytes(encoded.view_of())
+        },
+        .None => s.keys(name),
+    }
+}
+
+/// Sends a left-button press and release at cell coordinates (0-based) using the terminal's
+/// currently negotiated mouse tracking and encoding.
+pub fn Session.click(mut s: Session, x: u64, y: u64) needs { pty.PtySys, std.os.Libc } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    let press: vt.MouseEvent = vt.MouseEvent {
+        button: .Left
+        action: .Press
+        col: x
+        row: y
+    }
+    let release: vt.MouseEvent = vt.MouseEvent {
+        button: .Left
+        action: .Release
+        col: x
+        row: y
+    }
+    let a: std.bytes.Bytes = s.term.encode_mouse(press)
+    let b: std.bytes.Bytes = s.term.encode_mouse(release)
+    out.push_bytes(a.view_of())
+    out.push_bytes(b.view_of())
+    s.write_bytes(out.view_of())
+}
+
+/// Resizes both the pseudo-terminal and the emulated grid (`cols` first, matching `find`).
+pub fn Session.resize(mut s: Session, cols: u64, rows: u64) needs { pty.PtySys } fails { std.sys.IoError } {
+    s.handle.resize(pty.WinSize.new(rows.to_u16(), cols.to_u16()))?
+    s.term.resize(rows, cols)
+    s.cols_v = cols
+    s.rows_v = rows
+}
+
+/// Sends a signal to the child's session (`Pty.signal`).
+pub fn Session.signal(mut s: Session, sig: pty.Signal) needs { pty.PtySys, std.test.Asserts } fails { Failure } {
+    let failed: bool = try {
+        s.handle.signal(sig)?
+        false
+    } catch {
+        std.sys.IoError { .. } => true,
+    }
+    if failed {
+        fail failure_for(s, "could not signal the child")
+    }
+}
+
+/// Current screen rows, trailing blanks trimmed by the terminal emulator.
+pub fn Session.screen(s: Session) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(s.rows_v)
+    for r in 0..s.rows_v { out.push(s.term.row_text(r)) }
+    out
+}
+
+/// All screen rows joined with newlines; the failure report's body.
+pub fn Session.screen_text(s: Session) -> str {
+    let out: str = ""
+    let r: u64 = 0u64
+    while r < s.rows_v {
+        if r > 0u64 { out.push("\n") }
+        out.push(s.term.row_text(r))
+        r += 1u64
+    }
+    out
+}
+
+/// One row of the active screen (empty out of range).
+pub fn Session.row(s: Session, n: u64) -> str {
+    if n >= s.rows_v { "" } else { s.term.row_text(n) }
+}
+
+pub fn Session.has_text(s: Session, needle: str) -> bool {
+    let r: u64 = 0u64
+    while r < s.rows_v {
+        if s.term.row_text(r).contains(needle) { return true }
+        r += 1u64
+    }
+    false
+}
+
+/// First cell `(x, y)` where `text` appears on the active screen.
+pub fn Session.find(s: Session, text: str) -> Option<(u64, u64)> {
+    let r: u64 = 0u64
+    while r < s.rows_v {
+        let line: str = s.term.row_text(r)
+        let found: Option<u64> = try {
+            let at: u64 = line.find(text)?
+            .Some(at)
+        } catch {
+            std.NotFound { .. } => .None,
+        }
+        if found is .Some(byte_pos) {
+            let prefix: view str = line[0u64..byte_pos]
+            let x: u64 = std.text.str_width(prefix)
+            return .Some((x, r))
+        }
+        r += 1u64
+    }
+    .None
+}
+
+/// The style of the cell at screen column `x`, row `y`.
+pub fn Session.style_at(s: Session, x: u64, y: u64) -> vt.Style {
+    if x >= s.cols_v || y >= s.rows_v { return vt.Style.default() }
+    s.term.style_at(y, x)
+}
+
+/// Polls until `needle` is visible on the emulated screen, or the timeout expires.
+pub fn Session.wait_text(mut s: Session, needle: str, timeout_ms: u64) -> bool needs { pty.PtySys, std.os.Libc } {
+    let deadline: u64 = std.perf.now_ns() + timeout_ms * 1_000_000u64
+    loop {
+        s.pump(5u64)
+        if s.has_text(needle) { return true }
+        if std.perf.now_ns() >= deadline { return false }
+        if s.handle.is_eof() { return s.has_text(needle) }
+    }
+}
+
+/// Polls until at least one of `needles` is visible; answers its index.
+pub fn Session.wait_any(
+    mut s: Session,
+    needles: [str],
+    timeout_ms: u64,
+) -> Option<u64> needs { pty.PtySys, std.os.Libc } {
+    let deadline: u64 = std.perf.now_ns() + timeout_ms * 1_000_000u64
+    loop {
+        s.pump(5u64)
+        for i in 0..needles.len() {
+            if s.has_text(needles[i]) { return .Some(i) }
+        }
+        if std.perf.now_ns() >= deadline { return .None }
+        if s.handle.is_eof() { return .None }
+    }
+}
+
+/// Polls until `needle` is no longer visible on screen.
+pub fn Session.wait_gone(mut s: Session, needle: str, timeout_ms: u64) -> bool needs { pty.PtySys, std.os.Libc } {
+    let deadline: u64 = std.perf.now_ns() + timeout_ms * 1_000_000u64
+    loop {
+        s.pump(5u64)
+        if !s.has_text(needle) { return true }
+        if std.perf.now_ns() >= deadline { return false }
+        if s.handle.is_eof() { return !s.has_text(needle) }
+    }
+}
+
+/// Polls until the visible screen differs from `before`.
+pub fn Session.wait_changed(mut s: Session, before: str, timeout_ms: u64) -> bool needs { pty.PtySys, std.os.Libc } {
+    let deadline: u64 = std.perf.now_ns() + timeout_ms * 1_000_000u64
+    loop {
+        s.pump(5u64)
+        if s.screen_text() != before { return true }
+        if std.perf.now_ns() >= deadline { return false }
+        if s.handle.is_eof() { return s.screen_text() != before }
+    }
+}
+
+/// Polls until the visible screen equals `want`.
+pub fn Session.wait_screen(mut s: Session, want: str, timeout_ms: u64) -> bool needs { pty.PtySys, std.os.Libc } {
+    let deadline: u64 = std.perf.now_ns() + timeout_ms * 1_000_000u64
+    loop {
+        s.pump(5u64)
+        if s.screen_text() == want { return true }
+        if std.perf.now_ns() >= deadline { return false }
+        if s.handle.is_eof() { return s.screen_text() == want }
+    }
+}
+
+/// Pumps until the screen has not changed for `quiet_ms` milliseconds, answering queries.
+pub fn Session.settle(mut s: Session, quiet_ms: u64) -> str needs { pty.PtySys, std.os.Libc } {
+    let now: u64 = std.perf.now_ns()
+    let deadline: u64 = now + 3_000_000_000u64
+    let last: str = s.screen_text()
+    let last_change: u64 = now
+    loop {
+        s.pump(5u64)
+        let current: str = s.screen_text()
+        let now2: u64 = std.perf.now_ns()
+        if current != last {
+            last = current.clone()
+            last_change = now2
+        } else if now2 >= last_change + quiet_ms * 1_000_000u64 {
+            return current
+        }
+        if now2 >= deadline { return current }
+        if s.handle.is_eof() { return current }
+    }
+}
+
+/// Polls until any non-space cell is painted.
+pub fn Session.wait_any_content(mut s: Session, timeout_ms: u64) -> bool needs { pty.PtySys, std.os.Libc } {
+    let deadline: u64 = std.perf.now_ns() + timeout_ms * 1_000_000u64
+    loop {
+        s.pump(5u64)
+        let r: u64 = 0u64
+        while r < s.rows_v {
+            if s.term.row_text(r).len > 0u64 { return true }
+            r += 1u64
+        }
+        if std.perf.now_ns() >= deadline { return false }
+        if s.handle.is_eof() { return false }
+    }
+}
+
+/// Fails with the whole screen when `ok` is false.
+pub fn Session.expect_that(s: Session, ok: bool, message: str) -> () needs { std.test.Asserts } fails { Failure } {
+    if !ok { fail failure_for(s, message) }
+}
+
+/// Finds `text` on screen or fails with the screen report.
+pub fn Session.expect_find(s: Session, text: str) -> (u64, u64) needs { std.test.Asserts } fails { Failure } {
+    match s.find(text) {
+        .Some(xy) => xy,
+        .None => fail failure_for(s, "expected to find \"$text\" on screen"),
+    }
+}
+
+/// Waits for exit and asserts the exact status code.
+pub fn Session.expect_exit(
+    mut s: Session,
+    want: u64,
+    timeout_ms: u64,
+) -> () needs { pty.PtySys, std.os.Libc, std.sys.SleepSys, std.test.Asserts } fails { Failure } {
+    let got: u64 = s.wait_exit(timeout_ms)?
+    if got != want {
+        fail failure_for(s, "expected exit code $want, got $got")
+    }
+}
+
+/// Records `message` plus the whole screen as a failed assertion and returns the abort error.
+pub fn failure_for(s: Session, message: str) -> Failure needs { std.test.Asserts } {
+    let report: str = "$message\n--- screen ${s.cols_v}x${s.rows_v} ---\n${s.screen_text()}"
+    std.test.fail_msg(report)
+    Failure { message: report }
+}
+
+pub fn Session.expect_text(
+    mut s: Session,
+    needle: str,
+    timeout_ms: u64,
+) -> () needs { pty.PtySys, std.os.Libc, std.test.Asserts } fails { Failure } {
+    if !s.wait_text(needle, timeout_ms) {
+        fail failure_for(s, "expected text \"$needle\" within ${timeout_ms}ms")
+    }
+}
+
+pub fn Session.expect_gone(
+    mut s: Session,
+    needle: str,
+    timeout_ms: u64,
+) -> () needs { pty.PtySys, std.os.Libc, std.test.Asserts } fails { Failure } {
+    if !s.wait_gone(needle, timeout_ms) {
+        fail failure_for(s, "expected \"$needle\" to disappear within ${timeout_ms}ms")
+    }
+}
+
+pub fn Session.expect_changed(
+    mut s: Session,
+    before: str,
+    timeout_ms: u64,
+) -> () needs { pty.PtySys, std.os.Libc, std.test.Asserts } fails { Failure } {
+    if !s.wait_changed(before, timeout_ms) {
+        fail failure_for(s, "expected the screen to change within ${timeout_ms}ms")
+    }
+}
+
+pub fn Session.expect_no_text(s: Session, needle: str) -> () needs { std.test.Asserts } fails { Failure } {
+    if s.has_text(needle) {
+        fail failure_for(s, "did not expect text \"$needle\"")
+    }
+}
+
+/// Waits for the child to exit, draining all remaining output, and answers its exit status
+/// (signal terminations as 128 + signal).
+pub fn Session.wait_exit(
+    mut s: Session,
+    timeout_ms: u64,
+) -> u64 needs { pty.PtySys, std.os.Libc, std.sys.SleepSys, std.test.Asserts } fails { Failure } {
+    if s.exited is .Some(code) { return code }
+    let deadline: u64 = std.perf.now_ns() + timeout_ms * 1_000_000u64
+    let seen_at: u64 = 0u64
+    loop {
+        s.pump(5u64)
+        if s.exited is .None {
+            match s.handle.try_wait() {
+                .Some(st) => {
+                    s.exited = .Some(exit_code_of(st))
+                },
+                .None => (),
+            }
+        }
+        let now: u64 = std.perf.now_ns()
+        if s.exited is .Some(code) {
+            if seen_at == 0u64 { seen_at = now }
+            let drain_done: bool = s.handle.is_eof() || now >= seen_at + 500_000_000u64
+            if drain_done { return code }
+        }
+        if now >= deadline {
+            fail failure_for(s, "process did not exit within ${timeout_ms}ms")
+        }
+        if s.handle.is_eof() {
+            let _ = std.sys.SleepSys.usleep(2000i32)
+        }
+    }
+}
+
+pub fn exit_code_of(st: pty.ExitStatus) -> u64 {
+    match st {
+        .Exited(n) => n.to_u64(),
+        .Signaled(sig) => 128u64 + sig.to_u64(),
+        .Unknown => 255u64,
+    }
+}
+
+priv fn run_exit_code(e: std.sys.Exit) -> u64 {
+    match e {
+        .Code { code } => code.to_u64(),
+        .Signal { number } => 128u64 + number.to_u64(),
+        .Unknown => 255u64,
+    }
+}
+
+/// Asserts the terminal state matches normal cooked output again.
+pub fn Session.expect_restored(s: Session) -> () needs { std.test.Asserts } fails { Failure } {
+    let modes: vt.Modes = s.term.modes()
+    let problems: str = ""
+    if s.term.is_alt_screen() {
+        problems.push("alternate screen still active; ")
+    }
+    if !modes.cursor_visible {
+        problems.push("cursor hidden; ")
+    }
+    if !(modes.mouse_tracking is .None) {
+        problems.push("mouse tracking still enabled; ")
+    }
+    if modes.bracketed_paste {
+        problems.push("bracketed paste still enabled; ")
+    }
+    if modes.focus_events {
+        problems.push("focus events still enabled; ")
+    }
+    if problems.len > 0u64 {
+        fail failure_for(s, "terminal not restored: $problems")
+    }
+}
+
+/// Non-interactive machine command result.
+@derive(Eq, Show)
+pub struct CliRun {
+    pub code: u64,
+    pub stdout: str,
+    pub stderr: str,
+}
+
+/// Runs one command with captured stdout/stderr and the same isolated environment.
+pub fn run_cli(
+    binary: str,
+    args: [str],
+    cwd: str,
+    extra_env: [(str, str)],
+) -> CliRun needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let cmd: std.sys.Command = std.sys.command(binary)
+    std.sys.in_dir(mut cmd, cwd)
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    cmd.env = .Some(session_env_strings(extra_env))
+    let out: std.sys.Output = std.sys.Process.run_status(cmd)?
+    CliRun {
+        code: run_exit_code(out.status)
+        stdout: out.stdout
+        stderr: out.stderr
+    }
+}
+
+/// Reads a captured stdout/stderr file after a captured session exits.
+pub fn read_capture(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(path)?
+}

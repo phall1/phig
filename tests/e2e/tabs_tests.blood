@@ -1,0 +1,148 @@
+/// Numbered tab views: history, branches, changes, files, and stashes.
+namespace phig.e2e
+
+test "number keys switch History, Branches, Changes, Files and Stashes" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.sys.SleepSys } {
+        let .Some(bin) = require_bin() else { return }
+        let r: Repo = Repo.workspace("phig-e2e-tabs")?
+        defer Repo.close_quiet(move r)
+        let root: str = Repo.path(r)
+        let s: Session = Session.open(bin, [], root, 120u64, 30u64)?
+        defer Session.close_quiet(move s)
+
+        s.expect_text("merge side branch", 5000u64)?
+        s.key("2")
+        s.expect_text("v1.0", 2500u64)?
+        s.key("3")
+        s.expect_text("mixed.txt", 2500u64)?
+        s.key("4")
+        s.expect_text("README.md", 2500u64)?
+        s.key("5")
+        s.expect_text("stash@{0}", 2500u64)?
+        s.key("1")
+        s.expect_text("merge side branch", 2500u64)?
+    }
+}
+
+test "branches: clicking a branch and Enter opens its history; Esc returns" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.sys.SleepSys } {
+        let .Some(bin) = require_bin() else { return }
+        let r: Repo = Repo.workspace("phig-e2e-branches")?
+        defer Repo.close_quiet(move r)
+        let root: str = Repo.path(r)
+        let s: Session = Session.open(bin, [], root, 120u64, 30u64)?
+        defer Session.close_quiet(move s)
+
+        s.expect_text("merge side branch", 5000u64)?
+        s.expect_no_text("feature unique commit")?
+        s.key("2")
+        s.expect_text("v1.0", 2500u64)?
+        s.expect_text("feature", 1500u64)?
+        let (x, y) = s.expect_find("feature")?
+        s.click(x, y)
+        s.key("enter")
+        s.expect_text("feature unique commit", 3000u64)?
+        s.expect_gone("merge side branch", 2000u64)?
+
+        s.key("esc")
+        s.expect_text("merge side branch", 2500u64)?
+        s.expect_text("v1.0", 1500u64)?
+    }
+}
+
+test "changes lists conflicted, mixed, unstaged and untracked entries" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.sys.SleepSys } {
+        let .Some(bin) = require_bin() else { return }
+        let r: Repo = Repo.dirty("phig-e2e-dirty-entries")?
+        defer Repo.close_quiet(move r)
+        let root: str = Repo.path(r)
+        let s: Session = Session.open(bin, [], root, 120u64, 30u64)?
+        defer Session.close_quiet(move s)
+
+        s.expect_text("Uncommitted changes", 5000u64)?
+        s.key("3")
+        s.expect_text("conflict.txt", 3000u64)?
+        s.expect_text("mixed.txt", 1500u64)?
+        s.expect_text("staged-only.txt", 1500u64)?
+        s.expect_text("unstaged.txt", 1500u64)?
+        s.expect_text("untracked.txt", 1500u64)?
+    }
+}
+
+test "changes: Enter opens the diff and d switches between staged and unstaged sides" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.sys.SleepSys } {
+        let .Some(bin) = require_bin() else { return }
+        let r: Repo = Repo.dirty("phig-e2e-changes")?
+        defer Repo.close_quiet(move r)
+        let root: str = Repo.path(r)
+        let s: Session = Session.open(bin, [], root, 120u64, 30u64)?
+        defer Session.close_quiet(move s)
+
+        s.expect_text("Uncommitted changes", 5000u64)?
+        s.key("3")
+        s.expect_text("mixed.txt", 3000u64)?
+        let (x, y) = s.expect_find("mixed.txt")?
+        s.click(x, y)
+        s.key("enter")
+        let first_index: u64 = match s.wait_any(["staged mixed token", "unstaged mixed token"], 3000u64) {
+            .Some(i) => i,
+            .None => fail failure_for(s, "opening mixed.txt showed neither staged nor unstaged content"),
+        }
+        let first_token: str = if first_index == 0u64 { "staged mixed token" } else { "unstaged mixed token" }
+        let other_token: str = if first_index == 0u64 { "unstaged mixed token" } else { "staged mixed token" }
+        s.expect_text(first_token, 1000u64)?
+
+        s.key("d")
+        s.expect_gone(first_token, 3000u64)?
+        s.expect_text(other_token, 3000u64)?
+    }
+}
+
+test "files: descend, open a file, go back, and ascend to the parent directory" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.sys.SleepSys } {
+        let .Some(bin) = require_bin() else { return }
+        let r: Repo = Repo.workspace("phig-e2e-files")?
+        defer Repo.close_quiet(move r)
+        let root: str = Repo.path(r)
+        let s: Session = Session.open(bin, [], root, 120u64, 30u64)?
+        defer Session.close_quiet(move s)
+
+        s.expect_text("merge side branch", 5000u64)?
+        s.key("4")
+        s.expect_text("src/", 3000u64)?
+        s.expect_text("README.md", 1500u64)?
+        let (sx, sy) = s.expect_find("src/")?
+        s.click(sx, sy)
+        s.key("enter")
+        s.expect_text("main.rs", 2500u64)?
+        let (fx, fy) = s.expect_find("main.rs")?
+        s.click(fx, fy)
+        s.key("enter")
+        s.expect_text("files tab marker", 3000u64)?
+
+        s.key("esc")
+        s.expect_text("main.rs", 2000u64)?
+        s.expect_gone("files tab marker", 2000u64)?
+        s.key("backspace")
+        s.expect_text("README.md", 2500u64)?
+        s.expect_text("src/", 1500u64)?
+    }
+}
+
+test "stashes: lists stash entries and Enter opens the stash patch" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.sys.SleepSys } {
+        let .Some(bin) = require_bin() else { return }
+        let r: Repo = Repo.workspace("phig-e2e-stashes")?
+        defer Repo.close_quiet(move r)
+        let root: str = Repo.path(r)
+        let s: Session = Session.open(bin, [], root, 120u64, 30u64)?
+        defer Session.close_quiet(move s)
+
+        s.expect_text("merge side branch", 5000u64)?
+        s.key("5")
+        s.expect_text("stash@{0}", 3000u64)?
+        s.expect_text("stash entry message", 1500u64)?
+        s.key("enter")
+        s.expect_text("stashed line token", 3000u64)?
+    }
+}

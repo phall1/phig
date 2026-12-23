@@ -1,0 +1,244 @@
+/// Machine-mode CLI scenarios: selection, snapshots, exit codes, version and config.
+namespace phig.e2e
+
+test "select --kind commit --format oid prints exactly one commit id and exits 0" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.sys.SleepSys } {
+        let .Some(bin) = require_bin() else { return }
+        let r: Repo = Repo.linear("phig-e2e-select-oid")?
+        defer Repo.close_quiet(move r)
+        let root: str = Repo.path(r)
+        let head: str = Repo.rev(r, "HEAD")?
+        let scratch: std.r#test.TempDir = std.r#test.TempDir.with_prefix("phig-e2e-select-io")?
+        defer std.r#test.TempDir.close_quiet(move scratch)
+        let out_path: str = std.path.join(scratch.path(), "stdout.txt")
+        let err_path: str = std.path.join(scratch.path(), "stderr.txt")
+        let args: Vec<str> = ["select", "--kind", "commit", "--format", "oid"]
+        let s: Session = Session.open_captured(
+            bin,
+            args,
+            root,
+            [],
+            80u64,
+            24u64,
+            out_path,
+            err_path,
+        )?
+        defer Session.close_quiet(move s)
+
+        s.expect_text("third commit", 5000u64)?
+        s.key("enter")
+        s.expect_exit(0u64, 5000u64)?
+        let out: str = read_capture(out_path)?
+        let err: str = read_capture(err_path)?
+        let trimmed: str = std.text.trim(out)
+        s.expect_that(trimmed == head, "stdout was not exactly HEAD oid: got \"$out\", HEAD $head")?
+        s.expect_that(out == "${head}\n" || out == head, "stdout carried extra content: \"$out\"")?
+        s.expect_that(err == "", "select wrote diagnostics on success: \"$err\"")?
+        s.expect_that(!out.contains("\u{1b}"), "selection stdout contained terminal escapes")?
+    }
+}
+
+test "select cancels on Esc with exit 1 and empty stdout" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.sys.SleepSys } {
+        let .Some(bin) = require_bin() else { return }
+        let r: Repo = Repo.linear("phig-e2e-select-cancel")?
+        defer Repo.close_quiet(move r)
+        let root: str = Repo.path(r)
+        let scratch: std.r#test.TempDir = std.r#test.TempDir.with_prefix("phig-e2e-cancel-io")?
+        defer std.r#test.TempDir.close_quiet(move scratch)
+        let out_path: str = std.path.join(scratch.path(), "stdout.txt")
+        let err_path: str = std.path.join(scratch.path(), "stderr.txt")
+        let args: Vec<str> = ["select", "--kind", "commit", "--format", "oid"]
+        let s: Session = Session.open_captured(
+            bin,
+            args,
+            root,
+            [],
+            80u64,
+            24u64,
+            out_path,
+            err_path,
+        )?
+        defer Session.close_quiet(move s)
+
+        s.expect_text("third commit", 5000u64)?
+        s.key("esc")
+        s.expect_exit(1u64, 5000u64)?
+        let out: str = read_capture(out_path)?
+        s.expect_that(out == "", "cancelled selection wrote to stdout: \"$out\"")?
+        s.expect_restored()?
+    }
+}
+
+test "snapshot log writes one compact JSON line to stdout with empty stderr" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.sys.SleepSys } {
+        let .Some(bin) = require_bin() else { return }
+        let r: Repo = Repo.linear("phig-e2e-snapshot")?
+        defer Repo.close_quiet(move r)
+        let root: str = Repo.path(r)
+        let args: Vec<str> = ["snapshot", "log"]
+        let res: CliRun = run_cli(bin, args, root, [])?
+        if res.code != 0u64 {
+            std.test.fail_msg("snapshot log exited ${res.code}: ${res.stderr}")
+        }
+        let out: str = res.stdout
+        if res.stderr.len != 0u64 {
+            std.test.fail_msg("snapshot log wrote stderr: ${res.stderr}")
+        }
+        if out.len == 0u64 || !out.ends_with("\n") {
+            std.test.fail_msg("snapshot log stdout was not one newline-terminated line: ${out}")
+        }
+        let body: str = out[0u64..out.len - 1u64]
+        if body.contains("\n") {
+            std.test.fail_msg("snapshot log printed more than one line: ${out}")
+        }
+        if !body.starts_with("{\"protocol\":\"phig/1\"") {
+            std.test.fail_msg("snapshot log envelope missing: ${out}")
+        }
+        if !body.contains("\"kind\":\"snapshot\"") {
+            std.test.fail_msg("snapshot log kind missing: ${out}")
+        }
+        if !body.contains("\"target\":\"log\"") {
+            std.test.fail_msg("snapshot log target missing: ${out}")
+        }
+        if out.contains("\u{1b}") {
+            std.test.fail_msg("snapshot log contained terminal escapes")
+        }
+    }
+}
+
+test "a directory that is not a repository exits 3" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.sys.SleepSys } {
+        let .Some(bin) = require_bin() else { return }
+        let scratch: std.r#test.TempDir = std.r#test.TempDir.with_prefix("phig-e2e-nonrepo")?
+        defer std.r#test.TempDir.close_quiet(move scratch)
+        let args: Vec<str> = ["snapshot", "log"]
+        let res: CliRun = run_cli(bin, args, scratch.path(), [])?
+        if res.code != 3u64 {
+            std.test.fail_msg("not-a-repository exited ${res.code}, wanted 3 (stderr: ${res.stderr})")
+        }
+        if res.stdout.len != 0u64 {
+            std.test.fail_msg("failed repository run wrote stdout: ${res.stdout}")
+        }
+        if res.stderr.len == 0u64 {
+            std.test.fail_msg("not-a-repository failure wrote no diagnostic")
+        }
+    }
+}
+
+test "an unknown flag exits 2" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.sys.SleepSys } {
+        let .Some(bin) = require_bin() else { return }
+        let r: Repo = Repo.linear("phig-e2e-badflag")?
+        defer Repo.close_quiet(move r)
+        let root: str = Repo.path(r)
+        let args: Vec<str> = ["--definitely-not-a-phig-flag"]
+        let res: CliRun = run_cli(bin, args, root, [])?
+        if res.code != 2u64 {
+            std.test.fail_msg("unknown flag exited ${res.code}, wanted 2 (stderr: ${res.stderr})")
+        }
+        if res.stdout.len != 0u64 {
+            std.test.fail_msg("unknown flag wrote stdout: ${res.stdout}")
+        }
+        if res.stderr.len == 0u64 {
+            std.test.fail_msg("unknown flag wrote no diagnostic")
+        }
+    }
+}
+
+test "--version prints a version line and exits 0" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.sys.SleepSys } {
+        let .Some(bin) = require_bin() else { return }
+        let scratch: std.r#test.TempDir = std.r#test.TempDir.with_prefix("phig-e2e-version")?
+        defer std.r#test.TempDir.close_quiet(move scratch)
+        let args: Vec<str> = ["--version"]
+        let res: CliRun = run_cli(bin, args, scratch.path(), [])?
+        if res.code != 0u64 {
+            std.test.fail_msg("--version exited ${res.code}: ${res.stderr}")
+        }
+        if res.stderr.len != 0u64 {
+            std.test.fail_msg("--version wrote stderr: ${res.stderr}")
+        }
+        let trimmed: str = std.text.trim(res.stdout)
+        if trimmed.len < 5u64 || !trimmed.starts_with("phig") {
+            std.test.fail_msg("--version output unexpected: \"${res.stdout}\"")
+        }
+        let has_digit: bool = false
+        for c: u32 in trimmed.chars() {
+            if c >= 48u32 && c <= 57u32 { has_digit = true }
+        }
+        if !has_digit {
+            std.test.fail_msg("--version output had no version number: \"${res.stdout}\"")
+        }
+    }
+}
+
+test "config path, init and check work with XDG_CONFIG_HOME" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.sys.SleepSys } {
+        let .Some(bin) = require_bin() else { return }
+        let scratch: std.r#test.TempDir = std.r#test.TempDir.with_prefix("phig-e2e-config")?
+        defer std.r#test.TempDir.close_quiet(move scratch)
+        let root: str = scratch.path()
+        let home: str = std.path.join(root, "home")
+        let xdg: str = std.path.join(root, "xdg")
+        let env: Vec<(str, str)> = [
+            ("HOME", home.clone()),
+            ("XDG_CONFIG_HOME", xdg.clone()),
+        ]
+        let expected: str = std.path.join(std.path.join(xdg, "phig"), "config.toml")
+
+        let path_args: Vec<str> = ["config", "path"]
+        let path_run: CliRun = run_cli(bin, path_args, root, env.clone())?
+        if path_run.code != 0u64 {
+            std.test.fail_msg("config path exited ${path_run.code}: ${path_run.stderr}")
+        }
+        if path_run.stdout != "${expected}\n" {
+            std.test.fail_msg("config path printed \"${path_run.stdout}\", wanted \"${expected}\\n\"")
+        }
+
+        let init_args: Vec<str> = ["config", "init"]
+        let init_run: CliRun = run_cli(bin, init_args, root, env.clone())?
+        if init_run.code != 0u64 {
+            std.test.fail_msg("config init exited ${init_run.code}: ${init_run.stderr}")
+        }
+        if init_run.stderr.len != 0u64 {
+            std.test.fail_msg("config init wrote stderr: ${init_run.stderr}")
+        }
+        if !std.sys.Fs.exists(expected)? {
+            std.test.fail_msg("config init did not create ${expected}")
+        }
+        let written: str = std.sys.Fs.read_text(expected)?
+        if written.len == 0u64 || !written.contains("version") {
+            std.test.fail_msg("config init file is not a versioned config: ${written}")
+        }
+
+        let check_args: Vec<str> = ["config", "check"]
+        let check_run: CliRun = run_cli(bin, check_args, root, env.clone())?
+        if check_run.code != 0u64 {
+            std.test.fail_msg("config check exited ${check_run.code}: ${check_run.stderr}")
+        }
+        if check_run.stderr.len != 0u64 {
+            std.test.fail_msg("config check wrote stderr: ${check_run.stderr}")
+        }
+
+        let explicit_args: Vec<str> = ["--config", expected.clone(), "config", "check"]
+        let explicit_run: CliRun = run_cli(bin, explicit_args, root, env.clone())?
+        if explicit_run.code != 0u64 {
+            std.test.fail_msg("--config config check exited ${explicit_run.code}: ${explicit_run.stderr}")
+        }
+
+        let bad: str = std.path.join(root, "bad.toml")
+        std.sys.write_text(bad, "version = [\n")?
+        let bad_args: Vec<str> = ["--config", bad.clone(), "config", "check"]
+        let bad_run: CliRun = run_cli(bin, bad_args, root, env)?
+        if bad_run.code != 2u64 {
+            std.test.fail_msg("invalid config exited ${bad_run.code}, wanted 2 (stderr: ${bad_run.stderr})")
+        }
+        if bad_run.stdout.len != 0u64 {
+            std.test.fail_msg("invalid config wrote stdout: ${bad_run.stdout}")
+        }
+        if !bad_run.stderr.contains("bad.toml") {
+            std.test.fail_msg("invalid config error did not name the file: ${bad_run.stderr}")
+        }
+    }
+}
