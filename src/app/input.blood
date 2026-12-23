@@ -227,7 +227,10 @@ priv fn App.mouse_list(mut a: App, kind: MouseKind, row: u64) {
     if at >= a.list_rows() { return }
     let again = at == a.list_cursor().at
     a.focus = .List
-    a.go_list(at)
+    let c = a.list_cursor()
+    let next = Cursor { at, top: c.top }.clamp(a.list_rows(), a.list_height())
+    a.set_list_cursor(next)
+    if a.tree is .Some(_) { a.follow_tree() }
     if a.is_linked() && !again { let _ = a.follow() } else if again || a.tree is .Some(_) { a.open() }
 }
 

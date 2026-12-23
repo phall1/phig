@@ -411,9 +411,9 @@ pub fn App.settle(mut a: App) {
     if !a.docs.is_empty() {
         let i = a.docs.len() - 1
         a.docs[i].layout(width, a.look)
-        a.docs[i].move_by(0, height)
+        a.docs[i].clamp(height)
     }
-    let c = a.list_cursor().fit(a.list_rows(), a.list_height())
+    let c = a.list_cursor().clamp(a.list_rows(), a.list_height())
     if c != a.list_cursor() { a.set_list_cursor(c) }
     if a.tab is .History && a.history.feed.loaded && a.history.feed.failure is .None && c.top + a.list_height() * 2 >= a.history.commits.len() { a.load_more() }
 }
