@@ -134,6 +134,7 @@ priv fn App.accept_status(mut a: App, move status: phig.domain.Status) {
 
 /// HEAD moved under us: a commit, a checkout or a rebase in another terminal.
 priv fn App.reload_moved(mut a: App) {
+    a.finder.feed.loaded = false
     if a.history.feed.loaded { a.load_history() }
     if a.refs.feed.loaded { a.load_tab(.Refs, true) }
 }

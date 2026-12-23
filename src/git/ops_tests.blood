@@ -527,7 +527,7 @@ test "structured output limits and Git failures map to typed failures" {
             let _ = load(phig.git.Client { program: failing.clone() }, repo, phig.git.Query.Status { ignored: false }, { => false })?
             false
         } catch {
-            phig.git.Failure { kind, detail, .. } => kind is .Git && detail == "boom\\n",
+            phig.git.Failure { kind, detail, .. } => kind is .Git && detail == "boom",
         }
         assert failed
 

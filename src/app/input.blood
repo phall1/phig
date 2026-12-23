@@ -56,10 +56,13 @@ priv fn App.press_help(mut a: App, top: u64, key: phig.keys.Key) {
         return
     }
     let page: u64 = if a.rows > 8 { a.rows - 8 } else { 1 }
+    let end = phig.view.overlay.help_end(a, a.cols, a.rows)
     match action {
-        .Down => { a.overlay = .Help { top: top + 1 } }
+        .First => { a.overlay = .Help { top: 0 } }
+        .Last => { a.overlay = .Help { top: end } }
+        .Down => { a.overlay = .Help { top: std.num.min(top + 1, end) } }
         .Up => { a.overlay = .Help { top: if top > 0 { top - 1 } else { 0 } } }
-        .PageDown => { a.overlay = .Help { top: top + page } }
+        .PageDown => { a.overlay = .Help { top: std.num.min(top + page, end) } }
         .PageUp => { a.overlay = .Help { top: if top > page { top - page } else { 0 } } }
         .Help | .Back | .Quit => {}
         _ => a.act(action)
@@ -173,7 +176,7 @@ pub fn App.mouse(mut a: App, kind: MouseKind, x: u64, y: u64) {
         .None => a.mouse_plain(kind, x, y)
         .Help { top } => match kind {
             .Click => {}
-            .ScrollDown => { a.overlay = .Help { top: top + 3 } }
+            .ScrollDown => { a.overlay = .Help { top: std.num.min(top + 3, phig.view.overlay.help_end(a, a.cols, a.rows)) } }
             .ScrollUp => { a.overlay = .Help { top: if top > 3 { top - 3 } else { 0 } } }
         }
         .Search { draft, before } => { a.overlay = .Search { draft, before } }

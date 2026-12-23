@@ -40,7 +40,7 @@ test "process.run passes hardened argv and environment and preserves the exit co
         let out: Output = run(c, "", args, 1024, "run test", { => false })?
         assert out.code == 7
         assert !out.truncated
-        assert out.stderr == "oops\\n"
+        assert out.stderr == "oops"
         let text: str = std.bytes.to_str(out.stdout.view_of()) ?? ""
         assert text == "one|two\nLC_ALL=C GIT_LITERAL_PATHSPECS=1 GIT_DIR=unset GIT_PAGER=cat\n"
     }

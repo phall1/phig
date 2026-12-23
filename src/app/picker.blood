@@ -124,20 +124,8 @@ priv fn App.fill_any_file(a: App, mut p: Picker) {
         }
         return
     }
-    if a.finder.labels.len() == paths.len() {
-        for hit in phig.fuzzy_rank.rank(p.query, a.finder.labels, MAX_CHOICES) {
-            let index = hit.index
-            let label = a.finder.labels[index].clone()
-            p.choices.push(Choice { index, label, detail: "", spans: hit.spans.clone() })
-        }
-        return
-    }
-    let labels: Vec<str> = Vec.with_capacity(paths.len())
-    for path in paths { labels.push(path.display.clone()) }
-    for hit in phig.fuzzy_rank.rank(p.query, labels, MAX_CHOICES) {
-        let index = hit.index
-        let label = labels[index].clone()
-        p.choices.push(Choice { index, label, detail: "", spans: hit.spans.clone() })
+    for hit in phig.fuzzy_rank.rank(p.query, a.finder.labels, MAX_CHOICES) {
+        p.choices.push(Choice { index: hit.index, label: a.finder.labels[hit.index].clone(), detail: "", spans: hit.spans.clone() })
     }
 }
 
