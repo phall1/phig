@@ -1,3 +1,435 @@
 /// The `phig/1` machine JSON: snapshots, selections and version. Coordinates and styling never
 /// appear here, and every document is one compact line.
 namespace phig.protocol
+
+pub const PROTOCOL: str = "phig/1"
+pub const GIT_MINIMUM: str = "2.45.1"
+
+/// One snapshot target. A nonzero offset is only valid for log, refs, status, tree, blame and
+/// stash walks.
+pub enum Target {
+    Log { range: phig.domain.Range }
+    Show { rev: str, paths: Vec<phig.domain.Path> }
+    Compare { base: Option<str>, head: str, paths: Vec<phig.domain.Path> }
+    Diff { left: str, right: str, paths: Vec<phig.domain.Path> }
+    Refs
+    Status
+    Tree { rev: str, path: Option<phig.domain.Path> }
+    Blame { rev: str, path: phig.domain.Path }
+    Stash
+}
+
+/// Why a snapshot could not be produced. `InvalidOffset` is the invalid-CLI case (exit 2);
+/// `Git` carries the Git layer's own failure.
+@derive(Eq, Show)
+pub enum Fault {
+    Git { failure: phig.git.Failure }
+    InvalidOffset { target: str }
+}
+
+/// A diagnostic for stderr; machine stdout stays empty on failure.
+pub fn Fault.message(f: Fault) -> str {
+    match f {
+        .Git { failure } => "could not ${failure.what}: ${failure.detail}",
+        .InvalidOffset { target } => "snapshot target `$target` does not accept a nonzero --offset",
+    }
+}
+
+/// An advisory hunk coordinate in the selection locator.
+@derive(Copy, Eq)
+pub struct HunkLocator {
+    pub old_start: u64
+    pub old_lines: u64
+    pub new_start: u64
+    pub new_lines: u64
+}
+
+/// An advisory line coordinate in the selection locator.
+@derive(Copy, Eq)
+pub struct LineLocator {
+    pub number: u64
+    pub original_number: u64
+}
+
+/// The comparison endpoints a compare selection names.
+@derive(Eq)
+pub struct CompareLocator {
+    pub mode: phig.domain.CompareMode
+    pub base: phig.domain.Oid
+    pub head: phig.domain.Oid
+    pub merge_base: Option<phig.domain.Oid>
+}
+
+/// One accepted selection. `kind` is `commit`, `ref`, `file`, `hunk`, `line` or `compare`;
+/// optional fields are elided from the JSON when absent.
+pub struct Selection {
+    pub root: phig.domain.Path
+    pub kind: str
+    pub generation: Option<phig.domain.Oid> = .None
+    pub oid: Option<phig.domain.Oid> = .None
+    pub parent: Option<phig.domain.Oid> = .None
+    pub path: Option<phig.domain.Path> = .None
+    pub reference: Option<phig.domain.Path> = .None
+    pub old_path: Option<phig.domain.Path> = .None
+    pub source_path: Option<phig.domain.Path> = .None
+    pub hunk: Option<HunkLocator> = .None
+    pub line: Option<LineLocator> = .None
+    pub compare: Option<CompareLocator> = .None
+}
+
+/// The full object id for `--format oid`.
+pub fn Selection.oid(s: Selection) -> Option<str> {
+    match s.oid {
+        .Some(id) => .Some(phig.domain.Oid.hex(id)),
+        .None => .None,
+    }
+}
+
+/// The `version --json` envelope. The returned text has no trailing newline.
+pub fn version(version: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_str("{\"protocol\":\"phig/1\",\"kind\":\"version\",\"payload\":{\"gitMinimum\":\"")
+    out.push_str(GIT_MINIMUM)
+    out.push_str("\",\"version\":")
+    std.json.push_str(mut out, version)
+    out.push_str("}}")
+    out.to_str() ?? ""
+}
+
+/// Encodes a snapshot already loaded from Git.
+pub fn encode_snapshot(repo: phig.domain.Repository, target: Target, offset: u64, items: u64, loaded: phig.git.Loaded) -> str {
+    phig.protocol.encode.snapshot(repo, target, offset, items, loaded)
+}
+
+/// The selection envelope. The returned text has no trailing newline.
+pub fn selection(s: Selection) -> str {
+    phig.protocol.encode.selection(s)
+}
+
+priv fn copy_path(path: phig.domain.Path) -> phig.domain.Path {
+    phig.domain.Path { bytes: path.bytes.clone(), display: path.display.clone() }
+}
+
+priv fn copy_opt_path(value: Option<phig.domain.Path>) -> Option<phig.domain.Path> {
+    match value {
+        .Some(path) => .Some(copy_path(path))
+        .None => .None
+    }
+}
+
+priv fn copy_opt_str(value: Option<str>) -> Option<str> {
+    match value {
+        .Some(s) => .Some(s.clone())
+        .None => .None
+    }
+}
+
+priv fn copy_paths(paths: Vec<phig.domain.Path>) -> Vec<phig.domain.Path> {
+    let out: Vec<phig.domain.Path> = Vec.with_capacity<phig.domain.Path>(paths.len())
+    for path in paths {
+        out.push(copy_path(path))
+    }
+    out
+}
+
+priv fn copy_range(range: phig.domain.Range) -> phig.domain.Range {
+    phig.domain.Range {
+        rev: copy_opt_str(range.rev)
+        scope: range.scope
+        paths: copy_paths(range.paths)
+    }
+}
+
+priv fn reject_offset(offset: u64, target: str) -> () fails { Fault } {
+    if offset != 0 {
+        fail Fault.InvalidOffset { target: target.clone() }
+    }
+}
+
+priv fn load_target(client: phig.git.Client, repo: phig.domain.Repository, target: Target, offset: u64, items: u64) -> phig.git.Loaded needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { Fault } {
+    let query: phig.git.Query = match target {
+        .Log { range } => .History { range: copy_range(range), skip: offset, limit: items }
+        .Show { rev, paths } => {
+            reject_offset(offset, "show")?
+            .Commit { rev: rev.clone(), parent: 0, paths: copy_paths(paths) }
+        }
+        .Compare { base, head, paths } => {
+            reject_offset(offset, "compare")?
+            let resolved: str = match base {
+                .Some(value) => value.clone()
+                .None => {
+                    let (_, oid) = (client.infer_base(repo)) catch {
+                        e => fail Fault.Git { failure: e }
+                    }
+                    phig.domain.Oid.hex(oid)
+                }
+            }
+            .Compare {
+                base: resolved
+                head: head.clone()
+                mode: .MergeBase
+                paths: copy_paths(paths)
+            }
+        }
+        .Diff { left, right, paths } => {
+            reject_offset(offset, "diff")?
+            .Compare {
+                base: left.clone()
+                head: right.clone()
+                mode: .Exact
+                paths: copy_paths(paths)
+            }
+        }
+        .Refs => .Refs
+        .Status => .Status { ignored: false }
+        .Tree { rev, path } => .Tree { rev: rev.clone(), path: copy_opt_path(path) }
+        .Blame { rev, path } => .Blame { rev: rev.clone(), path: copy_path(path) }
+        .Stash => .Stashes
+    }
+    client.load(repo, query, { => false }) catch {
+        failure => fail Fault.Git { failure }
+    }
+}
+
+/// Runs one snapshot query and returns its compact JSON envelope (no trailing newline).
+pub fn snapshot(client: phig.git.Client, repo: phig.domain.Repository, target: Target, offset: u64, items: u64) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { Fault } {
+    let loaded = load_target(client, repo, target, offset, items)?
+    encode_snapshot(repo, target, offset, items, loaded)
+}
+
+/// The locator for what is under the cursor, or `None` when that target has no current item.
+pub fn select(a: phig.app.App, kind: phig.app.SelectKind) -> Option<Selection> {
+    match kind {
+        .Commit => select_commit(a)
+        .Ref => select_ref(a)
+        .File => select_file(a)
+        .Hunk => select_hunk(a)
+        .Line => select_line(a)
+        .Compare => select_compare(a)
+    }
+}
+
+priv fn base_selection(a: phig.app.App, kind: str) -> Selection {
+    Selection { root: copy_path(a.repo.root), generation: a.repo.head, kind: kind.clone() }
+}
+
+priv fn history_commit(a: phig.app.App) -> Option<(phig.domain.Oid, Option<phig.domain.Oid>)> {
+    let index = a.commit_at(a.history.cursor.at)?
+    let commit = a.history.commits.get_view(index)?
+    let parent: Option<phig.domain.Oid> = if commit.parents.len() > 0 {
+        .Some(commit.parents[0])
+    } else {
+        .None
+    }
+    .Some((commit.id, parent))
+}
+
+priv fn doc_commit_info(doc: phig.doc.Doc) -> Option<(phig.domain.Oid, Option<phig.domain.Oid>)> {
+    match doc.subject {
+        .Commit { .. } => match doc.commit {
+            .Some(commit) => .Some((commit.id, doc.parent))
+            .None => .None
+        }
+        _ => .None
+    }
+}
+
+priv fn select_commit(a: phig.app.App) -> Option<Selection> {
+    let doc = a.doc()
+    let doc_info: Option<(phig.domain.Oid, Option<phig.domain.Oid>)> = match doc {
+        .Some(d) => doc_commit_info(d)
+        .None => .None
+    }
+    let history = history_commit(a)
+    let chosen: Option<(phig.domain.Oid, Option<phig.domain.Oid>)> = match history {
+        .Some(info) => {
+            let parent: Option<phig.domain.Oid> = match doc_info {
+                .Some(doc_commit) => if doc_commit.0 == info.0 {
+                    match doc_commit.1 {
+                        .Some(parent) => .Some(parent)
+                        .None => info.1
+                    }
+                } else {
+                    info.1
+                }
+                .None => info.1
+            }
+            .Some((info.0, parent))
+        }
+        .None => doc_info
+    }
+    let (oid, parent) = chosen?
+    let s = base_selection(a, "commit")
+    s.oid = .Some(oid)
+    s.parent = parent
+    .Some(s)
+}
+
+priv fn select_ref(a: phig.app.App) -> Option<Selection> {
+    let reference = a.refs.refs.get_view(a.refs.cursor.at)?
+    let s = base_selection(a, "ref")
+    s.oid = .Some(reference.peeled ?? reference.target)
+    s.reference = .Some(copy_path(reference.full))
+    .Some(s)
+}
+
+priv fn current_oid(a: phig.app.App, doc: phig.doc.Doc) -> Option<phig.domain.Oid> {
+    match doc.commit {
+        .Some(commit) => .Some(commit.id)
+        .None => match doc.comparison {
+            .Some(comparison) => .Some(comparison.head)
+            .None => a.repo.head
+        }
+    }
+}
+
+priv fn select_compare(a: phig.app.App) -> Option<Selection> {
+    let doc = a.doc()?
+    let comparison = match doc.comparison {
+        .Some(value) => value
+        .None => return .None
+    }
+    let s = base_selection(a, "compare")
+    s.oid = .Some(comparison.head)
+    s.compare = .Some(CompareLocator {
+        mode: comparison.mode
+        base: comparison.base
+        head: comparison.head
+        merge_base: comparison.merge_base
+    })
+    .Some(s)
+}
+
+/// The zero-based file index the cursor is in, falling back to the first file.
+priv fn file_index(doc: phig.doc.Doc) -> Option<u64> {
+    let count = doc.diff.files.len()
+    if count == 0 { return .None }
+    match doc.file_at(doc.cursor) {
+        .Some(index) => {
+            let idx = index.to_u64()
+            if idx < count { .Some(idx) } else { .Some(0) }
+        }
+        .None => .Some(0)
+    }
+}
+
+/// The diff-file path a reader knows the file by: the new path unless deleted.
+priv fn file_path_owned(file: phig.domain.DiffFile) -> Option<phig.domain.Path> {
+    match file.new_path {
+        .Some(path) => .Some(copy_path(path))
+        .None => match file.old_path {
+            .Some(path) => .Some(copy_path(path))
+            .None => .None
+        }
+    }
+}
+
+priv fn select_file(a: phig.app.App) -> Option<Selection> {
+    let doc = a.doc()?
+    let index = file_index(doc)?
+    let file = doc.diff.files.get_view(index)?
+    let path = file_path_owned(file)?
+    let old_path = copy_opt_path(file.old_path)
+    let s = base_selection(a, "file")
+    s.oid = current_oid(a, doc)
+    s.parent = doc.parent
+    s.path = .Some(path)
+    s.old_path = old_path
+    .Some(s)
+}
+
+/// The hunk index under the cursor, falling back to the file's first hunk.
+priv fn hunk_index(doc: phig.doc.Doc, file_idx: u64) -> Option<u64> {
+    let file = doc.diff.files.get_view(file_idx)?
+    let total = doc.diff.hunks.len()
+    let start = std.num.min(file.first_hunk.to_u64(), total)
+    let end = std.num.min(file.end_hunk.to_u64(), total)
+    if start >= end { return .None }
+    match doc.hunk_at(doc.cursor) {
+        .Some(index) => {
+            let idx = index.to_u64()
+            if idx >= start && idx < end {
+                .Some(idx)
+            } else if idx < end - start {
+                .Some(start + idx)
+            } else {
+                .Some(start)
+            }
+        }
+        .None => .Some(start)
+    }
+}
+
+priv fn select_hunk(a: phig.app.App) -> Option<Selection> {
+    let doc = a.doc()?
+    let file_idx = file_index(doc)?
+    let hunk_idx = hunk_index(doc, file_idx)?
+    let file = doc.diff.files.get_view(file_idx)?
+    let hunk = doc.diff.hunks.get_view(hunk_idx)?
+    let path = file_path_owned(file)?
+    let old_path = copy_opt_path(file.old_path)
+    let s = base_selection(a, "hunk")
+    s.oid = current_oid(a, doc)
+    s.parent = doc.parent
+    s.path = .Some(path)
+    s.old_path = old_path
+    s.hunk = .Some(HunkLocator {
+        old_start: hunk.old_start.to_u64()
+        old_lines: hunk.old_lines.to_u64()
+        new_start: hunk.new_start.to_u64()
+        new_lines: hunk.new_lines.to_u64()
+    })
+    .Some(s)
+}
+
+priv fn blame_doc_path(doc: phig.doc.Doc) -> Option<phig.domain.Path> {
+    match doc.subject {
+        .Blame { path, .. } => .Some(copy_path(path))
+        _ => .None
+    }
+}
+
+priv fn blame_index(doc: phig.doc.Doc, place: Option<phig.doc.Place>) -> Option<u64> {
+    let cursor = doc.cursor
+    if cursor < doc.rows.len() {
+        let row = doc.rows[cursor]
+        if row.kind is .Blame {
+            let idx = row.a.to_u64()
+            if idx < doc.blame.len() { return .Some(idx) }
+        }
+    }
+    match place {
+        .Some(p) => {
+            for i in 0..doc.blame.len() {
+                if doc.blame[i].final_line == p.line { return .Some(i) }
+            }
+            .None
+        }
+        .None => .None
+    }
+}
+
+priv fn select_line(a: phig.app.App) -> Option<Selection> {
+    let doc = a.doc()?
+    let place = doc.place()
+    let index = blame_index(doc, place)?
+    let line = doc.blame.get_view(index)?
+    let path = match blame_doc_path(doc) {
+        .Some(p) => copy_path(p)
+        .None => match place {
+            .Some(p) => copy_path(p.path)
+            .None => copy_path(line.filename)
+        }
+    }
+    let same = std.bytes.eq(line.filename.bytes.view_of(), path.bytes.view_of())
+    let source_path: Option<phig.domain.Path> = if same { .None } else { .Some(copy_path(line.filename)) }
+    let s = base_selection(a, "line")
+    s.oid = .Some(line.id)
+    s.path = .Some(path)
+    s.source_path = source_path
+    s.line = .Some(LineLocator {
+        number: line.final_line
+        original_number: line.original_line
+    })
+    .Some(s)
+}
