@@ -15,6 +15,8 @@ pub struct Bindings {
     pub by_key: Map<Key, phig.actions.Action>
     /// Action overrides in the order they were given, for labels.
     pub overrides: Vec<(phig.actions.Action, Key)> = []
+    /// The advertised key label for each action, computed once by `build`.
+    pub labels: Vec<(phig.actions.Action, str)> = []
 }
 
 priv const MOD_KEY_MASK: u8 = CTRL | ALT | SHIFT
@@ -287,23 +289,50 @@ pub fn Bindings.build(commands: [phig.actions.Command], overrides: [(str, str)])
     for pair in override_pairs {
         by_key.insert(pair.1, pair.0)
     }
-    Bindings { by_key, overrides: override_pairs }
+    let labels = advertised_labels(commands, by_key, override_pairs)
+    Bindings { by_key, overrides: override_pairs, labels }
+}
+
+priv fn advertised_labels(commands: [phig.actions.Command], by_key: Map<Key, phig.actions.Action>, overrides: [(phig.actions.Action, Key)]) -> Vec<(phig.actions.Action, str)> {
+    let labels: Vec<(phig.actions.Action, str)> = []
+    for cmd in commands {
+        let found = false
+        for text in cmd.keys {
+            let Some(key) = parse(text) else { continue }
+            if by_key.get_cloned(key) is .Some(owner) && owner == cmd.action {
+                labels.push((cmd.action, key.label()))
+                found = true
+                break
+            }
+        }
+        if !found {
+            for pair in overrides {
+                if pair.0 == cmd.action {
+                    labels.push((cmd.action, pair.1.label()))
+                    break
+                }
+            }
+        }
+    }
+    labels
 }
 
 pub fn Bindings.action(b: Bindings, key: Key) -> Option<phig.actions.Action> { b.by_key.get_cloned(key) }
 
 /// The key to advertise for `action`; empty when it has none.
 pub fn Bindings.label(b: Bindings, action: phig.actions.Action) -> str {
-    for pair in b.overrides {
-        if pair.0 == action { return pair.1.label() }
+    for pair in b.labels {
+        if pair.0 == action { return pair.1.clone() }
     }
+    if !b.labels.is_empty() { return "" }
     let commands = phig.actions.commands()
     for cmd in commands {
         if cmd.action != action { continue }
-        if cmd.keys.is_empty() { return "" }
-        let Some(key) = parse(cmd.keys[0]) else { return "" }
-        if b.by_key.get_cloned(key) is .Some(owner) && owner == action {
-            return key.label()
+        for text in cmd.keys {
+            let Some(key) = parse(text) else { continue }
+            if b.by_key.get_cloned(key) is .Some(owner) && owner == action {
+                return key.label()
+            }
         }
         return ""
     }
