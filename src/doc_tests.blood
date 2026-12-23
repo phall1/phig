@@ -1197,4 +1197,3 @@ priv fn make_random_doc(seed: u64, variant: u64) -> Doc {
     doc.fill(.Blame { lines })
     doc
 }
-

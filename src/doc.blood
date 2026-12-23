@@ -2816,4 +2816,3 @@ priv fn row_matches_old_line(d: Doc, row: Row, line: u64) -> bool {
     }
     false
 }
-
