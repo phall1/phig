@@ -1,68 +1,54 @@
-# Pushes the vX.Y.Z tag when a release-please PR merges to main. The tag push
-# is what triggers cargo-dist's Release workflow (which builds the archives,
-# installers, checksums, attestations, and creates the GitHub Release) and the
-# crates.io publish workflow. The push uses RELEASE_PLEASE_TOKEN rather than
-# GITHUB_TOKEN because tags created with the default token do not trigger
-# further workflow runs.
-#
-# Because release-please runs with `skip-github-release: true`, it never marks
-# the merged release PR as tagged itself. It refuses to open the next release
-# PR while any merged release PR is still labeled `autorelease: pending`, so
-# this workflow flips that label once the tag exists.
+# Pushes the vX.Y.Z tag when package.blood's version changes on main. The tag push triggers the
+# Release workflow. Tags created with the default GITHUB_TOKEN do not start other workflows, so the
+# push uses RELEASE_PLEASE_TOKEN.
 name: release-tag
 
 on:
-  pull_request:
-    types: [closed]
+  push:
+    branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: write
-  pull-requests: write
-  issues: write
+
+concurrency:
+  group: release-tag
+  cancel-in-progress: false
 
 jobs:
   tag:
-    if: ${{ github.event.pull_request.merged && startsWith(github.event.pull_request.head.ref, 'release-please--branches--') }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          fetch-depth: 0
           persist-credentials: false
-      - name: Read version from Cargo.toml
-        id: version
+      - name: Read version and push tag
+        env:
+          RELEASE_TAG_TOKEN: ${{ secrets.RELEASE_PLEASE_TOKEN }}
         run: |
-          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
-          if [[ -z "$version" || ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::Could not read a semver version from Cargo.toml: '$version'"
+          set -euo pipefail
+          version=$(sed -n 's/^[[:space:]]*version:[[:space:]]*"\([^"]*\)".*$/\1/p' package.blood | head -n 1)
+          if [ -z "$version" ] || [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.+][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Could not read a semantic version from package.blood: '$version'"
             exit 1
           fi
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-      - name: Push release tag
-        env:
-          GIT_AUTHOR_NAME: phig release bot
-          GIT_AUTHOR_EMAIL: phall@users.noreply.github.com
-          GIT_COMMITTER_NAME: phig release bot
-          GIT_COMMITTER_EMAIL: phall@users.noreply.github.com
-          RELEASE_PLEASE_TOKEN: ${{ secrets.RELEASE_PLEASE_TOKEN }}
-        run: |
-          tag="v${{ steps.version.outputs.version }}"
+          if [ -f src/cli.blood ]; then
+            cli=$(sed -n 's/.*VERSION[^"]*"\([0-9][0-9A-Za-z.+-]*\)".*/\1/p' src/cli.blood | head -n 1)
+            if [ -z "$cli" ] || [ "$cli" != "$version" ]; then
+              echo "::error::src/cli.blood VERSION ('$cli') does not match package.blood version $version"
+              exit 1
+            fi
+          fi
+          tag="v$version"
           if git rev-parse -q --verify "refs/tags/${tag}" >/dev/null; then
             echo "Tag ${tag} already exists; nothing to do."
             exit 0
           fi
-          git tag -a "${tag}" -m "phig ${{ steps.version.outputs.version }} (tagged by release-tag on merge of the release PR)"
-          # Git's HTTPS endpoint takes a PAT as basic-auth password, not as
-          # a bearer header; the token is masked in logs.
-          git push "https://x-access-token:${RELEASE_PLEASE_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" \
+          if [ -z "${RELEASE_TAG_TOKEN:-}" ]; then
+            echo "::error::RELEASE_PLEASE_TOKEN is required to push a tag that starts the Release workflow."
+            exit 1
+          fi
+          git tag -a "${tag}" -m "phig ${version}"
+          git push "https://x-access-token:${RELEASE_TAG_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" \
             "refs/tags/${tag}"
-      - name: Mark the release PR as tagged
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PR: ${{ github.event.pull_request.number }}
-        run: |
-          gh label create "autorelease: tagged" --repo "$GITHUB_REPOSITORY" \
-            --color ededed --description "release-please: release PR has been tagged" --force
-          gh pr edit "$PR" --repo "$GITHUB_REPOSITORY" \
-            --remove-label "autorelease: pending" \
-            --add-label "autorelease: tagged"

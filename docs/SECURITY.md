@@ -26,14 +26,15 @@ helpers or inject terminal controls if implemented carelessly.
 Opening an editor or external command, enabling textconv/external diff, and
 running an update can execute software or use the network. Phig 1.0 does not
 implement the first two actions. `phig update --check` contacts GitHub only when
-invoked; `phig update` may execute `brew upgrade phig` or a versioned cargo-dist
-installer downloaded over constrained TLS into a private same-filesystem staging
-directory. Non-Homebrew updates require an exact version-tag match, verify the
-staged and replaced executable, sync where supported, and retain a rollback link
-until post-install verification. The automated path trusts GitHub's TLS-delivered
-installer; its embedded archive checksum is same-authority integrity, not an
-independent signature. Attestation verification is a separate documented user
-action. These actions are never triggered by opening a repository.
+invoked; `phig update` may execute `brew upgrade phig` or a version-tagged
+`phig-cli-installer.sh` downloaded over constrained TLS into a private
+same-filesystem staging directory. Non-Homebrew updates require an exact
+version-tag match, verify the staged and replaced executable, sync where
+supported, and retain a rollback link until post-install verification. The
+automated path trusts GitHub's TLS-delivered installer and the release's
+checksum sidecar; those are same-authority integrity, not an independent
+signature. Attestation verification is a separate documented user action. These
+actions are never triggered by opening a repository.
 
 ## Supported boundary
 

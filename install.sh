@@ -1,10 +1,10 @@
 #!/bin/sh
-# Bootstrap the versioned cargo-dist installer for phig.
+# Install phig from checksummed GitHub Release archives.
 set -eu
 
 usage() {
   cat <<'EOF'
-Install phig from checksummed GitHub Release artifacts.
+Install phig from checksummed GitHub Release archives.
 
 Usage: install.sh [--prefix DIR] [--yes] [--help]
 
@@ -45,6 +45,10 @@ command -v curl >/dev/null 2>&1 || {
   echo "install.sh: curl is required" >&2
   exit 1
 }
+command -v tar >/dev/null 2>&1 || {
+  echo "install.sh: tar is required" >&2
+  exit 1
+}
 
 valid_identifiers() {
   identifiers=$1
@@ -71,7 +75,7 @@ valid_identifiers() {
 version=${PHIG_VERSION-latest}
 case "$version" in
   latest)
-    installer_url=https://github.com/phall1/phig/releases/latest/download/phig-cli-installer.sh
+    release_base=https://github.com/phall1/phig/releases/latest/download
     ;;
   v*|[0-9]*)
     version=${version#v}
@@ -118,7 +122,7 @@ case "$version" in
         ;;
       *) echo "install.sh: invalid PHIG_VERSION" >&2; exit 2 ;;
     esac
-    installer_url="https://github.com/phall1/phig/releases/download/v${version}/phig-cli-installer.sh"
+    release_base="https://github.com/phall1/phig/releases/download/v${version}"
     ;;
   *)
     echo "install.sh: invalid PHIG_VERSION (expected latest or a semantic version)" >&2
@@ -126,31 +130,130 @@ case "$version" in
     ;;
 esac
 
-temporary=$(mktemp -d "${TMPDIR:-/tmp}/phig-install.XXXXXXXX") || {
+if [ -n "${PHIG_CLI_DOWNLOAD_URL-}" ]; then
+  release_base=${PHIG_CLI_DOWNLOAD_URL%/}
+fi
+case "$release_base" in
+  https://*) ;;
+  file://*) ;;
+  *)
+    echo "install.sh: download URL must be https:// or file://" >&2
+    exit 2
+    ;;
+esac
+
+platform=$(uname -sm) || exit 1
+case "$platform" in
+  "Linux x86_64") target=x86_64-unknown-linux-gnu ;;
+  "Linux aarch64"|"Linux arm64") target=aarch64-unknown-linux-gnu ;;
+  "Darwin arm64") target=aarch64-apple-darwin ;;
+  "Darwin x86_64") target=x86_64-apple-darwin ;;
+  *)
+    echo "install.sh: no prebuilt phig for $platform" >&2
+    exit 1
+    ;;
+esac
+archive="phig-cli-$target.tar.xz"
+
+if [ -n "$prefix" ]; then
+  install_dir=$prefix/bin
+elif [ -n "${PHIG_CLI_UNMANAGED_INSTALL-}" ]; then
+  install_dir=$PHIG_CLI_UNMANAGED_INSTALL
+elif [ -n "${CARGO_HOME-}" ]; then
+  install_dir=$CARGO_HOME/bin
+elif [ -n "${HOME-}" ]; then
+  install_dir=$HOME/.cargo/bin
+else
+  echo "install.sh: HOME is unset; pass --prefix DIR" >&2
+  exit 1
+fi
+
+temporary=$(umask 077; mktemp -d "${TMPDIR:-/tmp}/phig-install.XXXXXXXX") || {
   echo "install.sh: could not create a temporary directory" >&2
   exit 1
 }
+installed_tmp=
 cleanup() {
+  if [ -n "$installed_tmp" ]; then
+    rm -f "$installed_tmp" 2>/dev/null || :
+    installed_tmp=
+  fi
   rm -rf "$temporary"
 }
 trap cleanup EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
-installer=$temporary/phig-cli-installer.sh
+
+download() {
+  url=$1
+  output=$2
+  max_bytes=$3
+  case "$url" in
+    https://*)
+      curl --proto '=https' --tlsv1.2 --fail --silent --show-error --location \
+        --connect-timeout 10 --max-time 120 --max-filesize "$max_bytes" \
+        --output "$output" "$url"
+      ;;
+    file://*)
+      curl --fail --silent --show-error --location \
+        --connect-timeout 10 --max-time 120 --max-filesize "$max_bytes" \
+        --output "$output" "$url"
+      ;;
+    *)
+      echo "install.sh: refusing download URL: $url" >&2
+      exit 1
+      ;;
+  esac
+}
+
 umask 077
+download "$release_base/$archive" "$temporary/$archive" 67108864
+download "$release_base/$archive.sha256" "$temporary/$archive.sha256" 4096
 
-curl --proto '=https' --tlsv1.2 --fail --silent --show-error --location \
-  --connect-timeout 10 --max-time 120 --max-filesize 4194304 \
-  --output "$installer" "$installer_url"
-
-if [ -n "$prefix" ]; then
-  install_dir=$prefix/bin
-  mkdir -p "$install_dir"
-  PHIG_CLI_UNMANAGED_INSTALL=$install_dir /bin/sh "$installer"
-  printf '%s\n' "phig installed in $install_dir"
+checksum=$(awk 'NR == 1 { print $1 }' "$temporary/$archive.sha256")
+if [ "${#checksum}" -ne 64 ]; then
+  echo "install.sh: invalid SHA-256 file for $archive" >&2
+  exit 1
+fi
+case "$checksum" in
+  *[!0-9a-f]*)
+    echo "install.sh: invalid SHA-256 file for $archive" >&2
+    exit 1
+    ;;
+esac
+if command -v sha256sum >/dev/null 2>&1; then
+  actual=$(sha256sum "$temporary/$archive" | awk '{ print $1 }')
+elif command -v shasum >/dev/null 2>&1; then
+  actual=$(shasum -a 256 "$temporary/$archive" | awk '{ print $1 }')
 else
-  /bin/sh "$installer"
+  echo "install.sh: sha256sum or shasum is required" >&2
+  exit 1
+fi
+if [ "$actual" != "$checksum" ]; then
+  echo "install.sh: SHA-256 mismatch for $archive" >&2
+  exit 1
 fi
 
+mkdir "$temporary/extract"
+tar -xJf "$temporary/$archive" -C "$temporary/extract" phig || {
+  echo "install.sh: could not extract $archive" >&2
+  exit 1
+}
+source_bin=$temporary/extract/phig
+if [ -L "$source_bin" ] || [ ! -f "$source_bin" ] || [ ! -x "$source_bin" ]; then
+  echo "install.sh: archive did not contain an executable phig" >&2
+  exit 1
+fi
+
+(umask 022; mkdir -p -- "$install_dir") || exit 1
+installed_tmp=$install_dir/.phig-install.$$
+cp -f "$source_bin" "$installed_tmp" || exit 1
+chmod 0755 "$installed_tmp" || exit 1
+mv -f "$installed_tmp" "$install_dir/phig" || exit 1
+installed_tmp=
+
+if [ -n "$prefix" ] || [ -n "${PHIG_CLI_UNMANAGED_INSTALL-}" ]; then
+  printf '%s\n' "phig installed in $install_dir"
+fi
 printf '%s\n' 'Verify with: phig version'

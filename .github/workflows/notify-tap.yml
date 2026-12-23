@@ -1,11 +1,11 @@
-# cargo-dist publishes the GitHub Release. This pokes phall1/homebrew-tap so
+# The Release workflow publishes the GitHub Release. This pokes phall1/homebrew-tap so
 # Formula/phig.rb updates immediately instead of waiting for the fifteen-minute
 # poll. The tap re-resolves the release and checksums itself; the payload is
 # only a hint of which tool moved. If HOMEBREW_TAP_TOKEN is unset, the poll
 # still catches the release — this job is latency, not authority.
 name: Notify Homebrew tap
 
-# cargo-dist creates the GitHub Release with GITHUB_TOKEN, and events made
+# The Release workflow creates the GitHub Release with GITHUB_TOKEN, and events made
 # with that token do not start other workflows, so `release: published` never
 # fires. Follow the Release workflow's completion instead.
 on:
@@ -46,8 +46,8 @@ jobs:
           fi
           echo "tag=$tag" >> "$GITHUB_ENV"
           for _ in $(seq 1 30); do
-            if gh release view "$tag" --repo phall1/phig --json assets --jq '.assets[].name' \
-              | grep -qx 'phig-cli-aarch64-apple-darwin.tar.xz'; then
+            assets=$(gh release view "$tag" --repo phall1/phig --json assets --jq '.assets[].name')
+            if grep -qxF 'phig-cli-aarch64-apple-darwin.tar.xz' <<< "$assets"; then
               exit 0
             fi
             sleep 5

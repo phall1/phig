@@ -16,82 +16,76 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  static:
-    name: Static checks
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: 1.88.0
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
-      - name: Format
-        run: cargo fmt --all -- --check
-      - name: Clippy
-        run: cargo clippy --all-targets --all-features --locked -- -D warnings
-      - name: Documentation tests
-        run: cargo test --doc --all-features --locked
-      - name: Shell lint
-        run: shellcheck install.sh scripts/*.sh
-      - name: Dependency policy
-        run: |
-          mkdir -p "$RUNNER_TEMP/cargo-deny"
-          curl --proto '=https' --tlsv1.2 -LsSf https://github.com/EmbarkStudios/cargo-deny/releases/download/0.20.2/cargo-deny-0.20.2-x86_64-unknown-linux-musl.tar.gz |
-            tar -C "$RUNNER_TEMP/cargo-deny" --strip-components=1 -xz cargo-deny-0.20.2-x86_64-unknown-linux-musl/cargo-deny
-          "$RUNNER_TEMP/cargo-deny/cargo-deny" check
-      - name: Crate package
-        run: cargo package --locked
-
-  test:
-    name: Test (${{ matrix.os }})
+  check:
+    name: Check (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-24.04, macos-15]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Linux build tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld shellcheck
+      - uses: extractions/setup-just@v4
+      - name: Cache Blood toolchain
+        uses: actions/cache@v4
         with:
-          toolchain: 1.88.0
-      - uses: Swatinem/rust-cache@v2
-      - name: Unit, PTY and integration tests
-        run: cargo test --all-targets --all-features --locked
+          path: |
+            ~/.cache/phig/toolchains
+            ~/.cache/phig/sources
+          key: phig-blood-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('blood.rev') }}
+      - name: Check
+        run: just check
+      - name: Shell lint
+        if: runner.os == 'Linux'
+        run: just lint-shell
+      - name: Build
+        run: just build
       - name: Binary smoke
         run: |
-          ./target/debug/phig version
-          ./target/debug/phig version --json
-          ./target/debug/phig completions bash >/dev/null
-          ./target/debug/phig manpage >/dev/null
-      - name: Verify macOS deployment floor
-        if: runner.os == 'macOS'
-        run: |
-          otool -l ./target/debug/phig | awk '/LC_BUILD_VERSION/{seen=1;next} seen && /minos/{print; exit}' | grep '12.0'
+          ./target/release/phig version
+          ./target/release/phig version --json
+          ./target/release/phig completions bash >/dev/null
+          ./target/release/phig manpage >/dev/null
+      - name: End-to-end tests
+        if: runner.os == 'Linux'
+        run: just e2e
 
   performance:
     name: Performance
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: 1.88.0
-      - uses: Swatinem/rust-cache@v2
-      - name: Performance regression gate
+      - name: Install Linux build tools
         run: |
-          cargo build --release --locked
-          python3 scripts/benchmark.py --repository "$RUNNER_TEMP/phig-benchmark" --commits 1000 --snapshot-samples 5 --pty-samples 5 --snapshot-p95-ms 1000 --first-frame-p95-ms 1500 --skip-build --json
+          sudo apt-get update
+          sudo apt-get install -y clang lld
+      - uses: extractions/setup-just@v4
+      - name: Cache Blood toolchain
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/phig/toolchains
+            ~/.cache/phig/sources
+          key: phig-blood-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('blood.rev') }}
+      - name: Performance regression gate
+        env:
+          TMPDIR: ${{ runner.temp }}
+        run: just bench --snapshot-p95-ms 1000 --first-frame-p95-ms 1500 --json
 
   # Keep performance a merge gate without changing the protected check names.
   quality:
     name: Quality
     if: always()
-    needs: [static, performance]
-    runs-on: ubuntu-latest
+    needs: [check, performance]
+    runs-on: ubuntu-24.04
     steps:
-      - name: Require static checks and performance
+      - name: Require checks and performance
         env:
-          STATIC: ${{ needs.static.result }}
+          CHECK: ${{ needs.check.result }}
           PERFORMANCE: ${{ needs.performance.result }}
-        run: test "$STATIC" = success && test "$PERFORMANCE" = success
+        run: test "$CHECK" = success && test "$PERFORMANCE" = success

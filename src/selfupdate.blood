@@ -1,0 +1,824 @@
+/// Explicit, installer-aware release updates. Normal browsing never uses the network; only
+/// `phig update` and `phig update --check` reach GitHub, through `curl` as a subprocess.
+namespace phig.selfupdate
+
+pub const RELEASE_API: str = "https://api.github.com/repos/phall1/phig/releases/latest"
+pub const INSTALLER_TEMPLATE: str =
+    "https://github.com/phall1/phig/releases/download/{tag}/phig-cli-installer.sh"
+priv const STAGING_PREFIX: str = ".phig-update-"
+priv const STALE_STAGING_NS: i64 = 86_400_000_000_000
+priv const OUTPUT_LIMIT: u64 = 65_536
+priv const ROLLBACK_MARKER: str = "ROLLBACK_REQUIRED"
+
+/// Every failure leaves the installed binary untouched unless the message says otherwise.
+@derive(Eq, Show)
+pub enum Error {
+    CurlMissing,
+    Request { detail: str },
+    InvalidResponse,
+    InvalidTag { tag: str },
+    InvalidVersion { input: str },
+    CurrentExecutable { detail: str },
+    Prepare { detail: str },
+    BrewFailed { detail: str },
+    InstallerFailed { detail: str },
+    Verification { detail: str },
+}
+
+/// The human diagnostic for an update failure, without the `update unavailable:` prefix.
+pub fn Error.message(e: Error) -> str {
+    match e {
+        Error.CurlMissing => "curl is required for release checks and updates",
+        Error.Request { detail } => "release request failed: ${detail}",
+        Error.InvalidResponse => "GitHub returned an invalid latest-release response",
+        Error.InvalidTag { tag } => "release tag `$tag` must be exactly `v<semver>`",
+        Error.InvalidVersion { input } => "release tag `$input` is not a supported semantic version",
+        Error.CurrentExecutable { detail } => "cannot locate the current phig executable: ${detail}",
+        Error.Prepare { detail } => "cannot prepare the updater: ${detail}",
+        Error.BrewFailed { detail } => "Homebrew update failed: ${detail}",
+        Error.InstallerFailed { detail } => "release installer failed: ${detail}",
+        Error.Verification { detail } => "installed release verification failed: ${detail}",
+    }
+}
+
+/// The result of an explicit update check or update.
+@derive(Eq, Show)
+pub enum UpdateResult {
+    Current { current: str },
+    Available { current: str, latest: str },
+    Updated { previous: str, installed: str, method: str },
+}
+
+/// What the release comparison says to do next.
+@derive(Copy, Eq, Show)
+pub enum Plan {
+    Current,
+    Available,
+    Update,
+}
+
+/// A semantic version in the shape GitHub release tags use.
+@derive(Show)
+pub struct Version {
+    pub major: u64,
+    pub minor: u64,
+    pub patch: u64,
+    pub prerelease: Option<str>,
+    pub build: Option<str>,
+}
+
+/// A release tag and the version it names.
+@derive(Show)
+pub struct Release {
+    pub tag: str,
+    pub version: Version,
+}
+
+impl std.Eq for Version {
+    fn eq(a: Self, b: Self) -> bool {
+        a.major == b.major && a.minor == b.minor && a.patch == b.patch &&
+            a.prerelease == b.prerelease
+    }
+}
+
+impl std.Ord for Version {
+    fn cmp(a: Self, b: Self) -> std.Ordering {
+        let core: std.Ordering = if a.major != b.major {
+            if a.major < b.major { .Less } else { .Greater }
+        } else if a.minor != b.minor {
+            if a.minor < b.minor { .Less } else { .Greater }
+        } else if a.patch != b.patch {
+            if a.patch < b.patch { .Less } else { .Greater }
+        } else {
+            .Equal
+        }
+        if !(core is .Equal) { return core }
+        match (a.prerelease, b.prerelease) {
+            (.None, .None) => .Equal,
+            (.None, .Some(_)) => .Greater,
+            (.Some(_), .None) => .Less,
+            (.Some(left), .Some(right)) => compare_prerelease(left, right),
+        }
+    }
+
+    fn unordered(_v: Self) -> bool { false }
+}
+
+priv fn all_digits(s: str) -> bool {
+    if s.len == 0 { return false }
+    for i in 0..s.len {
+        let c: u8 = s.byte(i)
+        if c < '0' || c > '9' { return false }
+    }
+    true
+}
+
+priv fn compare_numeric(left: str, right: str) -> std.Ordering {
+    if left.len != right.len {
+        return if left.len < right.len { .Less } else { .Greater }
+    }
+    std.Ord.cmp(left, right)
+}
+
+priv fn compare_prerelease(left: str, right: str) -> std.Ordering {
+    let lefts: Vec<str> = left.split(".")
+    let rights: Vec<str> = right.split(".")
+    let n: u64 = if lefts.len() < rights.len() { lefts.len() } else { rights.len() }
+    for i in 0..n {
+        let l: str = lefts[i]
+        let r: str = rights[i]
+        let ln: bool = all_digits(l)
+        let rn: bool = all_digits(r)
+        let o: std.Ordering = if ln && rn {
+            compare_numeric(l, r)
+        } else if ln {
+            .Less
+        } else if rn {
+            .Greater
+        } else {
+            std.Ord.cmp(l, r)
+        }
+        if !(o is .Equal) { return o }
+    }
+    if lefts.len() < rights.len() { .Less } else if lefts.len() > rights.len() { .Greater } else { .Equal }
+}
+
+priv fn valid_identifiers(value: str, prerelease: bool) -> bool {
+    if value.len == 0 { return false }
+    let parts: Vec<str> = value.split(".")
+    for part in parts {
+        if part.len == 0 { return false }
+        let digits: bool = true
+        for i in 0..part.len {
+            let b: u8 = part.byte(i)
+            let alpha: bool = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '-'
+            let digit: bool = b >= '0' && b <= '9'
+            if !alpha && !digit { return false }
+            if !digit { digits = false }
+        }
+        if prerelease && digits && part.len > 1 && part.byte(0) == '0' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_number(value: Option<str>, original: str) -> u64 fails { Error } {
+    let .Some(part) = value else {
+        fail Error.InvalidVersion { input: original.clone() }
+    }
+    if part.len == 0 { fail Error.InvalidVersion { input: original.clone() } }
+    if part.len > 1 && part.byte(0) == '0' {
+        fail Error.InvalidVersion { input: original.clone() }
+    }
+    for i in 0..part.len {
+        let c: u8 = part.byte(i)
+        if c < '0' || c > '9' {
+            fail Error.InvalidVersion { input: original.clone() }
+        }
+    }
+    try {
+        std.num.parse_u64(part)?
+    } catch {
+        std.Malformed { .. } => fail Error.InvalidVersion { input: original.clone() },
+        std.Overflow { .. } => fail Error.InvalidVersion { input: original.clone() },
+    }
+}
+
+priv fn split_once(text: str, separator: str) -> (str, Option<str>) {
+    match try { text.find(separator)? } {
+        .Ok(at) => (text[0..at].clone(), .Some(text[at + separator.len..text.len].clone())),
+        .Err(NotFound {}) => (text.clone(), .None),
+    }
+}
+
+/// Parses an exact three-component semantic version. Build metadata is kept for display but
+/// ignored by equality and ordering.
+pub fn Version.parse(input: str) -> Version fails { Error } {
+    let (core_and_pre, build): (str, Option<str>) = split_once(input, "+")
+    let (core, prerelease): (str, Option<str>) = split_once(core_and_pre, "-")
+    let parts: Vec<str> = core.split(".")
+    if parts.len() != 3 {
+        fail Error.InvalidVersion { input: input.clone() }
+    }
+    let major: u64 = parse_number(.Some(parts[0].clone()), input)?
+    let minor: u64 = parse_number(.Some(parts[1].clone()), input)?
+    let patch: u64 = parse_number(.Some(parts[2].clone()), input)?
+    if prerelease is .Some(pre) && !valid_identifiers(pre, true) {
+        fail Error.InvalidVersion { input: input.clone() }
+    }
+    if build is .Some(b) && !valid_identifiers(b, false) {
+        fail Error.InvalidVersion { input: input.clone() }
+    }
+    Version { major, minor, patch, prerelease, build }
+}
+
+/// The canonical spelling, retaining prerelease and build metadata.
+pub fn Version.normalized(v: Version) -> str {
+    let out: str = "${v.major}.${v.minor}.${v.patch}"
+    match v.prerelease {
+        .Some(pre) => {
+            out.push("-")
+            out.push(pre)
+        },
+        .None => (),
+    }
+    match v.build {
+        .Some(b) => {
+            out.push("+")
+            out.push(b)
+        },
+        .None => (),
+    }
+    out
+}
+
+/// Parses an exact `v<semver>` release tag; the prefix and normalized spelling must both match.
+pub fn Release.from_tag(tag: str) -> Release fails { Error } {
+    if !tag.starts_with("v") {
+        fail Error.InvalidTag { tag: tag.clone() }
+    }
+    let raw: str = tag[1..tag.len].clone()
+    let version: Version = Version.parse(raw)?
+    let expected: str = "v${Version.normalized(version)}"
+    if tag != expected {
+        fail Error.InvalidTag { tag: tag.clone() }
+    }
+    Release { tag: tag.clone(), version }
+}
+
+/// Pure comparison decision; no network or filesystem.
+pub fn plan(current: Version, latest: Version, check_only: bool) -> Plan {
+    match latest.cmp(current) {
+        .Less => Plan.Current,
+        .Equal => Plan.Current,
+        .Greater => if check_only { Plan.Available } else { Plan.Update },
+    }
+}
+
+/// Finds the latest release, compares it with `version`, and either reports or installs it.
+pub fn run(version: str, check_only: bool) -> UpdateResult
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock }
+    fails { Error }
+{
+    let current: Version = Version.parse(version)?
+    let release: Release = latest_release()?
+    match plan(current, release.version, check_only) {
+        Plan.Current => {
+            return UpdateResult.Current { current: Version.normalized(current) }
+        },
+        Plan.Available => {
+            return UpdateResult.Available {
+                current: Version.normalized(current),
+                latest: Version.normalized(release.version),
+            }
+        },
+        Plan.Update => (),
+    }
+
+    let executable: str = current_executable()?
+    match homebrew_entrypoint(executable)? {
+        .Some(entrypoint) => {
+            run_brew_upgrade()?
+            let installed: str = installed_version(entrypoint)?
+            let expected: str = Version.normalized(release.version)
+            if installed != expected {
+                fail Error.BrewFailed {
+                    detail: "brew completed but phig ${installed} is installed; expected ${expected}",
+                }
+            }
+            return UpdateResult.Updated {
+                previous: Version.normalized(current),
+                installed,
+                method: "Homebrew",
+            }
+        },
+        .None => (),
+    }
+
+    install_release(release, executable)?
+    UpdateResult.Updated {
+        previous: Version.normalized(current),
+        installed: Version.normalized(release.version),
+        method: "release installer",
+    }
+}
+
+priv fn current_executable() -> str needs { std.sys.Process } fails { Error } {
+    try {
+        std.sys.Process.self_path()?
+    } catch {
+        e => fail Error.CurrentExecutable { detail: "${e}" },
+    }
+}
+
+@derive(std.Json)
+priv struct ReleaseResponse { priv tag_name: str }
+
+priv fn latest_release() -> Release needs { std.sys.Process } fails { Error } {
+    let url: str = RELEASE_API
+    let output: std.sys.Output = curl_output([
+        "--proto", "=https", "--tlsv1.2", "--fail", "--silent", "--show-error", "--location",
+        "--connect-timeout", "10", "--max-time", "30", "--max-filesize", "1048576",
+        "--header", "Accept: application/vnd.github+json",
+        "--header", "X-GitHub-Api-Version: 2022-11-28",
+        url,
+    ])?
+    let response: ReleaseResponse = try {
+        std.json.decode<ReleaseResponse>(output.stdout)?
+    } catch {
+        std.json.Bad { .. } => fail Error.InvalidResponse,
+    }
+    Release.from_tag(response.tag_name)?
+}
+
+priv fn curl_output(args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { Error } {
+    let cmd: std.sys.Command = std.sys.command("curl")
+    for arg in args {
+        std.sys.arg(mut cmd, arg)
+    }
+    let output: std.sys.Output = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            if kind is std.sys.IoKind.NotFound {
+                fail Error.CurlMissing
+            }
+            fail Error.Prepare { detail: "${kind.message()}: ${path}" }
+        },
+    }
+    if !exit_succeeded(output.status) {
+        fail Error.Request { detail: output_error(output) }
+    }
+    output
+}
+
+priv fn exit_succeeded(status: std.sys.Exit) -> bool {
+    match status {
+        std.sys.Exit.Code { code } => code == 0,
+        _ => false,
+    }
+}
+
+priv fn status_label(status: std.sys.Exit) -> str {
+    match status {
+        std.sys.Exit.Code { code } => "${code}",
+        std.sys.Exit.Signal { .. } => "terminated by signal",
+        std.sys.Exit.Unknown => "terminated by signal",
+    }
+}
+
+priv fn output_error(output: std.sys.Output) -> str {
+    let message: str = output.stderr.trim()
+    if message.len == 0 {
+        status_label(output.status)
+    } else {
+        message.clone()
+    }
+}
+
+priv fn run_brew_upgrade() -> () needs { std.sys.Process } fails { Error } {
+    let cmd: std.sys.Command = std.sys.command("brew")
+    std.sys.arg(mut cmd, "upgrade")
+    std.sys.arg(mut cmd, "phig")
+    cmd.stdout = std.sys.Stream.Inherit
+    cmd.stderr = std.sys.Stream.Inherit
+    let output: std.sys.Output = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        e => fail Error.BrewFailed { detail: "${e}" },
+    }
+    if !exit_succeeded(output.status) {
+        fail Error.BrewFailed { detail: status_label(output.status) }
+    }
+    ()
+}
+
+priv fn homebrew_entrypoint(executable: str) -> Option<str> needs { std.sys.Process, std.sys.Fs } fails { Error } {
+    let cmd: std.sys.Command = std.sys.command("brew")
+    std.sys.arg(mut cmd, "--prefix")
+    std.sys.arg(mut cmd, "phig")
+    let output: std.sys.Output = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is std.sys.IoKind.NotFound { return .None }
+            fail Error.Prepare { detail: "${kind.message()}" }
+        },
+    }
+    if !exit_succeeded(output.status) || output.stdout.len > OUTPUT_LIMIT {
+        return .None
+    }
+    let prefix: str = output.stdout.trim().clone()
+    if prefix.len == 0 || prefix.contains("\n") {
+        return .None
+    }
+    let entrypoint: str = std.path.join(prefix, "bin/phig")
+    let current: str = try {
+        std.sys.Fs.resolve(executable)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let candidate: str = try {
+        std.sys.Fs.resolve(entrypoint)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    if candidate == current { .Some(entrypoint) } else { .None }
+}
+
+@derive(std.Json)
+priv struct VersionPayload { priv version: str }
+@derive(std.Json)
+priv struct VersionEnvelope {
+    priv protocol: str
+    priv kind: str
+    priv payload: VersionPayload
+}
+
+priv fn installed_version(executable: str) -> str needs { std.sys.Process } fails { Error } {
+    let cmd: std.sys.Command = std.sys.command(executable)
+    std.sys.arg(mut cmd, "version")
+    std.sys.arg(mut cmd, "--json")
+    let output: std.sys.Output = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        e => fail Error.Prepare { detail: "${e}" },
+    }
+    if !exit_succeeded(output.status) || output.stdout.len > OUTPUT_LIMIT {
+        fail Error.Verification {
+            detail: "candidate `version --json` failed or exceeded 64 KiB",
+        }
+    }
+    let _: std.json.Value = try {
+        std.json.decode<std.json.Value>(output.stdout)?
+    } catch {
+        std.json.Bad { .. } => fail Error.Verification { detail: "candidate emitted invalid JSON" },
+    }
+    let envelope: VersionEnvelope = try {
+        std.json.decode<VersionEnvelope>(output.stdout)?
+    } catch {
+        std.json.Bad { .. } => fail Error.Verification {
+            detail: "candidate emitted an invalid version envelope",
+        },
+    }
+    if envelope.protocol != "phig/1" || envelope.kind != "version" {
+        fail Error.Verification { detail: "candidate emitted an invalid version envelope" }
+    }
+    envelope.payload.version
+}
+
+priv struct StagingInstall {
+    directory: str
+    installer: str
+    candidate: str
+    backup: str
+    cleanup: bool
+}
+
+priv fn cleanup_staging(staging: StagingInstall) -> () needs { std.sys.Fs } {
+    std.sys.Fs.remove_tree(staging.directory) ?? ()
+}
+
+priv fn create_staging(parent: str) -> StagingInstall
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock }
+    fails { Error }
+{
+    let pid: u32 = std.sys.Process.pid()
+    let now: i64 = std.time.wall_ns()
+    let base: u64 = if now > 0 { now.to_u64() } else { 0 }
+    for attempt in 0..8 {
+        let nonce: u64 = base + attempt
+        let directory: str = std.path.join(parent, "${STAGING_PREFIX}${pid}-${nonce}")
+        let made: bool = try {
+            std.sys.Fs.create_dir_mode(directory, 0o700)?
+            true
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is std.sys.IoKind.Exists { false } else {
+                    fail Error.Prepare { detail: "${kind.message()}: ${directory}" }
+                }
+            },
+        }
+        if !made { continue }
+        let installer: str = std.path.join(directory, "installer.sh")
+        let fd: std.os.Fd = try {
+            std.sys.Fs.open_mode_os(
+                std.path.OsPath.from_str(installer), std.sys.OpenHow.CreateNew, 0o600,
+            )?
+        } catch {
+            e => {
+                std.sys.Fs.remove_tree(directory) ?? ()
+                fail Error.Prepare { detail: "${e}" }
+            },
+        }
+        try {
+            std.sys.Fs.close(fd)?
+        } catch {
+            e => {
+                std.sys.Fs.remove_tree(directory) ?? ()
+                fail Error.Prepare { detail: "${e}" }
+            },
+        }
+        return StagingInstall {
+            directory,
+            installer,
+            candidate: std.path.join(directory, "phig"),
+            backup: std.path.join(directory, "previous-phig"),
+            cleanup: true,
+        }
+    }
+    fail Error.Prepare { detail: "could not create a private update staging directory" }
+}
+
+priv fn installed_env(extra: [(str, str)]) -> Vec<str> needs { std.sys.Env } {
+    let vars: Vec<(str, str)> = std.sys.Env.vars()
+    let out: Vec<str> = Vec.with_capacity(vars.len() + extra.len())
+    for i in 0..vars.len() {
+        let key: str = vars[i].0
+        let value: str = vars[i].1
+        let overridden: bool = false
+        for j in 0..extra.len() {
+            if extra[j].0 == key { overridden = true }
+        }
+        if !overridden {
+            out.push("${key}=${value}")
+        }
+    }
+    for i in 0..extra.len() {
+        out.push("${extra[i].0}=${extra[i].1}")
+    }
+    out
+}
+
+priv fn sync_file(path: str) -> () needs { std.sys.Fs } fails { Error } {
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    } catch {
+        e => fail Error.Prepare { detail: "${e}" },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    try {
+        std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+    } catch {
+        e => fail Error.Prepare { detail: "${e}" },
+    }
+    ()
+}
+
+priv fn sync_directory(path: str) -> () needs { std.sys.Fs } fails { Error } {
+    try {
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(path))?
+    } catch {
+        e => fail Error.Prepare { detail: "${e}" },
+    }
+    ()
+}
+
+priv fn verify_candidate(path: str, expected: str) -> () needs { std.sys.Process, std.sys.Fs } fails { Error } {
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        e => fail Error.Prepare { detail: "${e}" },
+    }
+    if !(st.kind is std.sys.FileKind.File) {
+        fail Error.Verification { detail: "installer did not produce a regular `phig` binary" }
+    }
+    if (st.mode & 0o111) == 0 {
+        fail Error.Verification { detail: "candidate is not executable" }
+    }
+    let observed: str = installed_version(path)?
+    if observed != expected {
+        fail Error.Verification {
+            detail: "candidate is phig ${observed}; expected exactly ${expected}",
+        }
+    }
+    ()
+}
+
+priv fn harden_candidate_permissions(path: str) -> () needs { std.sys.Fs } fails { Error } {
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        e => fail Error.Prepare { detail: "${e}" },
+    }
+    let mode: u16 = ((st.mode.to_u64() & 511u64) & ~18u64).to_u16()
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.WriteOnlyNoFollow)?
+    } catch {
+        e => fail Error.Prepare { detail: "${e}" },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    try {
+        std.sys.set_file_mode(fd, mode.to_u32())?
+    } catch {
+        e => fail Error.Prepare { detail: "${e}" },
+    }
+    ()
+}
+
+priv fn download_installer(release: Release, path: str) -> () needs { std.sys.Process } fails { Error } {
+    let url: str = INSTALLER_TEMPLATE.replace("{tag}", release.tag)
+    let _: std.sys.Output = curl_output([
+        "--proto", "=https", "--tlsv1.2", "--fail", "--silent", "--show-error", "--location",
+        "--connect-timeout", "10", "--max-time", "120", "--max-filesize", "4194304",
+        "--output", path.clone(), url,
+    ])?
+    ()
+}
+
+priv fn run_installer(release: Release, staging: StagingInstall) -> () needs { std.sys.Process, std.sys.Env } fails { Error } {
+    let cmd: std.sys.Command = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, staging.installer)
+    cmd.stdout = std.sys.Stream.Inherit
+    cmd.stderr = std.sys.Stream.Inherit
+    cmd.env = .Some(installed_env([
+        ("PHIG_VERSION", release.tag.clone()),
+        ("PHIG_CLI_UNMANAGED_INSTALL", staging.directory.clone()),
+        ("PHIG_CLI_NO_MODIFY_PATH", "1"),
+    ]))
+    let output: std.sys.Output = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        e => fail Error.Prepare { detail: "${e}" },
+    }
+    if !exit_succeeded(output.status) {
+        fail Error.InstallerFailed { detail: status_label(output.status) }
+    }
+    ()
+}
+
+priv fn post_install(release: Release, executable: str, parent: str) -> ()
+    needs { std.sys.Process, std.sys.Fs }
+    fails { Error }
+{
+    sync_directory(parent)?
+    verify_candidate(executable, Version.normalized(release.version))?
+    sync_directory(parent)?
+    ()
+}
+
+priv fn preserve_for_recovery(staging: StagingInstall) -> () needs { std.sys.Fs } fails { Error } {
+    let marker: str = std.path.join(staging.directory, ROLLBACK_MARKER)
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open_mode_os(
+            std.path.OsPath.from_str(marker), std.sys.OpenHow.CreateNew, 0o600,
+        )?
+    } catch {
+        e => fail Error.Prepare { detail: "${e}" },
+    }
+    let write_error: Option<std.sys.IoError> = try {
+        std.sys.Fs.write_all(
+            fd, std.bytes.of_str("The previous verified phig is preserved as previous-phig.\n"),
+        )?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    if write_error is .Some(e) {
+        std.sys.Fs.close_quiet(move fd)
+        fail Error.Prepare { detail: "${e}" }
+    }
+    try {
+        std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+    } catch {
+        e => {
+            std.sys.Fs.close_quiet(move fd)
+            fail Error.Prepare { detail: "${e}" }
+        },
+    }
+    try {
+        std.sys.Fs.close(move fd)?
+    } catch {
+        e => fail Error.Prepare { detail: "${e}" },
+    }
+    sync_directory(staging.directory)?
+    ()
+}
+
+priv fn rollback_failed(post_error: Error, rollback_error: std.sys.IoError, staging: StagingInstall) -> () needs { std.sys.Fs } fails { Error } {
+    preserve_for_recovery(staging)?
+    fail Error.Prepare {
+        detail: "post-install verification failed (${Error.message(post_error)}); rollback is preserved at ${staging.backup} but could not be restored: ${rollback_error}",
+    }
+}
+
+priv fn scavenge_stale_staging(parent: str) -> ()
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { Error }
+{
+    let now: i64 = std.time.wall_ns()
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(parent)?
+    } catch {
+        e => fail Error.Prepare { detail: "${e}" },
+    }
+    for entry in entries {
+        if !entry.name.starts_with(STAGING_PREFIX) { continue }
+        let path: str = std.path.join(parent, entry.name)
+        let st: std.sys.Stat = try {
+            std.sys.Fs.stat(path)?
+        } catch {
+            std.sys.IoError { .. } => continue,
+        }
+        if !(st.kind is std.sys.FileKind.Dir) { continue }
+        if (st.mode & 0o077) != 0 { continue }
+        let marked: bool = try {
+            std.sys.Fs.exists(std.path.join(path, ROLLBACK_MARKER))?
+        } catch {
+            std.sys.IoError { .. } => true,
+        }
+        if marked { continue }
+        let stale: bool = st.modified.ns <= now && now - st.modified.ns >= STALE_STAGING_NS
+        if stale {
+            try {
+                std.sys.Fs.remove_tree(path)?
+            } catch {
+                e => fail Error.Prepare { detail: "${e}" },
+            }
+        }
+    }
+    ()
+}
+
+priv fn install_release(release: Release, executable: str) -> ()
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock }
+    fails { Error }
+{
+    let parent: str = try {
+        std.path.parent(executable)?
+    } catch {
+        NotFound {} => fail Error.Prepare { detail: "executable has no parent directory" },
+    }
+    scavenge_stale_staging(parent)?
+    let staging: StagingInstall = create_staging(parent)?
+    let result: Result<(), Error> = try {
+        install_release_steps(release, executable, parent, mut staging)?
+    }
+    match result {
+        .Ok(_) => {
+            cleanup_staging(staging)
+            ()
+        },
+        .Err(error) => {
+            if staging.cleanup { cleanup_staging(staging) }
+            fail error
+        },
+    }
+}
+
+priv fn install_release_steps(
+    release: Release, executable: str, parent: str, mut staging: StagingInstall,
+) -> () needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { Error } {
+    download_installer(release, staging.installer)?
+    run_installer(release, staging)?
+    let expected: str = Version.normalized(release.version)
+    verify_candidate(staging.candidate, expected)?
+    harden_candidate_permissions(staging.candidate)?
+    sync_file(staging.candidate)?
+    sync_directory(staging.directory)?
+
+    try {
+        std.sys.Fs.link_os(
+            std.path.OsPath.from_str(executable), std.path.OsPath.from_str(staging.backup),
+        )?
+    } catch {
+        e => fail Error.Prepare { detail: "${e}" },
+    }
+    sync_file(staging.backup)?
+    try {
+        std.sys.Fs.rename(staging.candidate, executable)?
+    } catch {
+        e => fail Error.Prepare { detail: "${e}" },
+    }
+
+    let post: Result<(), Error> = try {
+        post_install(release, executable, parent)?
+    }
+    match post {
+        .Ok(_) => (),
+        .Err(error) => {
+            let restore: Result<(), std.sys.IoError> = try {
+                std.sys.Fs.rename(staging.backup, executable)?
+            }
+            match restore {
+                .Err(rollback_error) => {
+                    staging.cleanup = false
+                    rollback_failed(error, rollback_error, staging)?
+                },
+                .Ok(_) => {
+                    sync_directory(parent)?
+                    fail error
+                },
+            }
+        },
+    }
+
+    try {
+        std.sys.Fs.remove(staging.backup)?
+    } catch {
+        e => fail Error.Prepare { detail: "${e}" },
+    }
+    sync_directory(parent)?
+    ()
+}

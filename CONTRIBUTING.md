@@ -16,23 +16,23 @@ request. Security vulnerabilities must use
 
 ## Development
 
-Install Rust 1.88, Git 2.45.1, `just`, cargo-deny, and ShellCheck. Then:
+Install Clang 16+, Git 2.45.1, `curl`, `tar`, `just`, and ShellCheck. Then:
 
 ```sh
+just setup
 just check
-cargo deny check
-shellcheck install.sh scripts/*.sh
-cargo build --release --locked
+just lint-shell
+just build
 ```
 
 Changes to parsers or reducers need narrow unit tests. User-visible behavior also
 needs an integration or PTY/UI-path test. Machine stdout must remain byte-clean,
 and protocol changes must update the schema and golden fixtures. Avoid adding a
-dependency when the standard library or an existing crate is sufficient.
+dependency when the standard library or an existing package is sufficient.
 
-Use `scripts/make-benchmark-repo.sh` and `scripts/benchmark.sh` for performance
-work. Release configuration changes must pass `dist generate --check` and
-`dist plan` with cargo-dist 0.32.0.
+Use `scripts/make-benchmark-repo.sh` and `scripts/benchmark.sh` (or `just bench`)
+for performance work. Release workflow changes must pass ShellCheck and the
+release checks in `docs/release.md`.
 
 ## Pull requests
 
