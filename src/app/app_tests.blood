@@ -595,3 +595,23 @@ test "the wheel scrolls a list steadily to the end and back through settle" {
     for _ in 0..80 { a.mouse(.ScrollUp, x, y) }
     assert a.history.cursor.top == 0
 }
+
+test "list boundary keys do not reload the linked document or drop its tree" {
+    let a = started(160, 40)
+    answer(mut a, .History, .History { commits: test_commits(0, 20), more: false })
+    a.act(.Open)
+    answer(mut a, .Doc, .Commit { detail: phig.domain.CommitDetail { commit: test_commit(0, "change 0"), diff: phig.domain.Diff.empty(), parent: .None } })
+    a.act(.SwitchPane)
+    assert a.focus is .List && a.docs.len() == 1
+    let _ = a.take_jobs()
+    a.act(.PageUp)
+    assert a.take_jobs().is_empty() && a.next is .None
+    a.act(.First)
+    assert a.take_jobs().is_empty() && a.next is .None
+    a.act(.PreviousCommit)
+    assert a.take_jobs().is_empty() && a.next is .None
+    a.tree = .Some(phig.filetree.FileTree.build(phig.domain.Diff.empty()))
+    a.act(.PreviousCommit)
+    assert a.tree is .Some(_)
+    assert a.take_jobs().is_empty() && a.next is .None
+}
