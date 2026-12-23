@@ -337,8 +337,8 @@ priv fn App.compare(mut a: App) {
 /// Compares `base` with the commit under the cursor, or HEAD.
 pub fn App.compare_from(mut a: App, base: str) {
     let head = match a.current_rev() {
-        .Some(c) if !(a.tab is .History && a.history.cursor.at == 0) => c.rev.clone()
-        _ => "HEAD"
+        .Some(c) => c.rev.clone()
+        .None => "HEAD"
     }
     a.open_comparison(base.clone(), if head == base { "HEAD" } else { head })
 }

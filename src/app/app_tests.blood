@@ -740,3 +740,21 @@ test "the changed-file tree previews on wheel and restores the document on escap
     assert a.tree is .None && a.focus is .Doc
     assert a.docs[0].cursor == 5 && a.docs[0].top == 3
 }
+
+test "compare_from uses the highlighted commit at row zero when no work row exists" {
+    let a = started(120, 30)
+    answer(mut a, .History, .History { commits: test_commits(0, 5), more: false })
+    answer(mut a, .Status, .Status { status: dirty([]) })
+    assert a.work() == 0 && a.history.cursor.at == 0
+    a.compare_from("main")
+    let at = a.docs.len() - 1
+    assert a.docs[at].subject is .Compare { base, head, .. } && base == "main" && head == test_id(0).hex()
+    let b = started(120, 30)
+    answer(mut b, .History, .History { commits: test_commits(0, 5), more: false })
+    answer(mut b, .Status, .Status { status: dirty(["a.txt"]) })
+    b.act(.Up)
+    assert b.commit_at(b.history.cursor.at) is .None
+    b.compare_from("main")
+    let bt = b.docs.len() - 1
+    assert b.docs[bt].subject is .Compare { base, head, .. } && base == "main" && head == "HEAD"
+}
