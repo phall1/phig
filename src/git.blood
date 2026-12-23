@@ -66,22 +66,22 @@ pub enum Loaded {
 
 /// Resolves the repository around `path` and checks the installed Git. `stop` is polled while Git
 /// runs; answering true abandons the call with `.Cancelled`.
-pub fn Client.discover(c: Client, path: str) -> phig.domain.Repository needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { Failure } {
+pub fn Client.discover(c: Client, path: str) -> phig.domain.Repository needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.os.Libc } fails { Failure } {
     phig.git.ops.discover(c, path)?
 }
 
 /// Runs one query to completion on the calling thread.
-pub fn Client.load(c: Client, repo: phig.domain.Repository, query: Query, stop: () -> bool) -> Loaded needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { Failure } {
+pub fn Client.load(c: Client, repo: phig.domain.Repository, query: Query, stop: () -> bool) -> Loaded needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.os.Libc } fails { Failure } {
     phig.git.ops.load(c, repo, query, stop)?
 }
 
 /// The branch a comparison starts from when nobody named one: upstream, then the remote's HEAD,
 /// then main or master. Answers its display name and commit.
-pub fn Client.infer_base(c: Client, repo: phig.domain.Repository) -> (str, phig.domain.Oid) needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { Failure } {
+pub fn Client.infer_base(c: Client, repo: phig.domain.Repository) -> (str, phig.domain.Oid) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.os.Libc } fails { Failure } {
     phig.git.ops.infer_base(c, repo)?
 }
 
 /// The commit `rev` names, or `None` when it names none.
-pub fn Client.resolve(c: Client, repo: phig.domain.Repository, rev: str) -> Option<phig.domain.Oid> needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+pub fn Client.resolve(c: Client, repo: phig.domain.Repository, rev: str) -> Option<phig.domain.Oid> needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.os.Libc } {
     phig.git.ops.resolve(c, repo, rev)
 }

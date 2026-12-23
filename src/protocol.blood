@@ -146,7 +146,7 @@ priv fn reject_offset(offset: u64, target: str) -> () fails { Fault } {
     }
 }
 
-priv fn load_target(client: phig.git.Client, repo: phig.domain.Repository, target: Target, offset: u64, items: u64) -> phig.git.Loaded needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { Fault } {
+priv fn load_target(client: phig.git.Client, repo: phig.domain.Repository, target: Target, offset: u64, items: u64) -> phig.git.Loaded needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.os.Libc } fails { Fault } {
     let query: phig.git.Query = match target {
         .Log { range } => .History { range: copy_range(range), skip: offset, limit: items }
         .Show { rev, paths } => {
@@ -192,7 +192,7 @@ priv fn load_target(client: phig.git.Client, repo: phig.domain.Repository, targe
 }
 
 /// Runs one snapshot query and returns its compact JSON envelope (no trailing newline).
-pub fn snapshot(client: phig.git.Client, repo: phig.domain.Repository, target: Target, offset: u64, items: u64) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { Fault } {
+pub fn snapshot(client: phig.git.Client, repo: phig.domain.Repository, target: Target, offset: u64, items: u64) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.os.Libc } fails { Fault } {
     let loaded = load_target(client, repo, target, offset, items)?
     encode_snapshot(repo, target, offset, items, loaded)
 }

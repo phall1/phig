@@ -363,3 +363,29 @@ test "random garbage and mutated patches keep every span and index ordered" (see
         check_invariants(d3)
     }
 }
+
+test "caps diff lines and files at whole lines and marks truncation" {
+    let data: std.bytes.Bytes = std.bytes.Bytes.new()
+    data.push_str("diff --git a/x b/x\n@@ -1 +1 @@\n")
+    for _ in 0..262_150u64 { data.push_str("+a\n") }
+    let d = phig.git.patch.parse(std.bytes.Bytes.into_vec(move data), false)
+    assert d.truncated
+    assert d.lines.len() == 262_144u64
+    assert std.bytes.eq(phig.domain.Diff.line_text(d, 262_143u64), b"+a")
+    assert d.text[d.text.len() - 1u64] == '\n'
+    check_invariants(d)
+
+    let headers: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..65_540u64 {
+        headers.push_str("diff --git a/f")
+        headers.push_u64(i)
+        headers.push_str(" b/f")
+        headers.push_u64(i)
+        headers.push_byte('\n')
+    }
+    let f = phig.git.patch.parse(std.bytes.Bytes.into_vec(move headers), false)
+    assert f.truncated
+    assert f.files.len() == 65_536u64
+    assert f.lines.len() == 65_536u64
+    check_invariants(f)
+}

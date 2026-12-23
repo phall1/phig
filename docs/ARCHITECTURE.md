@@ -183,9 +183,13 @@ a shell. `phig.git.process` adds:
   ref commands use NUL-delimited machine formats; `log` and diff endpoints pass
   `--end-of-options` and literal paths after `--`. Phig does not override Git's
   `safe.directory` checks.
-- Arguments containing NUL are refused. Non-UTF-8 arguments use a raw path
-  through `xargs -0 --`, which rebuilds the argv without a shell while the
-  normal bounded child supervision stays in effect.
+- Arguments containing NUL are refused. Non-UTF-8 arguments and non-UTF-8
+  working directories travel as raw `RawCommand` argv bytes directly (no
+  `xargs` or shell), with the same bounded supervision, deadline, cancellation
+  and stderr tail as text commands. Repository-local/worktree filter commands
+  are neutralised after one conditional bounded `git config --show-scope` read
+  (trusted system/global filters still win); hooks, fsmonitor, external diffs,
+  textconv, signature checks and submodule worktree inspection are disabled.
 - Every child has a deadline (30 seconds by default) and a stop predicate. The
   supervisor reads stdout and stderr together, caps captured output at the
   query limit (32 MiB for structured output, `limits.patch_bytes` for patches,
@@ -196,9 +200,12 @@ a shell. `phig.git.process` adds:
   `status --porcelain=v2 -z --branch`, `for-each-ref`, `ls-tree -z -l`,
   `cat-file`, `blame --line-porcelain`, `rev-parse`, `merge-base`, `rev-list`,
   `ls-files --others`, and `stash list -z`.
-- Working-tree file reads reject absolute paths, paths escaping the repository
-  through `..` or symlinks, and non-regular files. Tree and file reads bound
-  bytes by configured limits.
+- Working-tree file reads walk from the repository root directory descriptor
+  component by component with no-follow, reject intermediate symlinks (`..`
+  escape and symlinks outside the root are refused), and reject non-regular
+  files while preserving bytes for non-UTF-8 roots and paths. Tree and file
+  reads bound bytes by configured limits. Parsed diffs are capped at 262,144
+  lines and 65,536 files at whole lines, with bounded initial allocations.
 
 Git failures keep a `FailKind` and a safe detail string. `phig.run.git_stop`
 maps not-a-repository to exit 3, unsupported Git/platform to 4, and other Git,

@@ -3,6 +3,8 @@ namespace phig.git.patch
 
 priv const U32_MAX_U64: u64 = 4_294_967_295
 priv const U32_MAX: u32 = 4_294_967_295
+priv const MAX_DIFF_LINES: u64 = 262_144
+priv const MAX_DIFF_FILES: u64 = 65_536
 
 /// A file section being read: paths and extended headers can arrive after `diff --git`.
 priv struct FileState {
@@ -56,6 +58,8 @@ priv struct Parsed {
     lines: Vec<phig.domain.DiffLine>
     files: Vec<phig.domain.DiffFile>
     hunks: Vec<phig.domain.Hunk>
+    cut: u64
+    capped: bool
 }
 
 /// Never fails: text that is not a patch becomes `Metadata` lines. Reads binary, rename, copy,
@@ -75,12 +79,15 @@ pub fn parse(move text: Vec<u8>, truncated: bool) -> phig.domain.Diff {
         }
     }
     let parsed = scan(data.view_of())
+    if parsed.capped {
+        std.Vec.truncate(mut data, parsed.cut)
+    }
     phig.domain.Diff {
         text: data,
         lines: parsed.lines,
         files: parsed.files,
         hunks: parsed.hunks,
-        truncated: truncated,
+        truncated: truncated || parsed.capped,
     }
 }
 
@@ -89,9 +96,10 @@ priv fn scan(src: [u8]) -> Parsed {
     let newlines = std.bytes.count_byte(src, '\n')
     let extra: u64 = if n > 0 && src[n - 1] != '\n' { 1 } else { 0 }
     let line_cap = newlines + extra
+    let lines_cap: u64 = if line_cap > MAX_DIFF_LINES { MAX_DIFF_LINES } else { line_cap }
     let small_cap: u64 = if line_cap > 0 { 8 } else { 0 }
     let st: Scan = Scan {
-        lines: Vec.with_capacity<phig.domain.DiffLine>(line_cap),
+        lines: Vec.with_capacity<phig.domain.DiffLine>(lines_cap),
         files: Vec.with_capacity<phig.domain.DiffFile>(small_cap),
         hunks: Vec.with_capacity<phig.domain.Hunk>(small_cap),
         has_file: false,
@@ -104,9 +112,21 @@ priv fn scan(src: [u8]) -> Parsed {
     }
     let pos: u64 = 0
     let index: u64 = 0
+    let capped: bool = false
     while pos < n {
         let nl: u64 = std.bytes.find_byte(src, pos, n, '\n')
         let line: [u8] = src[pos..nl]
+        if index >= MAX_DIFF_LINES {
+            capped = true
+            break
+        }
+        if line.len() >= 11 && line[0] == 'd' && std.bytes.starts_with(line, b"diff --git ") {
+            let open_files: u64 = st.files.len() + (if st.has_file { 1u64 } else { 0u64 })
+            if open_files >= MAX_DIFF_FILES {
+                capped = true
+                break
+            }
+        }
         let semantic = trim_cr(line)
         st.step(semantic, pos, nl, index)
         pos = if nl < n { nl + 1 } else { n }
@@ -115,7 +135,7 @@ priv fn scan(src: [u8]) -> Parsed {
     if st.has_file {
         st.close_file(index)
     }
-    Parsed { lines: st.lines, files: st.files, hunks: st.hunks }
+    Parsed { lines: st.lines, files: st.files, hunks: st.hunks, cut: pos, capped: capped }
 }
 
 @inline

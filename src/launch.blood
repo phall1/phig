@@ -2,10 +2,15 @@
 /// changes, so `phig nosuchbranch` answers in the shell instead of opening an empty browser.
 namespace phig.launch
 
-pub struct Plan { pub start: phig.app.Start, pub paths: Vec<phig.domain.Path> = [] }
+pub struct Plan {
+    pub start: phig.app.Start
+    pub paths: Vec<phig.domain.Path> = []
+    pub compare_base_oid: str = ""
+    pub compare_label: str = ""
+}
 
 pub fn plan(git: phig.git.Client, repo: phig.domain.Repository, from: str, view: phig.cli.Start, config: phig.config.Config) -> Plan
-needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { phig.run.Stop } {
+needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.os.Libc } fails { phig.run.Stop } {
     let base = inside(repo, from)
     match view {
         .Log { range } => {
@@ -18,7 +23,13 @@ needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { phig.run.Stop } {
         }
         .Compare { base: against, head, paths } => {
             known(git, repo, head)?
-            Plan { start: comparison(git, repo, against, head, config.compare_mode, config)?, paths: rebased(repo, base, paths) }
+            let (start, base_oid, label) = comparison(git, repo, against, head, config.compare_mode, config)?
+            Plan {
+                start,
+                paths: rebased(repo, base, paths),
+                compare_base_oid: move base_oid,
+                compare_label: move label,
+            }
         }
         .Diff { left, right, paths } => {
             known(git, repo, left)?
@@ -58,7 +69,7 @@ priv fn label(rev: Option<str>, scope: phig.domain.RefScope) -> str {
 
 /// Bare words, read as `git log` would: a revision or range first if it is one, then paths.
 priv fn guess(git: phig.git.Client, repo: phig.domain.Repository, base: str, words: Vec<str>, scope: phig.domain.RefScope) -> Plan
-needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { phig.run.Stop } {
+needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.os.Libc } fails { phig.run.Stop } {
     let leads = is_range(git, repo, words[0])
     let paths: Vec<phig.domain.Path> = []
     for i in (if leads { 1u64 } else { 0u64 })..words.len() {
@@ -82,7 +93,7 @@ priv fn unknown(word: str, wants_path: bool) -> phig.run.Stop {
 }
 
 /// Whether `text` names a commit, or two of them around `..` or `...`.
-priv fn is_range(git: phig.git.Client, repo: phig.domain.Repository, text: str) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+priv fn is_range(git: phig.git.Client, repo: phig.domain.Repository, text: str) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.os.Libc } {
     let at = text.find("..") catch { NotFound => return is_commit(git, repo, text) }
     let left: str = text[..at].clone()
     let rest: str = text[at + 2..].clone()
@@ -92,15 +103,15 @@ priv fn is_range(git: phig.git.Client, repo: phig.domain.Repository, text: str) 
 }
 
 /// HEAD always counts: before the first commit it is real and names nothing yet.
-priv fn is_commit(git: phig.git.Client, repo: phig.domain.Repository, rev: str) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+priv fn is_commit(git: phig.git.Client, repo: phig.domain.Repository, rev: str) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.os.Libc } {
     rev == "HEAD" || git.resolve(repo, rev) is .Some(_)
 }
 
-priv fn known(git: phig.git.Client, repo: phig.domain.Repository, rev: str) needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { phig.run.Stop } {
+priv fn known(git: phig.git.Client, repo: phig.domain.Repository, rev: str) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.os.Libc } fails { phig.run.Stop } {
     if !is_commit(git, repo, rev) { fail no_revision(rev) }
 }
 
-priv fn known_range(git: phig.git.Client, repo: phig.domain.Repository, rev: str) needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { phig.run.Stop } {
+priv fn known_range(git: phig.git.Client, repo: phig.domain.Repository, rev: str) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.os.Libc } fails { phig.run.Stop } {
     if !is_range(git, repo, rev) { fail no_revision(rev) }
 }
 
@@ -109,35 +120,52 @@ priv fn no_revision(rev: str) -> phig.run.Stop {
 }
 
 /// `phig files -- PATH` lists a directory and opens a file.
-priv fn files(git: phig.git.Client, repo: phig.domain.Repository, rev: str, move path: phig.domain.Path) -> phig.app.Start needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+priv fn files(git: phig.git.Client, repo: phig.domain.Repository, rev: str, move path: phig.domain.Path) -> phig.app.Start needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.os.Libc } {
     if path.bytes.is_empty() { return .Files { rev: rev.clone(), dir: .None } }
     let lists = (try git.load(repo, .Tree { rev: rev.clone(), path: .Some(path.clone()) }, { => false })) is .Ok(_)
     if lists { .Files { rev: rev.clone(), dir: .Some(path) } } else { .File { rev: rev.clone(), path } }
 }
 
-priv fn comparison(git: phig.git.Client, repo: phig.domain.Repository, against: Option<str>, head: str, mode: phig.domain.CompareMode, config: phig.config.Config) -> phig.app.Start
-needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { phig.run.Stop } {
-    let base: str = if against is .Some(b) { b.clone() } else if config.preferred_base is .Some(b) { b.clone() } else {
-        let (name, _) = git.infer_base(repo) catch { f => fail phig.run.git_stop(f) }
-        name
+priv fn comparison(git: phig.git.Client, repo: phig.domain.Repository, against: Option<str>, head: str, mode: phig.domain.CompareMode, config: phig.config.Config) -> (phig.app.Start, str, str)
+needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.os.Libc } fails { phig.run.Stop } {
+    if against is .Some(b) {
+        let base: str = b.clone()
+        known(git, repo, base)?
+        return (.Compare { base, head: head.clone(), mode }, "", "")
     }
-    known(git, repo, base)?
-    .Compare { base, head: head.clone(), mode }
+    if config.preferred_base is .Some(b) {
+        let base: str = b.clone()
+        known(git, repo, base)?
+        return (.Compare { base, head: head.clone(), mode }, "", "")
+    }
+    let (name, oid) = git.infer_base(repo) catch { f => fail phig.run.git_stop(f) }
+    let resolved: str = oid.hex()
+    known(git, repo, resolved)?
+    (.Compare { base: resolved.clone(), head: head.clone(), mode }, resolved, name)
 }
 
 /// Where `phig select` starts for each kind of answer.
 pub fn selecting(git: phig.git.Client, repo: phig.domain.Repository, kind: phig.app.SelectKind, rev: str, base: Option<str>, paths: Vec<phig.domain.Path>, config: phig.config.Config) -> phig.app.Start
-needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { phig.run.Stop } {
+needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.os.Libc } fails { phig.run.Stop } {
+    selecting_plan(git, repo, kind, rev, base, paths, config)?.start
+}
+
+/// Like [[selecting]], carrying the inferred compare base's display label for the session.
+pub fn selecting_plan(git: phig.git.Client, repo: phig.domain.Repository, kind: phig.app.SelectKind, rev: str, base: Option<str>, paths: Vec<phig.domain.Path>, config: phig.config.Config) -> Plan
+needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.os.Libc } fails { phig.run.Stop } {
     known(git, repo, rev)?
     match kind {
-        .Commit => .History { range: phig.domain.Range { rev: .Some(rev.clone()), paths: paths.clone() }, label: label(.Some(rev.clone()), phig.domain.RefScope {}) }
-        .Ref => .Refs
-        .File | .Hunk => .Commit { rev: rev.clone() }
+        .Commit => Plan { start: .History { range: phig.domain.Range { rev: .Some(rev.clone()), paths: paths.clone() }, label: label(.Some(rev.clone()), phig.domain.RefScope {}) } }
+        .Ref => Plan { start: .Refs }
+        .File | .Hunk => Plan { start: .Commit { rev: rev.clone() } }
         .Line => {
             if paths.len() != 1 { fail phig.run.Stop { message: "choosing a line needs exactly one path after --", code: phig.run.UNSUPPORTED } }
-            .Blame { rev: rev.clone(), path: paths[0].clone() }
+            Plan { start: .Blame { rev: rev.clone(), path: paths[0].clone() } }
         }
-        .Compare => comparison(git, repo, base, rev, config.compare_mode, config)?
+        .Compare => {
+            let (start, oid, name) = comparison(git, repo, base, rev, config.compare_mode, config)?
+            Plan { start, compare_base_oid: move oid, compare_label: move name }
+        }
     }
 }
 
@@ -204,7 +232,7 @@ priv fn on_disk(repo: phig.domain.Repository, path: phig.domain.Path) -> bool ne
 }
 
 /// `word` as a path that exists in the worktree or in HEAD.
-priv fn present(git: phig.git.Client, repo: phig.domain.Repository, base: str, word: str) -> Option<phig.domain.Path> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+priv fn present(git: phig.git.Client, repo: phig.domain.Repository, base: str, word: str) -> Option<phig.domain.Path> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.os.Libc } {
     let path = rebase(repo, base, phig.domain.Path.of(std.bytes.of_str(word)))
     if path.bytes.is_empty() || (!repo.bare && on_disk(repo, path)) { return .Some(path) }
     let tracked = (try git.load(repo, .File { rev: "HEAD", path: path.clone() }, { => false })) is .Ok(_)

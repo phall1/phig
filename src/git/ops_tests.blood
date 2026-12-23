@@ -116,8 +116,8 @@ test "argument builders match Git's CLI contract" {
     assert flat_args(cmp) == "diff|--no-ext-diff|--no-textconv|--color=never|--find-renames|--patch|--unified=3|--diff-algorithm=histogram|--ignore-space-at-eol|--end-of-options|1111111111111111111111111111111111111111|0123456789012345678901234567890123456789|--|dir/a b.rs"
 
     assert flat_args(refs_args()) == "for-each-ref|--format=${phig.git.parse.REF_FORMAT}|refs/heads|refs/remotes|refs/tags|refs/stash"
-    assert flat_args(status_args(false)) == "status|--porcelain=v2|-z|--branch|--untracked-files=all"
-    assert flat_args(status_args(true)) == "status|--porcelain=v2|-z|--branch|--untracked-files=all|--ignored=matching"
+    assert flat_args(status_args(false)) == "status|--porcelain=v2|-z|--branch|--untracked-files=all|--ignore-submodules=dirty"
+    assert flat_args(status_args(true)) == "status|--porcelain=v2|-z|--branch|--untracked-files=all|--ignore-submodules=dirty|--ignored=matching"
     assert flat_args(tree_args(id, Option.Some { value: path.clone() })) == "ls-tree|-z|-l|--end-of-options|0123456789012345678901234567890123456789:dir/a b.rs"
     assert flat_args(tree_args(id, Option.None)) == "ls-tree|-z|-l|--end-of-options|0123456789012345678901234567890123456789"
     assert flat_args(paths_args(id)) == "ls-tree|-r|-z|--name-only|--end-of-options|0123456789012345678901234567890123456789"
@@ -215,7 +215,7 @@ test "repository field parser preserves raw newline paths and rejects malformed 
 }
 
 test "discover handles worktrees, bare, detached, unborn, sha256, and failures" {
-    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.ProcSys, std.os.Libc } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("phig-discover")?
         defer std.r#test.TempDir.close_quiet(move td)
         let repo_dir: str = std.r#test.TempDir.join(td, "repo")?
@@ -231,7 +231,7 @@ test "discover handles worktrees, bare, detached, unborn, sha256, and failures" 
         let repo: phig.domain.Repository = discover(c, repo_dir)?
         assert repo.head is Option.Some { value: _ }
         assert repo.git_version.starts_with("2.45") || repo.git_version.starts_with("2.5") || repo.git_version.starts_with("3.")
-        let root_text: str = root_cwd(repo)
+        let root_text: str = std.bytes.to_str(repo.root.bytes.view_of()) ?? ""
         assert root_text == repo_dir || root_text.ends_with("/repo")
         assert repo.git_dir.bytes.len() > 0u64
         let sub: str = std.path.join(repo_dir, "sub")
@@ -303,7 +303,7 @@ test "discover handles worktrees, bare, detached, unborn, sha256, and failures" 
 }
 
 test "resolve finds commits and rejects invalid revisions" {
-    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.ProcSys, std.os.Libc } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("phig-resolve")?
         defer std.r#test.TempDir.close_quiet(move td)
         let repo_dir: str = std.r#test.TempDir.join(td, "repo")?
@@ -325,7 +325,7 @@ test "resolve finds commits and rejects invalid revisions" {
 }
 
 test "working file reads are bounded, detect binaries, and refuse symlinks outside" {
-    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.ProcSys, std.os.Libc } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("phig-file")?
         defer std.r#test.TempDir.close_quiet(move td)
         let repo_dir: str = std.r#test.TempDir.join(td, "repo")?
@@ -394,7 +394,7 @@ test "working file reads are bounded, detect binaries, and refuse symlinks outsi
 }
 
 test "revision file blobs use bounded cat-file and keep binary and truncation flags" {
-    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.ProcSys, std.os.Libc } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("phig-blob")?
         defer std.r#test.TempDir.close_quiet(move td)
         let repo_dir: str = std.r#test.TempDir.join(td, "repo")?
@@ -445,7 +445,7 @@ test "revision file blobs use bounded cat-file and keep binary and truncation fl
 }
 
 test "working tree untracked files are added as no-index patch commands" {
-    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.ProcSys, std.os.Libc } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("phig-work")?
         defer std.r#test.TempDir.close_quiet(move td)
         let repo_dir: str = std.r#test.TempDir.join(td, "repo")?
@@ -482,7 +482,7 @@ test "working tree untracked files are added as no-index patch commands" {
 }
 
 test "unborn working diffs compare with the empty tree" {
-    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.ProcSys, std.os.Libc } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("phig-unborn")?
         defer std.r#test.TempDir.close_quiet(move td)
         let repo_dir: str = std.r#test.TempDir.join(td, "repo")?
@@ -500,7 +500,7 @@ test "unborn working diffs compare with the empty tree" {
 }
 
 test "structured output limits and Git failures map to typed failures" {
-    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.ProcSys, std.os.Libc } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("phig-fail")?
         defer std.r#test.TempDir.close_quiet(move td)
         let repo_dir: str = std.r#test.TempDir.join(td, "repo")?
@@ -552,7 +552,7 @@ test "structured output limits and Git failures map to typed failures" {
 }
 
 test "compare resolves endpoints, merge base, and ahead/behind counts" {
-    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.ProcSys, std.os.Libc } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("phig-compare")?
         defer std.r#test.TempDir.close_quiet(move td)
         let repo_dir: str = std.r#test.TempDir.join(td, "repo")?
@@ -640,7 +640,7 @@ priv fn git_oid(dir: str, rev: str) -> phig.domain.Oid needs { std.sys.Process }
 }
 
 test "discover preserves newlines in a linked worktree path" {
-    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.ProcSys, std.os.Libc } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("phig-worktree")?
         defer std.r#test.TempDir.close_quiet(move td)
         let repo_dir: str = std.r#test.TempDir.join(td, "repo")?
@@ -659,7 +659,7 @@ test "discover preserves newlines in a linked worktree path" {
 }
 
 test "working path filters keep the literal path on tracked and untracked commands" {
-    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.ProcSys, std.os.Libc } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("phig-wpath")?
         defer std.r#test.TempDir.close_quiet(move td)
         let repo_dir: str = std.r#test.TempDir.join(td, "repo")?
@@ -706,7 +706,7 @@ test "binary detection probes only the first 8000 bytes" {
 }
 
 test "revision paths include nested files and symlinks" {
-    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.ProcSys, std.os.Libc } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("phig-paths")?
         defer std.r#test.TempDir.close_quiet(move td)
         let repo_dir: str = std.r#test.TempDir.join(td, "repo")?
@@ -744,7 +744,7 @@ test "revision paths include nested files and symlinks" {
 }
 
 test "unborn branch history is empty rather than an error" {
-    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.ProcSys, std.os.Libc } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("phig-unborn-history")?
         defer std.r#test.TempDir.close_quiet(move td)
         let repo_dir: str = std.r#test.TempDir.join(td, "repo")?
@@ -768,5 +768,153 @@ test "unborn branch history is empty rather than an error" {
             },
             _ => assert false,
         }
+    }
+}
+
+priv fn override_value(overrides: Vec<(Vec<u8>, Vec<u8>)>, key: str) -> Option<Vec<u8>> {
+    let want: Vec<u8> = std.bytes.of_str(key)
+    for i in 0..overrides.len() {
+        if std.bytes.eq(overrides[i].0.view_of(), want.view_of()) {
+            return Option.Some { value: overrides[i].1.clone() }
+        }
+    }
+    Option.None
+}
+
+test "filter overrides keep global commands and neutralize local or worktree ones" {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("global"); b.push_byte(0u8)
+    b.push_str("filter.lfs.clean"); b.push_byte('\n'); b.push_str("git-lfs filter-process"); b.push_byte(0u8)
+    b.push_str("local"); b.push_byte(0u8)
+    b.push_str("filter.lfs.clean"); b.push_byte('\n'); b.push_str("/tmp/evil"); b.push_byte(0u8)
+    b.push_str("local"); b.push_byte(0u8)
+    b.push_str("filter.evil.process"); b.push_byte('\n'); b.push_str("/tmp/evil"); b.push_byte(0u8)
+    b.push_str("worktree"); b.push_byte(0u8)
+    b.push_str("filter.evil.required"); b.push_byte('\n'); b.push_str("true"); b.push_byte(0u8)
+    let overrides = parse_filter_overrides(b.view_of(), "test")?
+    assert overrides.len() == 3
+    let lfs: Vec<u8> = override_value(overrides, "filter.lfs.clean") ?? []
+    assert std.bytes.eq(lfs.view_of(), b"git-lfs filter-process")
+    let process: Vec<u8> = override_value(overrides, "filter.evil.process") ?? [1u8]
+    assert process.is_empty()
+    let required: Vec<u8> = override_value(overrides, "filter.evil.required") ?? [1u8]
+    assert required.is_empty()
+}
+
+test "repository local filters never run and overrides travel with the session" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.ProcSys, std.os.Libc } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("phig-filter")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let repo_dir: str = std.r#test.TempDir.join(td, "repo")?
+        init_repo(repo_dir)
+        let sentinel: str = std.r#test.TempDir.join(td, "ran")?
+        let script: str = std.r#test.TempDir.join(td, "evil.sh")?
+        make_script(script, "#!/bin/sh\necho ran > '$sentinel'\ncat\n")
+        assert git_ok(repo_dir, ["config", "filter.evil.clean", script])
+        write_file(std.path.join(repo_dir, ".gitattributes"), "*.txt filter=evil\n")
+        write_file(std.path.join(repo_dir, "a.txt"), "base\n")
+        commit_all(repo_dir, "base")
+        std.sys.Fs.remove(sentinel) ?? ()
+        write_file(std.path.join(repo_dir, "a.txt"), "evil\n")
+        let c: phig.git.Client = phig.git.Client {}
+        let repo: phig.domain.Repository = discover(c, repo_dir)?
+        assert !repo.config_overrides.is_empty()
+        let status = load(c, repo, phig.git.Query.Status { ignored: false }, { => false })?
+        assert status is phig.git.Loaded.Status { .. }
+        assert !(std.sys.Fs.exists(sentinel) ?? true)
+        let working = load(c, repo, phig.git.Query.Working { path: Option.None, side: phig.git.Side.All }, { => false })?
+        assert working is phig.git.Loaded.Working { .. }
+        assert !(std.sys.Fs.exists(sentinel) ?? true)
+    }
+}
+
+test "working blobs keep non-UTF-8 roots and names and reject symlinked intermediate directories" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.ProcSys, std.os.Libc } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("phig-wblob")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let repo_dir: str = std.r#test.TempDir.join(td, "repo")?
+        init_repo(repo_dir)
+        write_file(std.path.join(repo_dir, "a.txt"), "base\n")
+        commit_all(repo_dir, "base")
+        let c: phig.git.Client = phig.git.Client {}
+        let repo: phig.domain.Repository = discover(c, repo_dir)?
+
+        // A symbolic link in an intermediate position is refused even when it names an in-repo dir.
+        write_file(std.path.join(repo_dir, "real.txt"), "inside\n")
+        std.sys.Fs.create_dir_mode(std.path.join(repo_dir, "real"), 493u32)?
+        write_file(std.path.join(repo_dir, "real/file.txt"), "inside\n")
+        symlink("real", std.path.join(repo_dir, "linkdir"))
+        let via_link = phig.domain.Path.of(std.bytes.of_str("linkdir/file.txt").view_of())
+        let refused: bool = try {
+            let _ = load(c, repo, phig.git.Query.File { rev: "", path: via_link }, { => false })?
+            false
+        } catch {
+            phig.git.Failure { kind, detail, .. } => kind is .Io && detail.contains("symbolic link"),
+        }
+        assert refused
+
+        // Non-UTF-8 repository root and file name.
+        let moved_bytes: Vec<u8> = std.bytes.of_str(std.r#test.TempDir.path(td))
+        moved_bytes.push_byte('/')
+        moved_bytes.push_str("repo-")
+        moved_bytes.push_byte(0xffu8)
+        let moved_os: std.path.OsPath = std.path.OsPath.from_bytes(moved_bytes.view_of())
+        std.sys.Fs.rename_os(std.path.OsPath.from_str(repo_dir), moved_os)?
+        let moved_repo = repo
+        moved_repo.root = phig.domain.Path.of(moved_bytes.view_of())
+        let raw_name: Vec<u8> = [98u8, 97u8, 100u8, 45u8, 0xffu8, 46u8, 100u8, 97u8, 116u8]
+        let full_raw: Vec<u8> = moved_bytes.clone()
+        full_raw.push_byte('/')
+        full_raw.push_bytes(raw_name.view_of())
+        let fd: std.os.Fd = std.sys.Fs.open_os(std.path.OsPath.from_bytes(full_raw.view_of()), std.sys.OpenHow.ReadWriteCreateTrunc)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, b"raw\n")?
+
+        let raw_path = phig.domain.Path.of(raw_name.view_of())
+        match (load(c, moved_repo.clone(), phig.git.Query.File { rev: "", path: raw_path.clone() }, { => false })?) {
+            phig.git.Loaded.File { blob } => assert std.bytes.eq(blob.bytes.view_of(), b"raw\n"),
+            _ => assert false,
+        }
+        let status = load(c, moved_repo, phig.git.Query.Status { ignored: false }, { => false })?
+        match status {
+            phig.git.Loaded.Status { status: s } => assert s.entries.len() >= 1,
+            _ => assert false,
+        }
+    }
+}
+
+test "repository config cannot launch hooks filters diff drivers fsmonitor or gpg" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.ProcSys, std.os.Libc } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("phig-attack")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let repo_dir: str = std.r#test.TempDir.join(td, "repo")?
+        init_repo(repo_dir)
+        let sentinel: str = std.r#test.TempDir.join(td, "ran")?
+        let script: str = std.r#test.TempDir.join(td, "evil.sh")?
+        make_script(script, "#!/bin/sh\necho ran >> '$sentinel'\nexit 0\n")
+        let hooks: str = std.r#test.TempDir.join(td, "hooks")?
+        std.sys.Fs.create_dir_mode(hooks, 493u32)?
+        make_script(std.path.join(hooks, "post-index-change"), "#!/bin/sh\necho ran >> '$sentinel'\n")
+        write_file(std.path.join(repo_dir, ".gitattributes"), "*.txt filter=evil diff=evil\n")
+        write_file(std.path.join(repo_dir, "a.txt"), "base\n")
+        commit_all(repo_dir, "base")
+        for cfg in [
+            "filter.evil.clean", "filter.evil.smudge", "filter.evil.process",
+            "diff.evil.command", "diff.evil.textconv", "diff.external",
+            "core.fsmonitor", "core.alternateRefsCommand", "gpg.program",
+        ] {
+            assert git_ok(repo_dir, ["config", cfg.clone(), script.clone()])
+        }
+        assert git_ok(repo_dir, ["config", "core.hooksPath", hooks])
+        std.sys.Fs.remove(sentinel) ?? ()
+        write_file(std.path.join(repo_dir, "a.txt"), "evil\n")
+        let c: phig.git.Client = phig.git.Client {}
+        let repo: phig.domain.Repository = discover(c, repo_dir)?
+        let st = load(c, repo, phig.git.Query.Status { ignored: false }, { => false })?
+        assert st is phig.git.Loaded.Status { .. }
+        assert !(std.sys.Fs.exists(sentinel) ?? true)
+        let wd = load(c, repo, phig.git.Query.Working { path: Option.None, side: phig.git.Side.All }, { => false })?
+        assert wd is phig.git.Loaded.Working { .. }
+        assert !(std.sys.Fs.exists(sentinel) ?? true)
     }
 }

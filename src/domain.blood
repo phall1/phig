@@ -81,6 +81,11 @@ pub struct Repository {
     pub git_version: str
     pub head: Option<Oid>
     pub branch: Option<str>
+    /// `-c` pairs that keep repository-local filter commands from running.
+    pub config_overrides: Vec<(Vec<u8>, Vec<u8>)> = []
+    /// The object id an inferred comparison base resolves to, and the name to show for it.
+    pub compare_base_oid: str = ""
+    pub compare_label: str = ""
 }
 
 pub struct Signature {
