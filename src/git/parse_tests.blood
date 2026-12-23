@@ -1,0 +1,561 @@
+/// Byte-format tests for the Git parsers.
+namespace phig.git.parse_tests
+
+priv const A40: str = "1111111111111111111111111111111111111111"
+priv const B40: str = "2222222222222222222222222222222222222222"
+priv const C40: str = "3333333333333333333333333333333333333333"
+priv const A64: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+priv const B64: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+priv const Z40: str = "0000000000000000000000000000000000000000"
+
+priv fn field(mut out: std.bytes.Bytes, x: str) {
+    out.push_str(x)
+    out.push_byte(0)
+}
+
+priv fn bytes_field(mut out: std.bytes.Bytes, x: [u8]) {
+    out.push_bytes(x)
+    out.push_byte(0)
+}
+
+priv fn history_record(id: str, parents: str, author: str, email: str, at: str, ai: str,
+    committer: str, cemail: str, ct: str, ci: str, decorations: str, subject: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(256)
+    field(mut out, id)
+    field(mut out, parents)
+    field(mut out, author)
+    field(mut out, email)
+    field(mut out, at)
+    field(mut out, ai)
+    field(mut out, committer)
+    field(mut out, cemail)
+    field(mut out, ct)
+    field(mut out, ci)
+    field(mut out, decorations)
+    field(mut out, subject)
+    out.push_byte(0)
+    out.into_vec()
+}
+
+priv fn basic_history() -> Vec<u8> {
+    history_record(A40, "", "Pat", "pat@example.invalid", "1700000000",
+        "2023-11-14 22:13:20 +0200", "Pat", "pat@example.invalid", "1700000001",
+        "2023-11-14 22:13:21 +0200", "HEAD -> refs/heads/main, tag: refs/tags/v1",
+        "first subject")
+}
+
+priv fn commit_record(body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(256)
+    field(mut out, A40)
+    field(mut out, "")
+    field(mut out, "Pat")
+    field(mut out, "pat@example.invalid")
+    field(mut out, "1700000000")
+    field(mut out, "2023-11-14 22:13:20 +0000")
+    field(mut out, "Pat")
+    field(mut out, "pat@example.invalid")
+    field(mut out, "1700000000")
+    field(mut out, "2023-11-14 22:13:20 +0000")
+    field(mut out, "")
+    field(mut out, "subject")
+    bytes_field(mut out, body)
+    out.push_byte(0)
+    out.into_vec()
+}
+
+priv fn refs_sample() -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_bytes(b"refs/heads/main\x00main\x00commit\x00")
+    out.push_str(A40)
+    out.push_bytes(b"\x00\x00\x00subject one\x001700000000\x00*\x00\n")
+    out.push_bytes(b"refs/tags/v1\x00v1\x00tag\x00")
+    out.push_str(B40)
+    out.push_bytes(b"\x00")
+    out.push_str(C40)
+    out.push_bytes(b"\x00origin/main\x00tag subject\x00\x00 \x00\n")
+    out.push_bytes(b"refs/remotes/origin/HEAD\x00origin\x00commit\x00")
+    out.push_str(B40)
+    out.push_bytes(b"\x00\x00\x00main\x00\x00 \x00\n")
+    out.push_bytes(b"refs/remotes/origin/main\x00origin/main\x00commit\x00")
+    out.push_str(C40)
+    out.push_bytes(b"\x00\x00\x00remote\x00\x00 \x00\n")
+    out.into_vec()
+}
+
+priv fn is_safe_display(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < 0x20 || c == 0x7f { return false }
+    }
+    true
+}
+
+priv fn is_safe_body(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c != '\n' && (c < 0x20 || c == 0x7f) { return false }
+    }
+    true
+}
+
+priv fn rejects_history(input: [u8]) -> bool {
+    match try phig.git.parse.history(input) { .Ok(_) => false, .Err(e) => e.what.len() > 0 }
+}
+priv fn rejects_commit(input: [u8]) -> bool {
+    match try phig.git.parse.commit(input) { .Ok(_) => false, .Err(e) => e.what.len() > 0 }
+}
+priv fn rejects_refs(input: [u8]) -> bool {
+    match try phig.git.parse.refs(input) { .Ok(_) => false, .Err(e) => e.what.len() > 0 }
+}
+priv fn rejects_status(input: [u8]) -> bool {
+    match try phig.git.parse.status(input) { .Ok(_) => false, .Err(e) => e.what.len() > 0 }
+}
+priv fn rejects_tree(input: [u8]) -> bool {
+    match try phig.git.parse.tree(input) { .Ok(_) => false, .Err(e) => e.what.len() > 0 }
+}
+priv fn rejects_blame(input: [u8]) -> bool {
+    match try phig.git.parse.blame(input) { .Ok(_) => false, .Err(e) => e.what.len() > 0 }
+}
+priv fn rejects_stashes(input: [u8]) -> bool {
+    match try phig.git.parse.stashes(input) { .Ok(_) => false, .Err(e) => e.what.len() > 0 }
+}
+
+test "history parses log -z records with full decorations and zones" {
+    let commits = phig.git.parse.history(basic_history())?
+    assert commits.len() == 1
+    let c = commits[0]
+    assert c.id.hex() == A40
+    assert c.parents.len() == 0
+    assert c.author.name == "Pat"
+    assert c.author.email == "pat@example.invalid"
+    assert c.author.time == 1700000000
+    assert c.author.zone == "+0200"
+    assert c.committer.name == "Pat"
+    assert c.committer.time == 1700000001
+    assert c.committer.zone == "+0200"
+    assert c.decorations.len() == 2
+    assert c.decorations[0] == "HEAD -> refs/heads/main"
+    assert c.decorations[1] == "tag: refs/tags/v1"
+    assert c.subject == "first subject"
+    assert c.body == ""
+}
+
+test "history handles multiple records, SHA-256 ids, merges and remote HEAD noise" {
+    let out = std.bytes.Bytes.with_capacity(512)
+    let r1 = history_record(A64, "${A64} ${B64}", "Ann", "a@b", "1",
+        "2020-01-01 00:00:00 +0530", "Ann", "a@b", "2", "2020-01-01 00:00:01 -0700",
+        "HEAD -> refs/heads/main, refs/remotes/origin/main, refs/remotes/origin/HEAD, tag: refs/tags/v1",
+        "merge")
+    out.push_bytes(r1)
+    let r2 = history_record(B64, "", "Bob", "b@c", "3", "2020-01-02T01:02:03Z",
+        "Bob", "b@c", "4", "2020-01-02 01:02:04 +0100", "", "root")
+    out.push_bytes(r2)
+    let commits = phig.git.parse.history(out.view_of())?
+    assert commits.len() == 2
+    assert commits[0].id.hex() == A64
+    assert commits[0].parents.len() == 2
+    assert commits[0].parents[0].hex() == A64
+    assert commits[0].parents[1].hex() == B64
+    assert commits[0].author.zone == "+0530"
+    assert commits[0].committer.zone == "-0700"
+    assert commits[0].decorations.len() == 3
+    assert commits[0].decorations.contains("refs/remotes/origin/main")
+    assert !commits[0].decorations.contains("refs/remotes/origin/HEAD")
+    assert commits[1].id.hex() == B64
+    assert commits[1].parents.len() == 0
+    assert commits[1].author.zone == "Z"
+    assert commits[1].subject == "root"
+    assert phig.git.parse.history(b"")?.len() == 0
+}
+
+test "history sanitizes display fields and preserves invalid UTF-8 bytes" {
+    let out = std.bytes.Bytes.with_capacity(256)
+    bytes_field(mut out, A40)
+    field(mut out, "")
+    bytes_field(mut out, b"bad\x1bname")
+    bytes_field(mut out, b"e\nmail\xff")
+    field(mut out, "5")
+    field(mut out, "date +0100")
+    bytes_field(mut out, b"c\x1b")
+    field(mut out, "ce")
+    field(mut out, "6")
+    field(mut out, "date -0200")
+    bytes_field(mut out, b"refs/heads/a\x1b, refs/remotes/origin/HEAD")
+    bytes_field(mut out, b"sub\x1b\nject\xff")
+    out.push_byte(0)
+    let commits = phig.git.parse.history(out.view_of())?
+    let c = commits[0]
+    assert c.author.name.contains("\\e") && is_safe_display(c.author.name)
+    assert c.author.email.contains("\\n") && c.author.email.contains("\\xFF")
+    assert is_safe_display(c.author.email)
+    assert c.committer.name.contains("\\e") && is_safe_display(c.committer.name)
+    assert c.subject.contains("\\e") && c.subject.contains("\\n") && is_safe_display(c.subject)
+    assert c.decorations.len() == 1
+    assert c.decorations[0].contains("\\e") && is_safe_display(c.decorations[0])
+}
+
+test "commit detail keeps newlines, sanitizes lines, strips CR and trims trailing blanks" {
+    let c = phig.git.parse.commit(commit_record(b"first line\r\nsecond\x1bline\r\n\r\n  \r\ntail\n\n\n"))?
+    assert c.body == "first line\nsecond\\eline\n\n  \ntail"
+    assert is_safe_body(c.body)
+    let c2 = phig.git.parse.commit(commit_record(b"\n\nkeep\n\nmiddle\n"))?
+    assert c2.body == "\n\nkeep\n\nmiddle"
+    let empty = phig.git.parse.commit(commit_record(b"\r\n\r\n"))?
+    assert empty.body == ""
+    assert empty.subject == "subject"
+}
+
+test "commit and history reject malformed records" {
+    assert rejects_commit(b"")
+    assert rejects_history("${A40}\u{0}only one field\u{0}\u{0}")
+    assert rejects_history(history_record("not-an-oid", "", "a", "b", "1", "d +0000",
+        "a", "b", "1", "d +0000", "", "s"))
+    assert rejects_history(history_record(A40, "", "a", "b", "12x", "d +0000",
+        "a", "b", "1", "d +0000", "", "s"))
+    let extra = history_record(A40, "", "a", "b", "1", "d +0000",
+        "a", "b", "1", "d +0000", "", "s")
+    extra.push_byte('x')
+    assert rejects_history(extra)
+    let bad_parent = history_record(A40, "not-a-parent", "a", "b", "1", "d +0000",
+        "a", "b", "1", "d +0000", "", "s")
+    assert rejects_history(bad_parent)
+    let no_terminator = std.bytes.Bytes.with_capacity(256)
+    let c = commit_record(b"");
+    no_terminator.push_bytes(c.view_of()[0..c.len() - 1])
+    assert rejects_commit(no_terminator.view_of())
+    let twelve = basic_history()
+    assert rejects_commit(twelve)
+}
+
+test "refs parse records with or without trailing newline and classify kinds" {
+    let input = refs_sample()
+    let refs = phig.git.parse.refs(input)?
+    assert refs.len() == 3
+    assert refs[0].full.display == "refs/heads/main"
+    assert refs[0].short.display == "main"
+    assert refs[0].kind is .Local
+    assert refs[0].target.hex() == A40
+    assert refs[0].peeled is .None
+    assert refs[0].upstream is .None
+    assert refs[0].subject == "subject one"
+    assert refs[0].time == .Some(1700000000)
+    assert refs[0].is_head
+    assert refs[1].kind is .Tag
+    assert refs[1].peeled is .Some(v) && v.hex() == C40
+    assert refs[1].upstream is .Some(u) && u.display == "origin/main"
+    assert refs[1].time is .None
+    assert !refs[1].is_head
+    assert refs[2].kind is .Remote
+    for r in refs { assert r.full.display != "refs/remotes/origin/HEAD" }
+    let raw = std.bytes.Bytes.with_capacity(input.len())
+    for b in input {
+        if b != '\n' { raw.push_byte(b) }
+    }
+    let no_newlines = phig.git.parse.refs(raw.view_of())?
+    assert no_newlines.len() == 3
+    assert no_newlines[2].short.display == "origin/main"
+    assert phig.git.parse.refs(b"")?.len() == 0
+}
+
+test "refs preserve bytes and sanitize display for invalid UTF-8 and controls" {
+    let out = std.bytes.Bytes.with_capacity(256)
+    bytes_field(mut out, b"refs/heads/bad\x1b\xffname")
+    bytes_field(mut out, b"bad\x1b\xff")
+    field(mut out, "commit")
+    field(mut out, A40)
+    field(mut out, "")
+    bytes_field(mut out, b"up\x1bstream")
+    bytes_field(mut out, b"subject\x1b\xff")
+    field(mut out, "1")
+    field(mut out, "*")
+    let refs = phig.git.parse.refs(out.view_of())?
+    assert refs.len() == 1
+    assert refs[0].full.bytes.len() == 20
+    assert refs[0].full.bytes[15] == 0xff
+    assert refs[0].full.display.contains("\\e") && refs[0].full.display.contains("\\xFF")
+    assert is_safe_display(refs[0].full.display)
+    assert refs[0].short.display.contains("\\e")
+    assert refs[0].upstream is .Some(u) && is_safe_display(u.display)
+    assert refs[0].subject.contains("\\e") && is_safe_display(refs[0].subject)
+}
+
+test "refs reject malformed records" {
+    assert rejects_refs("refs/heads/a\u{0}a\u{0}commit\u{0}${A40}\u{0}")
+    assert rejects_refs(b"refs/heads/a\x00a\x00commit\x00nope\x00\x00\x00subject\x001\x00 \x00\n")
+    assert rejects_refs("refs/heads/a\u{0}a\u{0}commit\u{0}${A40}\u{0}\u{0}\u{0}subject\u{0}soon\u{0} \u{0}\n")
+    let last_without_newline = phig.git.parse.refs("refs/heads/a\u{0}a\u{0}commit\u{0}${A40}\u{0}\u{0}\u{0}subject\u{0}1\u{0} \u{0}")?
+    assert last_without_newline.len() == 1
+}
+
+test "status parses ordinary, rename, unmerged, untracked and ignored records" {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("# branch.oid ${A40}\u{0}# branch.head feature\u{0}# branch.upstream origin/feature\u{0}# branch.ab +2 -3\u{0}")
+    out.push_str("1 .M N... 100644 100644 100644 ${A40} ${Z40} src/lib.rs\u{0}")
+    out.push_str("2 R. N... 100644 100644 100644 ${A40} ${B40} R100 new name\u{0}old name\u{0}")
+    out.push_str("u UU N... 100644 100755 100600 100640 ${A40} ${B40} ${C40} conflict file\u{0}")
+    out.push_bytes(b"? un tracked\x00! ignored\x00")
+    let st = phig.git.parse.status(out.view_of())?
+    assert st.oid is .Some(o) && o.hex() == A40
+    assert st.branch is .Some(b) && b == "feature"
+    assert st.upstream is .Some(u) && u == "origin/feature"
+    assert st.ahead == 2 && st.behind == 3
+    assert st.entries.len() == 5
+    let conflicted = st.entries[0]
+    assert conflicted.index == 'U' && conflicted.worktree == 'U'
+    assert conflicted.path.display == "conflict file"
+    let stages = match conflicted.conflict { .Some(s) => s, .None => { assert false; phig.domain.Conflict {
+        base: phig.domain.Stage { mode: "", oid: .None }, ours: phig.domain.Stage { mode: "", oid: .None },
+        theirs: phig.domain.Stage { mode: "", oid: .None }, worktree_mode: "" } } }
+    assert stages.base.mode == "100644" && stages.ours.mode == "100755"
+    assert stages.theirs.mode == "100600" && stages.worktree_mode == "100640"
+    assert stages.base.oid is .Some(o) && o.hex() == A40
+    assert stages.ours.oid is .Some(o) && o.hex() == B40
+    assert stages.theirs.oid is .Some(o) && o.hex() == C40
+    let renamed = st.entries[1]
+    assert renamed.index == 'R' && renamed.worktree == '.' && renamed.path.display == "new name"
+    assert renamed.original is .Some(o) && o.display == "old name"
+    assert renamed.head_mode is .Some(m) && m == "100644"
+    assert renamed.head_oid is .Some(o) && o.hex() == A40
+    assert renamed.index_oid is .Some(o) && o.hex() == B40
+    let ordinary = st.entries[2]
+    assert ordinary.index == '.' && ordinary.worktree == 'M'
+    assert ordinary.path.display == "src/lib.rs"
+    assert ordinary.worktree_mode is .Some(m) && m == "100644"
+    assert ordinary.head_oid is .Some(o) && o.hex() == A40
+    assert ordinary.index_oid is .None
+    let untracked = st.entries[3]
+    assert untracked.index == '?' && untracked.worktree == '?' && untracked.path.display == "un tracked"
+    assert st.entries[4].index == '!' && st.entries[4].path.display == "ignored"
+}
+
+test "status handles initial and detached heads and sorts groups then bytes" {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_bytes(b"# branch.oid (initial)\x00# branch.head (detached)\x00")
+    out.push_bytes(b"? z\x00")
+    out.push_str("1 .M N... 100644 100644 100644 ${A40} ${Z40} u\u{0}")
+    out.push_str("1 M. N... 100644 100644 100644 ${A40} ${Z40} b\u{0}")
+    out.push_str("1 MM N... 100644 100644 100644 ${A40} ${Z40} m\u{0}")
+    out.push_str("u UU N... 100644 100644 100644 100640 ${A40} ${B40} ${C40} z\u{0}")
+    out.push_bytes(b"! i\x00")
+    out.push_str("1 .D N... 100644 100644 100644 ${A40} ${Z40} a\u{0}")
+    out.push_str("1 A. N... 100644 100644 100644 ${A40} ${Z40} a\u{0}")
+    out.push_bytes(b"? a\x00")
+    let st = phig.git.parse.status(out.view_of())?
+    assert st.oid is .None && st.branch is .None
+    assert st.entries.len() == 9
+    let groups: Vec<phig.domain.StatusGroup> = []
+    for e in st.entries { groups.push(phig.domain.StatusEntry.group(e)) }
+    assert groups[0] is .Conflicted
+    assert groups[1] is .Staged && groups[2] is .Staged
+    assert groups[3] is .Mixed
+    assert groups[4] is .Unstaged && groups[5] is .Unstaged
+    assert groups[6] is .Untracked && groups[7] is .Untracked
+    assert groups[8] is .Ignored
+    assert st.entries[0].path.display == "z"
+    assert st.entries[1].path.display == "a" && st.entries[2].path.display == "b"
+    assert st.entries[3].path.display == "m"
+    assert st.entries[4].path.display == "a" && st.entries[5].path.display == "u"
+    assert st.entries[6].path.display == "a" && st.entries[7].path.display == "z"
+    assert st.entries[8].path.display == "i"
+}
+
+test "status sorts untracked paths by raw bytes rather than display" {
+    let out = std.bytes.Bytes.with_capacity(64)
+    out.push_bytes(b"? a\x00? \xff\x00? b\x00")
+    let st = phig.git.parse.status(out.view_of())?
+    assert st.entries.len() == 3
+    assert st.entries[0].path.display == "a"
+    assert st.entries[1].path.display == "b"
+    assert st.entries[2].path.bytes.len() == 1 && st.entries[2].path.bytes[0] == 0xff
+    assert st.entries[2].path.display == "\\xFF"
+}
+
+test "status rejects malformed records and caps record count" {
+    assert rejects_status(b"1 .M N... 100644\x00")
+    assert rejects_status("1 M N... 100644 100644 100644 ${A40} ${A40} x\u{0}")
+    assert rejects_status("1 .M N... 100644 100644 100644 nope ${A40} x\u{0}")
+    assert rejects_status("2 R. N... 100644 100644 100644 ${A40} ${A40} R100 x\u{0}")
+    assert rejects_status(b"u UU N... 100644 100644 100644 x\x00")
+    assert rejects_status(b"?\x00")
+    assert rejects_status(b"? \x00")
+    assert rejects_status(b"x whatever\x00")
+    assert rejects_status(b"# branch.ab +2 -3 extra\x00")
+    assert rejects_status(b"# branch.ab ++2 -3\x00")
+    assert rejects_status(b"# branch.ab +2 -+3\x00")
+    assert rejects_status(b"# branch.oid nope\x00")
+    assert rejects_status("# branch.oid ${A40}")
+    let cap = std.bytes.Bytes.with_capacity(350_000)
+    for _ in 0..65_536 { cap.push_bytes(b"? x\x00") }
+    let ok = phig.git.parse.status(cap.view_of())?
+    assert ok.entries.len() == 65_536
+    cap.push_bytes(b"? y\x00")
+    assert rejects_status(cap.view_of())
+}
+
+test "tree parses ls-tree -z -l records" {
+    let input = "100644 blob ${A40}       4\tf\u{0}100644 blob ${B40}      12\tsp ace\u{0}040000 tree ${C40}       -\tsrc\u{0}160000 commit ${A40}       -\tsub\u{0}100644 blob ${B40}       1\tbad\u{1b}name\u{0}"
+    let entries = phig.git.parse.tree(input)?
+    assert entries.len() == 5
+    assert entries[0].mode == "100644" && entries[0].kind is .Blob
+    assert entries[0].id.hex() == A40 && entries[0].size == .Some(4)
+    assert entries[0].path.display == "f"
+    assert entries[1].path.display == "sp ace" && entries[1].size == .Some(12)
+    assert entries[2].mode == "040000" && entries[2].kind is .Tree && entries[2].size is .None
+    assert entries[3].kind is .Commit
+    assert entries[4].path.display.contains("\\e") && is_safe_display(entries[4].path.display)
+    assert phig.git.parse.tree(b"")?.len() == 0
+    assert rejects_tree("100644 blob ${A40} 4 no-tab\u{0}")
+    assert rejects_tree("100644 blob ${A40}\tfile\u{0}")
+    assert rejects_tree(b"100644 blob nope 4\tfile\x00")
+    assert rejects_tree("100644 blob ${A40} notnum\tfile\u{0}")
+    assert rejects_tree("100644 blob ${A40} 4\tfile")
+}
+
+priv fn blame_line_porcelain() -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("${A40} 1 1 1\nauthor Pat\nauthor-mail <pat@example.invalid>\nauthor-time 1700000000\nsummary add\nfilename multi\n\tone\u{1b}\n")
+    out.push_str("${B40} 2 2 1\nauthor Ann\nauthor-mail <ann@example.invalid>\nauthor-time 1700000001\nsummary change\nboundary\nprevious ${A40} old name\n")
+    out.push_bytes(b"filename \"bad\\377\"\n\ttwo\r\n")
+    out.into_vec()
+}
+
+test "blame parses line-porcelain metadata, content, boundary, previous and quoted paths" {
+    let lines = phig.git.parse.blame(blame_line_porcelain())?
+    assert lines.len() == 2
+    assert lines[0].id.hex() == A40
+    assert lines[0].original_line == 1 && lines[0].final_line == 1
+    assert lines[0].author == "Pat" && lines[0].author_mail == "<pat@example.invalid>"
+    assert lines[0].author_time == .Some(1700000000)
+    assert lines[0].summary == "add"
+    assert lines[0].filename.display == "multi"
+    assert lines[0].content == std.bytes.of_str("one\u{1b}")
+    assert !lines[0].boundary && lines[0].previous is .None
+    assert lines[1].id.hex() == B40
+    assert lines[1].boundary
+    assert lines[1].previous is .Some(p) && p.0.hex() == A40 && p.1.display == "old name"
+    assert lines[1].filename.bytes.len() == 4 && lines[1].filename.bytes[3] == 0xff
+    assert lines[1].filename.display.contains("\\xFF") && is_safe_display(lines[1].filename.display)
+    assert lines[1].content == std.bytes.of_str("two\r")
+}
+
+test "blame remembers commit info for repeated --porcelain lines" {
+    let input = "${A40} 1 1 1\nauthor Pat\nauthor-mail <p@e>\nauthor-time 10\nsummary s\nfilename f\n\tone\n${A40} 2 2 1\n\ttwo\n${A40} 3 3 1\n\tthree\n"
+    let lines = phig.git.parse.blame(input)?
+    assert lines.len() == 3
+    for i in 0..3 {
+        assert lines[i].author == "Pat"
+        assert lines[i].author_mail == "<p@e>"
+        assert lines[i].author_time == .Some(10)
+        assert lines[i].summary == "s"
+        assert lines[i].filename.display == "f"
+        assert !lines[i].boundary && lines[i].previous is .None
+    }
+    assert lines[0].content == std.bytes.of_str("one")
+    assert lines[1].content == std.bytes.of_str("two")
+    assert lines[2].final_line == 3
+}
+
+test "blame rejects malformed headers, truncated groups and bad numbers" {
+    assert rejects_blame(b"nonsense\n")
+    assert rejects_blame("${A40} 1\nauthor Pat\n\tx\n")
+    assert rejects_blame("${A40} x 1\nauthor Pat\n\tx\n")
+    assert rejects_blame("${A40} 1 1\nauthor Pat\n")
+    assert rejects_blame("${A40} 1 1\nauthor Pat\nauthor-time soon\n\tx\n")
+    assert rejects_blame("${A40} 1 1\nauthor Pat\nprevious nope f\n\tx\n")
+    assert rejects_blame(b"1234 1 1\n\tx\n")
+}
+
+test "stashes parse fixed NUL records and reject malformed input" {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("stash@{0}\u{0}${A40}\u{0}${B40} ${C40}\u{0}1700000000\u{0}On main: first\u{1b}\u{0}\u{0}")
+    out.push_str("stash@{1}\u{0}${B40}\u{0}\u{0}\u{0}second stash\u{0}\u{0}")
+    let stashes = phig.git.parse.stashes(out.view_of())?
+    assert stashes.len() == 2
+    assert stashes[0].selector == "stash@{0}"
+    assert stashes[0].id.hex() == A40
+    assert stashes[0].parents.len() == 2
+    assert stashes[0].time == .Some(1700000000)
+    assert stashes[0].subject.contains("\\e") && is_safe_display(stashes[0].subject)
+    assert stashes[1].parents.len() == 0 && stashes[1].time is .None
+    assert phig.git.parse.stashes(b"")?.len() == 0
+    assert rejects_stashes("stash@{0}\u{0}${A40}\u{0}\u{0}1\u{0}s\u{0}")
+    assert rejects_stashes(b"stash@{0}\x00nope\x00\x001\x00s\x00\x00")
+    assert rejects_stashes("stash@{0}\u{0}${A40}\u{0}badparent\u{0}1\u{0}s\u{0}\u{0}")
+    assert rejects_stashes("stash@{0}\u{0}${A40}\u{0}\u{0}soon\u{0}s\u{0}\u{0}")
+    assert rejects_stashes("stash@{0}\u{0}${A40}\u{0}\u{0}1\u{0}s")
+}
+
+priv fn random_byte(state: u64) -> u8 { (state >> 24).to_u8() }
+
+test "parser robustness under byte mutations never traps" (seed: u64) {
+    let state: u64 = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    let samples: Vec<Vec<u8>> = [
+        basic_history(),
+        commit_record(b"body\r\nline\x1b\n"),
+        refs_sample(),
+        std.bytes.of_str("# branch.oid ${A40}\u{0}# branch.head main\u{0}# branch.ab +1 -2\u{0}1 .M N... 100644 100644 100644 ${A40} ${A40} a b\u{0}? u\u{0}"),
+        std.bytes.of_str("100644 blob ${A40} 4\tf\u{0}"),
+        blame_line_porcelain(),
+        std.bytes.of_str("stash@{0}\u{0}${A40}\u{0}${B40}\u{0}${A40} ${B40}\u{0}1\u{0}subj\u{0}\u{0}"),
+    ]
+    for _round in 0..40 {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        let pick = (state >> 16) % samples.len()
+        let base: [u8] = samples[pick].view_of()
+        let buf: Vec<u8> = base.to_vec()
+        let ops = 1 + (state % 4)
+        for _ in 0..ops {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+            if buf.len() == 0 { break }
+            let at = (state >> 8) % buf.len()
+            let action = state % 5
+            if action == 0 { buf.truncate(at) }
+            else if action == 1 { buf[at] = 0 }
+            else if action == 2 { buf[at] = 0xff }
+            else if action == 3 { buf[at] = random_byte(state) }
+            else { buf.push_byte(0) }
+        }
+        match try phig.git.parse.history(buf.clone()) {
+            .Ok(v) => assert v.len() <= 65_536,
+            .Err(e) => assert e.what.len() > 0,
+        }
+        match try phig.git.parse.commit(buf.clone()) {
+            .Ok(c) => {
+                assert is_safe_display(c.subject) && is_safe_display(c.author.name)
+                assert is_safe_body(c.body) && is_safe_display(c.author.zone)
+            }
+            .Err(e) => assert e.what.len() > 0,
+        }
+        match try phig.git.parse.refs(buf.clone()) {
+            .Ok(v) => { for r in v { assert is_safe_display(r.full.display) && is_safe_display(r.subject) } }
+            .Err(e) => assert e.what.len() > 0,
+        }
+        match try phig.git.parse.status(buf.clone()) {
+            .Ok(s) => {
+                assert s.entries.len() <= 65_536
+                for e in s.entries { assert is_safe_display(e.path.display) }
+            }
+            .Err(e) => assert e.what.len() > 0,
+        }
+        match try phig.git.parse.tree(buf.clone()) {
+            .Ok(t) => {
+                assert t.len() <= 65_536
+                for e in t { assert is_safe_display(e.path.display) }
+            }
+            .Err(e) => assert e.what.len() > 0,
+        }
+        match try phig.git.parse.blame(buf.clone()) {
+            .Ok(l) => {
+                for b in l { assert is_safe_display(b.author) && is_safe_display(b.filename.display) }
+            }
+            .Err(e) => assert e.what.len() > 0,
+        }
+        match try phig.git.parse.stashes(buf) {
+            .Ok(s) => {
+                assert s.len() <= 65_536
+                for e in s { assert is_safe_display(e.subject) }
+            }
+            .Err(e) => assert e.what.len() > 0,
+        }
+    }
+}
