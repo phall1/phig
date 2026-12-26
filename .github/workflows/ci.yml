@@ -27,7 +27,7 @@ jobs:
           - { name: macos-latest, os: macos-15 }
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install Linux build tools
         if: runner.os == 'Linux'
         run: |
@@ -59,7 +59,7 @@ jobs:
     name: Performance
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install Linux build tools
         run: |
           sudo apt-get update
